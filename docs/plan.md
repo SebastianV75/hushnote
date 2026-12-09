@@ -91,6 +91,12 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
 - **Storage:** one Markdown file per meeting in `~/Documents/Hushnote` (or `~/Hushnote`), with
   sections marked `<!-- hushnote:notes -->`, `<!-- hushnote:summary -->` and
   `<!-- hushnote:transcript -->` so it can be read back.
+- **Search (`src/search.rs`):** the sidebar's Search (Ctrl+F) looks in the title, subject,
+  notes, summary and transcript of every loaded session, ignoring case, accents (Latin letters,
+  ñ included) and line breaks. While something is typed the notebooks list becomes the results,
+  newest first, each with a fragment; Up/Down and Enter open them, Escape closes. It runs on
+  another thread over a copy of the text, a newer query cancels the older one, and the sidebar
+  draws at most 100 results. Review questions and "Ask" answers are not searched.
 - **Release and install:** `scripts/ci.sh` (on this machine, as CI) runs the tests and builds a
   portable release tarball (speech engine pinned to AVX2, never AVX-512); `scripts/install.sh`
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
@@ -106,7 +112,7 @@ Done and tested in the sandbox:
   red/blue/yellow dots), main panel with live chat-style transcript, "My notes" composer with
   model/language pickers and Record/Stop, You/Them meters, summary view with clickable tasks and
   due days, Home with the block wordmark, recording capsule. `--snap` scenes: `summary`,
-  `transcript`, `recording`, `home`, `empty`; `--capsule` for the capsule.
+  `transcript`, `recording`, `home`, `empty`, `search`; `--capsule` for the capsule.
 - End to end through the UI state with a fake `pw-record` playing Spanish speech: New meeting →
   phrases arrive live → Stop → transcript finishes → meeting saved with the notes; the automatic
   summary fails cleanly without an LLM. `cargo test e2e -- --ignored --nocapture` (needs the

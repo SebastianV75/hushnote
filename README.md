@@ -129,7 +129,7 @@ scripts/install.sh
 
 - [x] One-click installer
 - [ ] Tell speakers apart by name
-- [ ] Search across all your past meetings
+- [x] Search across all your past meetings
 - [ ] Tray icon and a global shortcut to start recording
 - [ ] Import audio files you already have
 
