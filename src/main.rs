@@ -12,6 +12,7 @@ mod inhibit;
 mod llm;
 mod models;
 mod ollama;
+mod search;
 mod segmenter;
 mod session;
 mod store;
