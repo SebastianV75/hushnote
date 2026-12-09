@@ -14,11 +14,11 @@ use crate::export;
 use crate::inhibit::Awake;
 use crate::llm::{self, Llm, Scope, clock};
 use crate::session::{Event, Line, Recording};
-use crate::store::{self, Card, Meeting, Mode, Turn};
+use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
-    Align, App, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, TextEdit, Tx,
+    Align, App, AppHandle, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, TextEdit, Tx,
     Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
@@ -114,6 +114,10 @@ const AUTOSAVE_S: f64 = 2.0;
 /// arrive constantly). A crash loses up to this interval plus the phrase still being spoken and
 /// whatever is queued for transcription.
 const REC_AUTOSAVE_S: f64 = 15.0;
+/// On close the app waits for the transcript, giving up after this long without a new phrase,
+/// or after [`CLOSE_MAX_S`] in all.
+const CLOSE_STALL_S: f64 = 60.0;
+const CLOSE_MAX_S: f64 = 600.0;
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
 const COLUMN_WIDE: f32 = 960.0;
@@ -177,6 +181,14 @@ struct Asking {
     /// The subject when it is about all its classes, else empty.
     scope: String,
     partial: String,
+}
+
+/// The window was closed with work pending. Times are `None` until the next poll sets them.
+#[derive(Default)]
+struct Closing {
+    since: Option<f64>,
+    /// When the last phrase arrived.
+    heard: Option<f64>,
 }
 
 enum Rec {
@@ -307,6 +319,11 @@ pub struct Ui {
     wake: Waker,
     meters: Meters,
     summarizing: Option<PathBuf>,
+    /// The summary being written; it replaces the stored one only once it is complete.
+    summary_draft: String,
+    closing: Option<Closing>,
+    /// To bring the window back while a close waits.
+    app: Option<AppHandle<Ui>>,
     /// The class whose review questions are being written.
     reviewing: Option<PathBuf>,
     /// The card on screen in the review, and whether its answer is showing.
@@ -378,6 +395,9 @@ impl Ui {
             wake: std::sync::Arc::new(|| {}),
             meters: Meters::new(),
             summarizing: None,
+            summary_draft: String::new(),
+            closing: None,
+            app: None,
             reviewing: None,
             card: 0,
             revealed: false,
@@ -654,21 +674,39 @@ impl Ui {
         self.status = Some((msg.into(), true));
     }
 
+    /// Writes the session if it changed, or takes in what changed in its file.
     fn save(&mut self, i: usize) {
         if self.demo {
             return;
         }
-        if let Some(m) = self.meetings.get(i) {
-            match m.save() {
-                Ok(()) => {
-                    let file = m.file.clone();
-                    self.unsaved.remove(&file);
+        let Some(m) = self.meetings.get_mut(i) else { return };
+        let (notes, subject) = (m.notes.clone(), m.subject.clone());
+        let result = m.save();
+        let file = m.file.clone();
+        // The boxes must show what was taken in, or typing would bring the old text back.
+        if self.selected == Some(i) {
+            let m = &self.meetings[i];
+            if m.notes != notes {
+                self.notes = TextEdit::new(m.notes.clone());
+            }
+            if m.subject != subject {
+                self.subject = TextEdit::new(m.subject.clone());
+            }
+            self.card = self.card.min(m.review.len().saturating_sub(1));
+        }
+        match result {
+            Ok(saved) => {
+                self.unsaved.remove(&file);
+                let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match saved {
+                    Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. Both versions are kept; the other one is \"{}\".", name(&file), name(&copy))),
+                    Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
+                    Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
                 }
-                Err(e) => {
-                    let file = m.file.clone();
-                    self.unsaved.insert(file);
-                    self.warn(format!("Could not save the session: {e}"));
-                }
+            }
+            Err(e) => {
+                self.unsaved.insert(file);
+                self.warn(format!("Could not save the session: {e}"));
             }
         }
     }
@@ -739,6 +777,10 @@ impl Ui {
             return;
         }
         self.relocate_pending.remove(file);
+        self.save(i); // take in outside edits before the file moves
+        if self.unsaved.contains(file) {
+            return;
+        }
         let taken: Vec<PathBuf> = self.meetings.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.file.clone()).collect();
         let notes_dir = self.config.notes_dir.clone();
         match self.meetings[i].relocate(&notes_dir, &taken) {
@@ -801,11 +843,18 @@ impl Ui {
         }
         self.save_current();
         self.selected = Some(i);
+        // Show the file as it is now.
+        if !self.meetings[i].source.is_empty() {
+            self.save(i);
+        }
         self.notebook = None;
         self.nb_review = false;
         self.notes = TextEdit::new(self.meetings[i].notes.clone());
         self.subject = TextEdit::new(self.meetings[i].subject.clone());
         self.view = default_view(&self.meetings[i]);
+        if self.summarizing.as_deref() == Some(self.meetings[i].file.as_path()) {
+            self.view = View::Summary;
+        }
         self.reset_review();
         self.ask_all = false;
         self.ask_input = TextEdit::new("");
@@ -899,7 +948,9 @@ impl Ui {
         let end_ms = self.elapsed_ms();
         // The class is over: let the screen lock again while the transcript finishes.
         self.awake.set(false);
-        if let Rec::Live { handle, offset_ms, file, .. } = std::mem::replace(&mut self.rec, Rec::Idle) {
+        // Only a live capture changes state; one already finishing stays as it is.
+        let live = matches!(self.rec, Rec::Live { .. }).then(|| std::mem::replace(&mut self.rec, Rec::Idle));
+        if let Some(Rec::Live { handle, offset_ms, file, .. }) = live {
             if let Some(h) = handle {
                 h.stop();
             }
@@ -927,7 +978,7 @@ impl Ui {
         let llm = Llm::from_config(&self.config).with_mode(m.mode);
         let by = llm.by();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
-        self.meetings[i].summary.clear();
+        self.summary_draft.clear();
         self.summarizing = Some(file.clone());
         self.view = View::Summary;
         std::thread::spawn(move || {
@@ -1120,6 +1171,9 @@ impl Ui {
     /// Ticks or unticks the `line`th line of a meeting's summary (a `- [ ]` task).
     fn toggle_task(&mut self, i: usize, line: usize) {
         let Some(m) = self.meetings.get_mut(i) else { return };
+        if self.summarizing.as_deref() == Some(m.file.as_path()) {
+            return; // the text on screen is the new draft, not this summary
+        }
         let mut lines: Vec<String> = m.summary.lines().map(str::to_string).collect();
         if let Some(l) = lines.get_mut(line) {
             *l = if l.contains("- [ ]") { l.replacen("- [ ]", "- [x]", 1) } else { l.replacen("- [x]", "- [ ]", 1).replacen("- [X]", "- [ ]", 1) };
@@ -1180,6 +1234,9 @@ impl Ui {
             match event {
                 Event::Line(mut line) => {
                     line.t_ms += offset;
+                    if let Some(c) = &mut self.closing {
+                        c.heard = None;
+                    }
                     if let Some(i) = target {
                         self.meetings[i].lines.push(line);
                         self.dirty.get_or_insert(self.now);
@@ -1201,7 +1258,7 @@ impl Ui {
                     if let Some(i) = target {
                         self.save(i);
                         let m = &self.meetings[i];
-                        if self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
+                        if self.closing.is_none() && self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
                             self.summarize();
                         }
                     }
@@ -1274,12 +1331,13 @@ impl Ui {
             changed = true;
             match msg {
                 LlmMsg::Delta(file, delta) => {
-                    if let Some(i) = self.index_of(&file) {
-                        self.meetings[i].summary.push_str(&delta);
+                    if self.summarizing.as_ref() == Some(&file) {
+                        self.summary_draft.push_str(&delta);
                     }
                 }
                 LlmMsg::Done(file, result, by) => {
                     self.summarizing = None;
+                    self.summary_draft.clear();
                     let i = self.index_of(&file);
                     match result {
                         Ok(summary) => {
@@ -1407,6 +1465,50 @@ fn step(at: usize, len: usize, delta: isize) -> usize {
     at.saturating_add_signed(delta).min(len - 1)
 }
 
+impl Ui {
+    /// The window's close. Stops recording and saves; returns whether the app can end now.
+    /// With a transcript still being written (or a save failing) it stays and brings the window
+    /// back to say so; closing again ends at once.
+    fn close_requested(&mut self) -> bool {
+        let again = self.closing.is_some();
+        if let Some(i) = self.selected {
+            self.meetings[i].notes = self.notes.text.clone();
+        }
+        self.stop_recording();
+        self.save_current();
+        self.retry_unsaved();
+        let pending = !matches!(self.rec, Rec::Idle);
+        if again || (!pending && self.unsaved.is_empty()) {
+            return true;
+        }
+        self.closing = Some(Closing::default());
+        self.warn(if pending {
+            "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
+        } else {
+            "Some changes could not be saved. Close again to quit without them."
+        });
+        if let Some(app) = &self.app {
+            app.open();
+        }
+        false
+    }
+
+    /// Whether a waiting close can end now: the work finished, or it took too long. A failed
+    /// save keeps the app open.
+    fn close_due(&mut self, t: f64) -> bool {
+        let idle = matches!(self.rec, Rec::Idle);
+        let Some(c) = &mut self.closing else { return false };
+        let since = *c.since.get_or_insert(t);
+        let heard = *c.heard.get_or_insert(t);
+        if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
+            return false;
+        }
+        self.save_current();
+        self.retry_unsaved();
+        self.unsaved.is_empty()
+    }
+}
+
 fn default_view(m: &Meeting) -> View {
     if m.summary.trim().is_empty() { View::Transcript } else { View::Summary }
 }
@@ -1429,6 +1531,13 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = s.autosave(t) {
         tx.wake_after(Duration::from_secs_f64(wait));
     }
+    if s.closing.is_some() {
+        if s.close_due(t) {
+            tx.quit();
+        } else {
+            tx.wake_after(Duration::from_secs(1));
+        }
+    }
     if matches!(s.rec, Rec::Live { .. }) {
         // The clock ticks once a second; the meters move on their own through `Live`.
         tx.wake_after(Duration::from_millis(250));
@@ -1438,12 +1547,12 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_close(s: &mut Ui, _: &mut Tx) {
-    if let Some(i) = s.selected {
-        s.meetings[i].notes = s.notes.text.clone();
+/// The app keeps running when its window closes (`keep_running`), so that this decides when
+/// it ends.
+fn on_close(s: &mut Ui, tx: &mut Tx) {
+    if s.close_requested() {
+        tx.quit();
     }
-    s.stop_recording();
-    s.save_current();
 }
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
@@ -2130,7 +2239,8 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
         return column("summary", c, false);
     }
     let style = markdown_style();
-    for (n, piece) in pieces(&m.summary).into_iter().enumerate() {
+    let shown = if running { &s.summary_draft } else { &m.summary };
+    for (n, piece) in pieces(shown).into_iter().enumerate() {
         c = c.child(match piece {
             Piece::Md(src) => Markdown::new(src).render(&style).key(format!("md-{n}")).pt(if n > 0 { 12.0 } else { 0.0 }),
             Piece::Task { line, done, text, due } => task_row(i, line, done, &text, due.as_deref()),
@@ -3330,9 +3440,10 @@ pub fn run(args: Vec<String>) {
         ],
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_close(on_close);
+    let mut app = App::new(spec).on_close(on_close).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
-    app.init(move || Ui::new(Some(capsule))).args(args).run();
+    let handle = app.handle();
+    app.init(move || Ui { app: Some(handle), ..Ui::new(Some(capsule)) }).args(args).run();
 }
 
 #[cfg(test)]
@@ -3375,6 +3486,84 @@ mod tests {
         assert!(ui.unsaved.is_empty());
         assert!(std::fs::read_to_string(blocker.join("a.md")).unwrap().contains("Edited"));
         assert!(ui.status.as_ref().unwrap().0.contains("Could not start the new version"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A UI over one saved session in a scratch folder.
+    fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = Meeting::new(&dir, Mode::Meeting);
+        m.notes = "notes".into();
+        m.summary = "- [ ] old summary".into();
+        m.save().unwrap();
+        let mut ui = Ui::new(None);
+        ui.config.notes_dir = dir.clone();
+        ui.meetings = vec![m];
+        ui.selected = None;
+        ui.select(0);
+        (ui, dir)
+    }
+
+    #[test]
+    fn navigating_does_not_overwrite_an_outside_edit() {
+        let (mut ui, dir) = ui_with_session("outside");
+        let file = ui.meetings[0].file.clone();
+        let edited = std::fs::read_to_string(&file).unwrap().replace("\nnotes\n", "\nedited outside\n");
+        std::fs::write(&file, &edited).unwrap();
+        ui.go_home();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        assert_eq!(ui.meetings[0].notes, "edited outside");
+        ui.select(0);
+        assert_eq!(ui.notes.text, "edited outside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_summary_stays_until_the_new_one_is_complete() {
+        let (mut ui, dir) = ui_with_session("summary");
+        let file = ui.meetings[0].file.clone();
+        let stored = || Meeting::load(&file).unwrap().summary;
+        for result in [Err("model gone".to_string()), Ok("new summary".to_string())] {
+            // As `summarize` does, without the model.
+            ui.summarizing = Some(file.clone());
+            ui.llm.0.send(LlmMsg::Delta(file.clone(), "half a".into())).unwrap();
+            ui.drain();
+            assert_eq!(ui.summary_draft, "half a");
+            ui.toggle_task(0, 0);
+            ui.go_home(); // what a save or a close in the middle writes
+            assert_eq!((ui.meetings[0].summary.as_str(), stored().as_str()), ("- [ ] old summary", "- [ ] old summary"));
+            ui.llm.0.send(LlmMsg::Done(file.clone(), result.clone(), "Test".into())).unwrap();
+            ui.drain();
+            let want = result.unwrap_or_else(|_| "- [ ] old summary".into());
+            assert_eq!((ui.meetings[0].summary.clone(), stored()), (want.clone(), want));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_for_the_transcript() {
+        let (mut ui, dir) = ui_with_session("close");
+        let file = ui.meetings[0].file.clone();
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+        assert!(!ui.close_requested(), "stays while the transcript finishes");
+        assert!(!ui.close_due(0.0));
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(CLOSE_STALL_S + 1.0), "a new phrase restarts the wait");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(CLOSE_STALL_S + 2.0));
+        assert!(ui.summarizing.is_none(), "no summary starts on the way out");
+        assert_eq!(Meeting::load(&file).unwrap().lines[0].text, "the last words");
+
+        // A transcript that never ends: the limit, or a second close.
+        ui.closing = None;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(ui.close_requested());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -32,7 +32,7 @@ always update by hand by running the new release's `install.sh`.
 | Launcher entry and icon | `~/.local/share/applications/hushnote.desktop`, `~/.local/share/icons/hicolor/256x256/apps/hushnote.png` | `--uninstall` |
 | Speech models (Parakeet, Silero VAD), ~740 MB each | `~/.local/share/hushnote/` | `--uninstall --purge` |
 | Settings | `~/.config/hushnote/` | `--uninstall --purge` |
-| Your meetings (Markdown) | `~/Documents/Hushnote/` (or the `notes_dir` in the settings) | `--uninstall --purge`, only if you say yes |
+| Your meetings (Markdown) | `~/Documents/Hushnote/` (or the `notes_dir` in the settings) | `--uninstall --purge`, only if you say yes: just the session files; other files and `exports/` stay |
 | Summary model in Ollama (if downloaded), 2.5 GB | Ollama's store | `--uninstall --purge`, only if you say yes |
 | Ollama itself (if you installed it for Hushnote) | system package | `sudo pacman -Rns ollama` |
 
@@ -61,7 +61,7 @@ rm -f ~/.local/bin/hushnote \
       ~/.local/share/applications/hushnote.desktop \
       ~/.local/share/icons/hicolor/256x256/apps/hushnote.png
 rm -rf ~/.local/share/hushnote ~/.config/hushnote
-rm -rf ~/Documents/Hushnote                        # your meetings: only if you want them gone
+rm -rf ~/Documents/Hushnote                        # meetings: only if nothing else is in there
 ollama rm qwen3:4b-instruct-2507-q4_K_M            # the summary model, if you downloaded it
 sudo systemctl disable --now ollama && sudo pacman -Rns ollama   # Ollama, if only Hushnote used it
 ```

@@ -78,6 +78,23 @@ pub struct Meeting {
     /// The questions the user asked about the notes, oldest first.
     pub questions: Vec<Turn>,
     pub lines: Vec<Line>,
+    /// The file as last read or written; empty before the first save. It tells whether the
+    /// session or the file changed since, and carries what `parse` does not model.
+    pub source: String,
+}
+
+/// What [`Meeting::save`] did.
+#[derive(Debug, PartialEq)]
+pub enum Saved {
+    /// Nothing to write.
+    Unchanged,
+    Written,
+    /// The file changed outside and the session had no changes: it now holds the file's content.
+    Reloaded,
+    /// The file was removed outside; the session's changes were written again.
+    Recreated,
+    /// Both changed the same part: the session was written, the outside version kept in this copy.
+    Conflict(PathBuf),
 }
 
 const NOTES: &str = "<!-- hushnote:notes -->";
@@ -103,7 +120,17 @@ impl Meeting {
         }
     }
 
+    /// What a save writes: [`Meeting::generate`], keeping from the file everything the session
+    /// did not change (unknown front matter, text of the user's own, untouched sections).
     pub fn to_markdown(&self) -> String {
+        if self.source.is_empty() {
+            return self.generate();
+        }
+        merge_markdown(&normalize(&self.source), self)
+    }
+
+    /// The session as Markdown, from its fields alone.
+    fn generate(&self) -> String {
         let mut md = format!("---\ntitle: \"{}\"\ndate: {}\nduration: {}\n", self.title.replace('"', "'"), self.date, clock(self.duration_ms));
         md.push_str(&format!("mode: {}\n", self.mode.as_str()));
         let subject = self.subject.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -136,13 +163,100 @@ impl Meeting {
         md
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// The fields as a save would read them back, for comparing versions.
+    fn canonical(&self) -> Meeting {
+        Meeting { source: String::new(), ..Meeting::parse(&self.file, &self.generate()) }
+    }
+
+    /// Writes the session if it changed, without overwriting what changed outside: an outside
+    /// edit is taken in when it touches other parts, and kept in a `(conflict)` copy when not.
+    pub fn save(&mut self) -> Result<Saved, String> {
+        let disk = match std::fs::read_to_string(&self.file) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", self.file.display())),
+        };
+        if self.source.is_empty() {
+            // Never read nor written: whatever is already there is not ours to replace.
+            let md = self.generate();
+            let copy = match disk {
+                Some(d) if d != md => Some(self.keep_copy(&d)?),
+                _ => None,
+            };
+            self.write(md)?;
+            return Ok(copy.map_or(Saved::Written, Saved::Conflict));
+        }
+        let base = Meeting::parse(&self.file, &self.source).canonical();
+        let ours = self.canonical();
+        let changed = ours != base;
+        let Some(disk) = disk else {
+            if !changed {
+                return Ok(Saved::Unchanged);
+            }
+            self.write(self.to_markdown())?;
+            return Ok(Saved::Recreated);
+        };
+        if disk == self.source {
+            if !changed {
+                return Ok(Saved::Unchanged);
+            }
+            self.write(self.to_markdown())?;
+            return Ok(Saved::Written);
+        }
+        if !is_session(&disk) {
+            // No longer a session (or cut short mid-write): never take it in.
+            if !changed {
+                return Ok(Saved::Unchanged);
+            }
+            let copy = self.keep_copy(&disk)?;
+            self.write(self.to_markdown())?;
+            return Ok(Saved::Conflict(copy));
+        }
+        let outside = Meeting::parse(&self.file, &disk);
+        if !changed {
+            *self = outside;
+            return Ok(Saved::Reloaded);
+        }
+        let theirs = outside.canonical();
+        let mut conflict = false;
+        macro_rules! merge {
+            ($($field:ident),*) => {$(
+                if ours.$field == base.$field {
+                    self.$field = outside.$field.clone();
+                } else if theirs.$field != base.$field && theirs.$field != ours.$field {
+                    conflict = true;
+                }
+            )*};
+        }
+        merge!(title, mode, subject, date, duration_ms, notes, summary, summary_by, review, questions, lines);
+        let copy = if conflict { Some(self.keep_copy(&disk)?) } else { None };
+        // From here the outside version is the base: it is merged in, or safe in the copy.
+        self.source = disk;
+        let md = self.to_markdown();
+        if md != self.source {
+            self.write(md)?;
+        }
+        Ok(copy.map_or(Saved::Written, Saved::Conflict))
+    }
+
+    /// Writes `text`, an outside version of this session, next to it.
+    fn keep_copy(&self, text: &str) -> Result<PathBuf, String> {
+        let stem = self.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let wanted = self.file.with_file_name(format!("{stem} (conflict).md"));
+        let copy = unique_path(&wanted, Path::new(""), &[]);
+        std::fs::write(&copy, text).map_err(|e| format!("{}: {e}", copy.display()))?;
+        Ok(copy)
+    }
+
+    fn write(&mut self, md: String) -> Result<(), String> {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let tmp = self.file.with_extension("md.tmp");
-        std::fs::write(&tmp, self.to_markdown()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| format!("{}: {e}", self.file.display()))
+        std::fs::write(&tmp, &md).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
+        self.source = md;
+        Ok(())
     }
 
     /// The path the session belongs at: `<notes_dir>/<Subject>/<YYYY-MM-DD> <Title>.md`
@@ -164,8 +278,16 @@ impl Meeting {
         if target == self.file {
             return Ok(None);
         }
+        // The move rewrites the file: only from the version this session knows.
+        match std::fs::read_to_string(&self.file) {
+            Ok(disk) if !self.source.is_empty() && disk != self.source => return Err(format!("{} changed outside Hushnote", self.file.display())),
+            // Removed outside: there is nothing to move.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.source.is_empty() => return Ok(None),
+            _ => {}
+        }
+        let md = self.to_markdown();
         let old = std::mem::replace(&mut self.file, target.clone());
-        if let Err(e) = self.save() {
+        if let Err(e) = self.write(md) {
             self.file = old;
             let _ = std::fs::remove_file(&target);
             return Err(e);
@@ -188,12 +310,14 @@ impl Meeting {
     }
 
     pub fn parse(file: &Path, md: &str) -> Meeting {
-        let mut m = Meeting { file: file.to_path_buf(), ..Default::default() };
-        let mut body = md;
+        let mut m = Meeting { file: file.to_path_buf(), source: md.to_string(), ..Default::default() };
+        let md = &normalize(md);
+        let mut body = md.as_str();
         if let Some(rest) = md.strip_prefix("---\n") {
             if let Some(end) = rest.find("\n---\n") {
                 for line in rest[..end].lines() {
-                    let Some((k, v)) = line.split_once(':') else { continue };
+                    // Indented lines belong to the user's own nested keys.
+                    let Some((k, v)) = line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])) else { continue };
                     let v = v.trim().trim_matches('"').to_string();
                     match k.trim() {
                         "title" => m.title = v,
@@ -331,14 +455,159 @@ fn parse_clock(s: &str) -> Option<u64> {
     Some(secs * 1000)
 }
 
-/// Whether a Markdown file is a Hushnote session: it has one of our section markers, or front
-/// matter with a `date:` line. Anything else in the folder (the user's own notes in an
-/// Obsidian vault) is not ours.
+/// Whether a Markdown file is a Hushnote session: a line of it starts one of our section
+/// markers (every version has written them). Anything else in the folder (the user's own notes
+/// in an Obsidian vault, dated or not) is not ours.
 pub fn is_session(md: &str) -> bool {
-    if md.contains("<!-- hushnote:") {
-        return true;
+    md.lines().any(|l| l.trim_start().starts_with("<!-- hushnote:"))
+}
+
+// ---- Rewriting a file without losing what is in it ---------------------------------------------
+
+/// Without byte order mark and with Unix line ends.
+fn normalize(md: &str) -> String {
+    md.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+}
+
+/// The front matter lines (without the `---`) and the rest.
+fn split_front_matter(md: &str) -> (Option<&str>, &str) {
+    match md.strip_prefix("---\n").and_then(|rest| rest.find("\n---\n").map(|end| (&rest[..end], &rest[end + 5..]))) {
+        Some((front, body)) => (Some(front), body),
+        None => (None, md),
     }
-    md.strip_prefix("---\n").and_then(|rest| rest.find("\n---\n").map(|end| &rest[..end])).is_some_and(|fm| fm.lines().any(|l| l.trim_start().starts_with("date:")))
+}
+
+/// The text before the first marker, and one chunk per marker (its index in `MARKERS`, and the
+/// text from the marker to the next one).
+fn split_sections(body: &str) -> (&str, Vec<(usize, &str)>) {
+    let mut at: Vec<(usize, usize)> = MARKERS.iter().enumerate().flat_map(|(rank, m)| body.match_indices(m).map(move |(i, _)| (i, rank))).collect();
+    at.sort_unstable();
+    let first = at.first().map_or(body.len(), |a| a.0);
+    let chunks = at.iter().enumerate().map(|(n, &(i, rank))| (rank, &body[i..at.get(n + 1).map_or(body.len(), |next| next.0)])).collect();
+    (&body[..first], chunks)
+}
+
+const FRONT_KEYS: [&str; 6] = ["title", "date", "duration", "mode", "subject", "summary_by"];
+
+/// The line of the top-level key `key`.
+fn front_line<'a>(front: &'a str, key: &str) -> Option<&'a str> {
+    front.lines().find(|l| front_key(l) == Some(key))
+}
+
+fn front_key(line: &str) -> Option<&str> {
+    line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])).map(|(k, _)| k.trim_end())
+}
+
+/// The lines of a list section that `parse` skips: what the user added there.
+fn own_lines(rank: usize, chunk: &str) -> Vec<&str> {
+    let mut inside = false;
+    chunk
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let heading = ["## Review questions", "## Questions I asked", "## Transcript"].contains(&line.trim_end());
+            let ours = match MARKERS[rank] {
+                REVIEW => {
+                    inside = line.starts_with("- **Q:**") || (inside && line.starts_with(' '));
+                    inside
+                }
+                QUESTIONS => {
+                    inside |= line.starts_with("### ");
+                    inside
+                }
+                TRANSCRIPT => line.starts_with("- **[") && line.contains("] ") && line.contains(":** "),
+                _ => true,
+            };
+            !ours && !heading && !line.trim().is_empty()
+        })
+        .collect()
+}
+
+/// `m` written over `source`: only what differs from what `source` says is rewritten.
+fn merge_markdown(source: &str, m: &Meeting) -> String {
+    let base = Meeting::parse(&m.file, source).canonical();
+    let now = m.canonical();
+    let (old_md, new_md) = (base.generate(), m.generate());
+    let (old_front, new_front) = (split_front_matter(&old_md).0.unwrap_or(""), split_front_matter(&new_md).0.unwrap_or(""));
+    let (front, body) = split_front_matter(source);
+
+    let changed = |key: &str| front_line(old_front, key) != front_line(new_front, key);
+    let mut lines: Vec<&str> = Vec::new();
+    match front {
+        Some(front) => {
+            for line in front.lines() {
+                match front_key(line).filter(|k| FRONT_KEYS.contains(k) && changed(k)) {
+                    Some(key) => lines.extend(front_line(new_front, key)),
+                    None => lines.push(line),
+                }
+            }
+            lines.extend(FRONT_KEYS.iter().filter(|k| changed(k) && front_line(front, k).is_none()).filter_map(|k| front_line(new_front, k)));
+        }
+        None => lines.extend(new_front.lines()),
+    }
+    let mut out = format!("---\n{}\n---\n", lines.join("\n"));
+
+    let (preamble, chunks) = split_sections(body);
+    if front.is_none() {
+        out.push('\n');
+    }
+    let old_title = format!("# {}", base.title);
+    for line in preamble.split_inclusive('\n') {
+        if base.title != now.title && line.trim_end() == old_title {
+            out.push_str(&format!("# {}\n", m.title));
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    let (_, fresh) = split_sections(split_front_matter(&new_md).1);
+    let differs = |rank: usize| match MARKERS[rank] {
+        NOTES => base.notes != now.notes,
+        SUMMARY => base.summary != now.summary,
+        REVIEW => base.review != now.review,
+        QUESTIONS => base.questions != now.questions,
+        _ => base.lines != now.lines,
+    };
+    let mut sections: Vec<(usize, String)> = Vec::new();
+    for (rank, chunk) in chunks {
+        let repeated = sections.iter().any(|s| s.0 == rank);
+        if repeated || !differs(rank) {
+            sections.push((rank, chunk.to_string()));
+            continue;
+        }
+        let new = fresh.iter().find(|f| f.0 == rank).map(|f| f.1);
+        // Lines only added to the transcript: append them, leaving the rest as it is.
+        if MARKERS[rank] == TRANSCRIPT && now.lines.starts_with(&base.lines) {
+            if let Some(new) = new {
+                let added: String = new.lines().filter(|l| l.starts_with("- **[")).skip(base.lines.len()).map(|l| format!("{l}\n")).collect();
+                let gap = if base.lines.is_empty() { "\n\n" } else { "\n" };
+                sections.push((rank, format!("{}{gap}{added}", chunk.trim_end())));
+                continue;
+            }
+        }
+        let own = own_lines(rank, chunk);
+        let mut text = new.map_or_else(String::new, str::to_string);
+        if !own.is_empty() {
+            if text.is_empty() {
+                text = format!("{}\n", MARKERS[rank]);
+            }
+            text = format!("{}\n\n{}\n\n", text.trim_end(), own.join("\n"));
+        }
+        sections.push((rank, text));
+    }
+    for (rank, chunk) in fresh {
+        if differs(rank) && !sections.iter().any(|s| s.0 == rank) {
+            let at = sections.iter().position(|s| s.0 > rank).unwrap_or(sections.len());
+            sections.insert(at, (rank, chunk.to_string()));
+        }
+    }
+    for (_, text) in sections {
+        if !text.is_empty() && !out.ends_with('\n') {
+            out.push_str("\n\n");
+        }
+        out.push_str(&text);
+    }
+    out
 }
 
 /// The folder name that holds the exports, which is never a subject folder.
@@ -698,6 +967,7 @@ mod tests {
                 Line { speaker: Speaker::Me, t_ms: 5_000, text: "Hi, shall we start?".into() },
                 Line { speaker: Speaker::Them, t_ms: 65_000, text: "Yes: the budget first.".into() },
             ],
+            source: String::new(),
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
         assert_eq!(back.title, "Planning 'Q1'");
@@ -1051,8 +1321,9 @@ mod tests {
     }
 
     #[test]
-    fn list_recognizes_front_matter_or_markers_and_breaks_ties_stably() {
-        assert!(is_session("---\ntitle: x\ndate: 2026-11-17 10:00\n---\nbody"));
+    fn list_recognizes_only_markers_and_breaks_ties_stably() {
+        assert!(!is_session("---\ntitle: x\ndate: 2026-11-17 10:00\n---\nbody"));
+        assert!(!is_session("Sessions have a `<!-- hushnote:notes -->` comment."));
         assert!(is_session("just text\n<!-- hushnote:notes -->\n"));
         assert!(!is_session("---\ntitle: x\n---\nbody date: 2026"));
         assert!(!is_session("# A note"));
@@ -1065,6 +1336,111 @@ mod tests {
         let one: Vec<_> = list(&tmp.0).into_iter().map(|m| m.title).collect();
         assert_eq!(one, ["c", "b", "a"]);
         assert_eq!(one, list(&tmp.0).into_iter().map(|m| m.title).collect::<Vec<_>>());
+    }
+
+    /// A session with things of the user's own that `parse` does not model.
+    const ANNOTATED: &str = "---\ntitle: \"Sync\"\ndate: 2026-11-17 10:00\nduration: 05:00\ntags:\n  - work\n  - date: nested\naliases: [s]\n---\n\n# Sync\n\nMy own intro, see [[Roadmap]].\n\n<!-- hushnote:notes -->\n## My notes\n\nhi\n\n<!-- hushnote:summary -->\n- [ ] Task\n\n<!-- hushnote:transcript -->\n## Transcript\n\n- **[00:05] You:** hello\n> a remark of mine\n";
+
+    fn annotated(tag: &str) -> (Scratch, Meeting) {
+        let tmp = Scratch::new(tag);
+        std::fs::write(tmp.0.join("s.md"), ANNOTATED).unwrap();
+        let m = list(&tmp.0).remove(0);
+        (tmp, m)
+    }
+
+    fn read(file: &Path) -> String {
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    #[test]
+    fn a_dated_note_of_the_users_own_is_neither_listed_nor_touched() {
+        let tmp = Scratch::new("foreign");
+        let note = "---\ndate: 2026-01-01\ntags: [x]\n---\n\n# Mine\n\nbody\n";
+        std::fs::write(tmp.0.join("mine.md"), note).unwrap();
+        assert!(list(&tmp.0).is_empty());
+        assert_eq!(read(&tmp.0.join("mine.md")), note);
+    }
+
+    #[test]
+    fn saving_an_unchanged_session_writes_nothing() {
+        let (_tmp, mut m) = annotated("unchanged");
+        assert_eq!(m.to_markdown(), ANNOTATED);
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        assert_eq!(read(&m.file), ANNOTATED);
+        std::fs::remove_file(&m.file).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        assert!(!m.file.exists(), "a session deleted outside does not come back by itself");
+    }
+
+    #[test]
+    fn a_change_keeps_what_hushnote_does_not_model() {
+        let (_tmp, mut m) = annotated("keeps");
+        m.title = "Weekly".into();
+        m.notes = "new notes".into();
+        m.subject = "Work".into();
+        m.lines.push(Line { speaker: Speaker::Them, t_ms: 9_000, text: "bye".into() });
+        assert_eq!(m.save(), Ok(Saved::Written));
+        let md = read(&m.file);
+        for kept in ["tags:\n  - work\n  - date: nested\naliases: [s]", "My own intro, see [[Roadmap]].", "> a remark of mine", "- [ ] Task", "title: \"Weekly\"", "subject: \"Work\"", "# Weekly\n", "new notes", "**[00:09]"] {
+            assert!(md.contains(kept), "missing {kept:?} in\n{md}");
+        }
+        let back = Meeting::parse(&m.file, &md);
+        assert_eq!((back.date.as_str(), back.lines.len(), back.summary.as_str()), ("2026-11-17 10:00", 2, "- [ ] Task"));
+        // Replacing a list section keeps the user's lines in it.
+        m.lines.remove(0);
+        m.save().unwrap();
+        assert!(read(&m.file).contains("> a remark of mine"));
+    }
+
+    #[test]
+    fn an_outside_edit_is_reloaded_when_there_are_no_changes() {
+        let (_tmp, mut m) = annotated("reload");
+        let edited = ANNOTATED.replace("hi\n", "edited outside\n");
+        std::fs::write(&m.file, &edited).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Reloaded));
+        assert_eq!(m.notes, "edited outside");
+        assert_eq!(read(&m.file), edited);
+    }
+
+    #[test]
+    fn outside_edits_elsewhere_are_merged_and_clashes_keep_both_versions() {
+        let (tmp, mut m) = annotated("clash");
+        std::fs::write(&m.file, ANNOTATED.replace("- [ ] Task", "- [x] Task").replace("tags:", "extra: 1\ntags:")).unwrap();
+        m.notes = "mine".into();
+        assert_eq!(m.save(), Ok(Saved::Written));
+        let md = read(&m.file);
+        assert!(md.contains("mine") && md.contains("- [x] Task") && md.contains("extra: 1"), "{md}");
+
+        let theirs = md.replace("mine", "theirs");
+        std::fs::write(&m.file, &theirs).unwrap();
+        m.notes = "mine again".into();
+        let copy = tmp.0.join("s (conflict).md");
+        assert_eq!(m.save(), Ok(Saved::Conflict(copy.clone())));
+        assert_eq!(read(&copy), theirs);
+        assert!(read(&m.file).contains("mine again"));
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+    }
+
+    #[test]
+    fn a_file_that_stopped_being_a_session_is_not_overwritten_without_a_copy() {
+        let (tmp, mut m) = annotated("gone");
+        std::fs::write(&m.file, "now just my note\n").unwrap();
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        assert_eq!(read(&m.file), "now just my note\n");
+        m.notes = "mine".into();
+        assert!(matches!(m.save(), Ok(Saved::Conflict(_))));
+        assert_eq!(read(&tmp.0.join("s (conflict).md")), "now just my note\n");
+    }
+
+    #[test]
+    fn relocating_keeps_the_users_own_content_and_refuses_an_unseen_edit() {
+        let (tmp, mut m) = annotated("move");
+        std::fs::write(&m.file, ANNOTATED.replace("hi\n", "outside\n")).unwrap();
+        assert!(m.relocate(&tmp.0, &[]).is_err());
+        m.save().unwrap();
+        m.relocate(&tmp.0, &[]).unwrap().unwrap();
+        let md = read(&m.file);
+        assert!(md.contains("aliases: [s]") && md.contains("outside") && md.contains("> a remark of mine"));
     }
 
     #[test]
