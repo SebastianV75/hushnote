@@ -49,7 +49,7 @@ pub fn load_model(path: &Path) -> Result<Arc<Model>, String> {
         ));
     }
     let model = Arc::new(Model::load(path).map_err(|e| {
-        format!("Could not load the speech model. Delete {} and download it again from Home. ({e})", path.display())
+        format!("Could not load the speech model. Try again; if it keeps failing, delete {} and download it again from Home. ({e})", path.display())
     })?);
     *slot = Some((path.to_path_buf(), model.clone()));
     Ok(model)

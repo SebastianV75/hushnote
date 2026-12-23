@@ -53,6 +53,8 @@ const RETRY: Duration = Duration::from_secs(2);
 /// A working capture delivers a block every 100 ms, silent or not. After this long without one,
 /// nothing is being recorded: `pw-record` stays open, waiting, when its device is unplugged.
 const STALL: Duration = Duration::from_secs(3);
+/// A shorter break is not worth a word, but the time it took still counts.
+const BREAK: Duration = Duration::from_millis(500);
 
 /// Told `false` when a track stops delivering audio, and `true` when it is back.
 pub type Notice = Box<dyn Fn(bool) + Send>;
@@ -125,7 +127,7 @@ fn capture_command(speaker: Speaker) -> Result<Vec<&'static str>, String> {
         return Ok(c);
     }
     if has("parec") {
-        let mut c = vec!["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1"];
+        let mut c = vec!["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=100"];
         if speaker == Speaker::Them {
             c.push("--device=@DEFAULT_MONITOR@");
         }
@@ -168,13 +170,17 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
         let began = Instant::now();
         let mut sent = 0u64;
         let mut live = true;
+        let mut broken = false; // there was a break: what comes next does not follow what was sent
+        let mut heard = began;
         let send = |pcm: Vec<f32>| tx.send(Block { speaker, pcm }).is_ok();
         let mut buf = vec![0u8; 3200]; // 100 ms of s16 mono at 16 kHz
         loop {
             let mut reader = PcmReader::default();
             while !flag.load(Ordering::Relaxed) {
-                if !readable(&out, stall) {
-                    if std::mem::take(&mut live) {
+                if !readable(&out, BREAK.min(stall)) {
+                    broken = true;
+                    if live && heard.elapsed() >= stall {
+                        live = false;
                         notice(false);
                     }
                     continue;
@@ -187,7 +193,8 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
                 if pcm.is_empty() {
                     continue;
                 }
-                if !live {
+                heard = Instant::now();
+                if broken {
                     // Positions in the track are times in the meeting: fill in what was missed.
                     let due = (began.elapsed().as_secs_f64() * RATE as f64) as u64;
                     let mut gap = due.saturating_sub(sent + pcm.len() as u64);
@@ -199,6 +206,9 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
                         sent += n;
                         gap -= n;
                     }
+                    broken = false;
+                }
+                if !live {
                     live = true;
                     notice(true);
                 }
@@ -209,6 +219,7 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
             }
             // It ended on its own (or was stopped): try again until it works or is stopped.
             end(&slot);
+            broken = true;
             if !flag.load(Ordering::Relaxed) && std::mem::take(&mut live) {
                 notice(false);
             }
@@ -338,17 +349,17 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.25));
     }
 
+    const SHORT: Duration = Duration::from_millis(300);
+    const WAIT: Duration = Duration::from_secs(20);
+
     /// Runs `script` as a capture with short waits, and returns it with its blocks and notices.
-    fn fake(script: String) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<bool>) {
+    fn fake(script: String, stall: Duration) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<bool>) {
         let (tx, blocks) = std::sync::mpsc::channel();
         let (ntx, notices) = std::sync::mpsc::channel();
         let command = vec!["sh", "-c", &*script.leak()];
-        let short = Duration::from_millis(300);
-        let c = capture(Speaker::Me, command, tx, Box::new(move |live| ntx.send(live).unwrap_or(())), short, short).unwrap();
+        let c = capture(Speaker::Me, command, tx, Box::new(move |live| ntx.send(live).unwrap_or(())), SHORT, stall).unwrap();
         (c, blocks, notices)
     }
-
-    const WAIT: Duration = Duration::from_secs(20);
 
     #[test]
     fn a_capture_that_ends_is_reported_and_started_again_in_time() {
@@ -356,27 +367,52 @@ mod tests {
         let plugged = std::env::temp_dir().join(format!("hushnote-test-mic-{}", std::process::id()));
         let _ = std::fs::remove_file(&plugged);
         let began = Instant::now();
-        let (c, blocks, notices) = fake(format!("[ -e '{}' ] || exit 1; exec cat /dev/zero", plugged.display()));
+        let (c, blocks, notices) = fake(format!("[ -e '{}' ] || exit 1; exec tr '\\0' @ < /dev/zero", plugged.display()), SHORT);
         assert_eq!(notices.recv_timeout(WAIT), Ok(false), "nothing is being recorded");
         std::thread::sleep(Duration::from_millis(700));
         assert!(notices.try_recv().is_err(), "said once, not on every try");
         assert!(blocks.try_recv().is_err());
+        let missed = began.elapsed();
         std::fs::write(&plugged, "").unwrap();
-        // The missed time arrives first, so what comes next is at its real time in the meeting.
-        let mut samples = blocks.recv_timeout(WAIT).unwrap().pcm.len();
         assert_eq!(notices.recv_timeout(WAIT), Ok(true), "it is back");
-        while samples < RATE as usize / 2 {
-            samples += blocks.recv_timeout(WAIT).unwrap().pcm.len();
+        let back = began.elapsed();
+        // The missed time arrives first, so the sound is at its real time in the meeting.
+        let mut at = 0;
+        loop {
+            let block = blocks.recv_timeout(WAIT).unwrap().pcm;
+            match block.iter().position(|&s| s != 0.0) {
+                Some(i) => break at += i,
+                None => at += block.len(),
+            }
         }
-        assert!(began.elapsed() >= Duration::from_millis(700));
+        let at = Duration::from_secs_f64(at as f64 / RATE as f64);
+        assert!(at + Duration::from_millis(150) >= missed && at <= back, "{at:?}, plugged in at {missed:?}, back by {back:?}");
         c.stop();
         let _ = std::fs::remove_file(&plugged);
     }
 
     #[test]
+    fn short_breaks_keep_the_time_without_a_word() {
+        // Like a headset changing profile: too short to report, but the breaks would add up.
+        let sound = "head -c 6400 /dev/zero | tr '\\0' @";
+        let began = Instant::now();
+        let (c, blocks, notices) = fake(format!("{sound}; sleep 0.9; {sound}; sleep 0.9; {sound}; exec sleep 60"), WAIT);
+        let (mut heard, mut at) = (0, 0);
+        while heard < 3 * 3200 {
+            let block = blocks.recv_timeout(WAIT).unwrap().pcm;
+            heard += block.iter().filter(|&&s| s != 0.0).count();
+            at += block.len();
+        }
+        let (at, now) = (at as f64 / RATE as f64, began.elapsed().as_secs_f64());
+        assert!(at >= 1.8 && at <= now + 0.2, "the last sound ends at {at} s, {now} s after the start");
+        assert!(notices.try_recv().is_err());
+        c.stop();
+    }
+
+    #[test]
     fn a_capture_that_goes_quiet_is_reported() {
         // Like `pw-record` when its device is unplugged: it stays open and sends nothing.
-        let (c, blocks, notices) = fake("head -c 6400 /dev/zero; sleep 1; head -c 6400 /dev/zero; exec sleep 60".into());
+        let (c, blocks, notices) = fake("head -c 6400 /dev/zero; sleep 1; head -c 6400 /dev/zero; exec sleep 60".into(), SHORT);
         assert_eq!(notices.recv_timeout(WAIT), Ok(false));
         assert_eq!(notices.recv_timeout(WAIT), Ok(true));
         assert_eq!(notices.recv_timeout(WAIT), Ok(false));
@@ -389,7 +425,7 @@ mod tests {
 
     #[test]
     fn stopping_while_waiting_to_try_again_returns() {
-        let (c, _blocks, notices) = fake("exit 1".into());
+        let (c, _blocks, notices) = fake("exit 1".into(), SHORT);
         assert_eq!(notices.recv_timeout(WAIT), Ok(false));
         c.stop();
     }

@@ -448,7 +448,8 @@ impl Ui {
             return;
         }
         let artifact = self.speech_artifact();
-        if models::for_path(&self.config.speech_model).is_none() {
+        // It goes to the standard folder: a model missing from another one is used from there.
+        if self.config.speech_model != artifact.path() {
             self.config.speech_model = artifact.path();
             self.save_config();
         }
@@ -903,7 +904,9 @@ impl Ui {
         let end_ms = self.elapsed_ms();
         // The class is over: let the screen lock again while the transcript finishes.
         self.awake.set(false);
-        if let Rec::Live { handle, offset_ms, file, .. } = std::mem::replace(&mut self.rec, Rec::Idle) {
+        // Only a live capture changes state; one already finishing stays as it is.
+        let live = matches!(self.rec, Rec::Live { .. }).then(|| std::mem::replace(&mut self.rec, Rec::Idle));
+        if let Some(Rec::Live { handle, offset_ms, file, .. }) = live {
             if let Some(h) = handle {
                 h.stop();
             }
@@ -1194,6 +1197,10 @@ impl Ui {
                     self.lost.retain(|s| *s != speaker);
                     if !live {
                         self.lost.push(speaker);
+                        // An older warning has been read by now; not being able to save has not passed.
+                        if self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
+                            self.status = None;
+                        }
                         set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
                     }
                 }
@@ -1395,6 +1402,18 @@ impl Ui {
             (true, false) => Some("No microphone: your voice isn't being recorded."),
             (false, true) => Some("No system audio: the other side isn't being recorded."),
             (false, false) => None,
+        }
+    }
+
+    /// What the footer says, and whether it is a warning. A track with no audio matters more than
+    /// the rest for as long as it lasts, unless the session can't be saved either. A meeting in
+    /// person may have no system audio all along: that alone doesn't cover up another warning.
+    fn footer_message(&self) -> Option<(String, bool)> {
+        let warning = self.status.as_ref().is_some_and(|s| s.1);
+        let unsaved = self.rec_file().is_some_and(|f| self.unsaved.contains(f));
+        match self.lost_message() {
+            Some(m) if !(warning && (unsaved || !self.lost.contains(&Speaker::Me))) => Some((m.to_string(), true)),
+            _ => self.status.clone(),
         }
     }
 
@@ -1906,7 +1925,7 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
         let hint = if s.is_live(m) && s.lost.contains(&Speaker::Me) {
-            "No microphone found. Connect one or turn it on in your sound settings: recording picks it up by itself."
+            "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
         } else if s.is_live(m) {
             "Listening. Phrases show up here a moment after they are spoken."
         } else if let Some((why, _)) = failure {
@@ -3001,9 +3020,8 @@ fn meter(label: &str, bars: &[Live<Color>]) -> El {
 }
 
 fn footer(s: &Ui, m: Option<&Meeting>) -> El {
-    // A track with no audio matters more than any other message, for as long as it lasts.
-    let lost = s.lost_message().map(|m| (m.to_string(), true));
-    let left = match lost.as_ref().or(s.status.as_ref()) {
+    let shown = s.footer_message();
+    let left = match &shown {
         Some((msg, warn)) => row()
             .gap(8.0)
             .center_y()
@@ -3791,9 +3809,31 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_cannot_be_saved_is_said_even_without_a_track() {
+        let (mut ui, dir) = recording_ui("lost-unsaved");
+        let says = |ui: &Ui, what: &str| ui.footer_message().is_some_and(|(m, warn)| warn && m.starts_with(what));
+        ui.lost = vec![Speaker::Them];
+        assert!(says(&ui, "No system audio"));
+        ui.warn("Could not export");
+        assert!(says(&ui, "Could not export"));
+        ui.lost.push(Speaker::Me);
+        assert!(says(&ui, "Nothing is being recorded"));
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings[0].file = blocker.join("a.md");
+        ui.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file: blocker.join("a.md") };
+        ui.save(0);
+        assert!(says(&ui, "Could not save the session"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recording_stops_when_nothing_can_be_transcribed() {
         let (mut ui, dir) = recording_ui("failed");
         ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.drain();
+        ui.stop_recording();
+        assert!(matches!(ui.rec, Rec::Finishing { .. }), "pressing Stop meanwhile changes nothing");
         ui.events.0.send(Event::Finished).unwrap();
         ui.drain();
         assert!(matches!(ui.rec, Rec::Idle));
