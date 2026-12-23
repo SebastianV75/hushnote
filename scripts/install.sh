@@ -44,6 +44,9 @@ if [[ " $* " == *" --uninstall "* ]]; then
     for dir in "$app_data" "$config_dir"; do
         if [[ "$notes_real/" == "$(realpath -m -- "$dir")/"* ]]; then
             echo "Kept $dir: your meetings folder is inside it."
+        # Whatever the settings say (they may have been edited by hand), never with sessions in it.
+        elif grep -rqsE --include='*.md' '^<!-- hushnote:[a-z]+ -->' -- "$dir"; then
+            echo "Kept $dir: there are meetings in it."
         else
             rm -rf "$dir"
             echo "Removed $dir."

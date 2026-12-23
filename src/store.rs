@@ -141,19 +141,19 @@ impl Meeting {
             md.push_str(&format!("summary_by: {}\n", self.summary_by));
         }
         md.push_str(&format!("---\n\n# {}\n\n", self.title));
-        md.push_str(&format!("{NOTES}\n## My notes\n\n{}\n\n", self.notes.trim()));
-        md.push_str(&format!("{SUMMARY}\n{}\n\n", self.summary.trim()));
+        md.push_str(&format!("{NOTES}\n## My notes\n\n{}\n\n", unmarked(self.notes.trim())));
+        md.push_str(&format!("{SUMMARY}\n{}\n\n", unmarked(self.summary.trim())));
         if !self.review.is_empty() {
             md.push_str(&format!("{REVIEW}\n## Review questions\n\n"));
             for c in &self.review {
-                md.push_str(&format!("- **Q:** {}\n  **A:** {}\n", indent(&c.question), indent(&c.answer)));
+                md.push_str(&format!("- **Q:** {}\n  **A:** {}\n", unmarked(&indent(&c.question)), unmarked(&indent(&c.answer))));
             }
             md.push('\n');
         }
         if !self.questions.is_empty() {
             md.push_str(&format!("{QUESTIONS}\n## Questions I asked\n\n"));
             for t in &self.questions {
-                md.push_str(&format!("### {}\n\n{}\n\n", t.heading(), lower_headings(&t.answer)));
+                md.push_str(&format!("### {}\n\n{}\n\n", t.heading(), unmarked(&lower_headings(&t.answer))));
             }
         }
         md.push_str(&format!("{TRANSCRIPT}\n## Transcript\n\n"));
@@ -333,11 +333,10 @@ impl Meeting {
             }
         }
         // A section runs until the next marker of any kind.
+        let (_, chunks) = split_sections(body);
         let section = |start: &str| -> String {
-            let Some(i) = body.find(start) else { return String::new() };
-            let rest = &body[i + start.len()..];
-            let j = MARKERS.iter().filter_map(|e| rest.find(e)).min().unwrap_or(rest.len());
-            rest[..j].trim().to_string()
+            let chunk = chunks.iter().find(|(rank, _)| MARKERS[*rank] == start);
+            chunk.map_or_else(String::new, |(_, text)| text[start.len()..].trim().to_string())
         };
         m.notes = section(NOTES).trim_start_matches("## My notes").trim().to_string();
         m.summary = section(SUMMARY);
@@ -364,6 +363,12 @@ impl Meeting {
     pub fn load(file: &Path) -> Option<Meeting> {
         std::fs::read_to_string(file).ok().map(|md| Meeting::parse(file, &md))
     }
+}
+
+/// Text that can go inside a section: a marker in it (a session file pasted into the notes, say)
+/// would be read back as a section of this one, hiding the real ones after it.
+fn unmarked(text: &str) -> String {
+    text.replace("<!-- hushnote:", "<!-- hushnote ")
 }
 
 /// Continuation lines of a multi-line text are indented two spaces, under the bullet; blank
@@ -407,14 +412,15 @@ impl Turn {
 }
 
 /// Headings inside an answer are pushed down to level 4 or deeper, so that the only level-3
-/// headings in the section are the turns' own questions.
+/// headings in the section are the turns' own questions. Those already there stay: a file read
+/// back and written again must not change.
 pub fn lower_headings(answer: &str) -> String {
     answer
         .trim()
         .lines()
         .map(|l| {
             let hashes = l.len() - l.trim_start_matches('#').len();
-            if (1..=6).contains(&hashes) && l[hashes..].starts_with(' ') { format!("{}{}", "#".repeat((hashes + 3).min(6)), &l[hashes..]) } else { l.to_string() }
+            if (1..=3).contains(&hashes) && l[hashes..].starts_with(' ') { format!("{}{}", "#".repeat(hashes + 3), &l[hashes..]) } else { l.to_string() }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -478,10 +484,17 @@ fn split_front_matter(md: &str) -> (Option<&str>, &str) {
 }
 
 /// The text before the first marker, and one chunk per marker (its index in `MARKERS`, and the
-/// text from the marker to the next one).
+/// text from the marker to the next one). Only a line that starts with a marker counts.
 fn split_sections(body: &str) -> (&str, Vec<(usize, &str)>) {
-    let mut at: Vec<(usize, usize)> = MARKERS.iter().enumerate().flat_map(|(rank, m)| body.match_indices(m).map(move |(i, _)| (i, rank))).collect();
-    at.sort_unstable();
+    let mut at: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for line in body.split_inclusive('\n') {
+        let text = line.trim_start();
+        if let Some(rank) = MARKERS.iter().position(|m| text.starts_with(m)) {
+            at.push((start + line.len() - text.len(), rank));
+        }
+        start += line.len();
+    }
     let first = at.first().map_or(body.len(), |a| a.0);
     let chunks = at.iter().enumerate().map(|(n, &(i, rank))| (rank, &body[i..at.get(n + 1).map_or(body.len(), |next| next.0)])).collect();
     (&body[..first], chunks)
@@ -1430,6 +1443,42 @@ mod tests {
         m.notes = "mine".into();
         assert!(matches!(m.save(), Ok(Saved::Conflict(_))));
         assert_eq!(read(&tmp.0.join("s (conflict).md")), "now just my note\n");
+    }
+
+    #[test]
+    fn a_session_file_pasted_in_a_field_does_not_hide_the_real_sections() {
+        for field in ["notes", "summary", "review", "questions"] {
+            let (_tmp, mut m) = annotated("pasted");
+            match field {
+                "notes" => m.notes = ANNOTATED.into(),
+                "summary" => m.summary = ANNOTATED.into(),
+                "review" => m.review = vec![Card { question: ANNOTATED.into(), answer: ANNOTATED.into() }],
+                _ => m.questions = vec![Turn { question: "q".into(), answer: ANNOTATED.into(), scope: String::new() }],
+            }
+            assert_eq!(m.save(), Ok(Saved::Written), "{field}");
+            m.lines.push(Line { speaker: Speaker::Them, t_ms: 9_000, text: "said after".into() });
+            assert_eq!(m.save(), Ok(Saved::Written), "{field}");
+            let back = Meeting::load(&m.file).unwrap();
+            assert_eq!(back.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["hello", "said after"], "{field}");
+            assert_eq!(m.save(), Ok(Saved::Unchanged), "{field}");
+        }
+        // A marker in the middle of a line is only text.
+        let m = Meeting::parse(Path::new("s.md"), &ANNOTATED.replace("hi\n", "see <!-- hushnote:transcript --> there\n"));
+        assert_eq!((m.notes.as_str(), m.lines.len()), ("see <!-- hushnote:transcript --> there", 1));
+    }
+
+    #[test]
+    fn an_answer_with_headings_settles_after_one_save() {
+        let (_tmp, mut m) = annotated("headings");
+        m.questions = vec![Turn { question: "q".into(), answer: "# A\n## B\n### C\n#### D\n# a comment".into(), scope: String::new() }];
+        assert_eq!(m.save(), Ok(Saved::Written));
+        let md = read(&m.file);
+        assert!(md.contains("#### A\n##### B\n###### C\n#### D\n"), "{md}");
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        let mut back = Meeting::load(&m.file).unwrap();
+        assert_eq!((back.save(), back.generate()), (Ok(Saved::Unchanged), Meeting::parse(&m.file, &back.generate()).generate()));
+        std::fs::remove_file(&m.file).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Unchanged), "a session deleted outside stays deleted");
     }
 
     #[test]

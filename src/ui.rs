@@ -122,6 +122,9 @@ const CLOSE_STALL_S: f64 = 60.0;
 const CLOSE_MAX_S: f64 = 600.0;
 /// The most results the sidebar draws; a longer list asks for more letters.
 const SEARCH_SHOWN: usize = 100;
+/// In the warning about a conflict copy, which only shows once: other messages don't replace it.
+const BOTH_KEPT: &str = "Both versions are kept";
+const CLOSE_UNSAVED: &str = "Some changes could not be saved. Close again to quit without them.";
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
 const COLUMN_WIDE: f32 = 960.0;
@@ -190,6 +193,9 @@ struct Asking {
 /// The window was closed with work pending. Times are `None` until the next poll sets them.
 #[derive(Default)]
 struct Closing {
+    /// The app ends by itself once the transcript is done. False when it stayed because a save
+    /// failed: then only closing again ends it.
+    waiting: bool,
     since: Option<f64>,
     /// When the last phrase arrived.
     heard: Option<f64>,
@@ -711,6 +717,18 @@ impl Ui {
         self.status = Some((msg.into(), true));
     }
 
+    /// Says something in passing: a warning on screen stays.
+    fn inform(&mut self, msg: impl Into<String>) {
+        if !self.status.as_ref().is_some_and(|s| s.1) {
+            self.status = Some((msg.into(), false));
+        }
+    }
+
+    /// Takes the message off, unless it is the only notice of a conflict copy.
+    fn clear_status(&mut self) {
+        self.status.take_if(|s| !s.0.contains(BOTH_KEPT));
+    }
+
     /// Writes the session if it changed, or takes in what changed in its file.
     fn save(&mut self, i: usize) {
         self.search_stale = true;
@@ -725,7 +743,9 @@ impl Ui {
         if self.selected == Some(i) {
             let m = &self.meetings[i];
             if m.notes != notes {
+                let focused = self.notes.focused;
                 self.notes = TextEdit::new(m.notes.clone());
+                self.notes.focused = focused;
             }
             if m.subject != subject {
                 self.subject = TextEdit::new(m.subject.clone());
@@ -737,7 +757,7 @@ impl Ui {
                 self.unsaved.remove(&file);
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match saved {
-                    Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. Both versions are kept; the other one is \"{}\".", name(&file), name(&copy))),
+                    Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
                     Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
                     Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
                 }
@@ -976,7 +996,7 @@ impl Ui {
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
-                self.status = None;
+                self.clear_status();
                 if let Some(c) = &self.capsule {
                     c.show();
                 }
@@ -1000,7 +1020,7 @@ impl Ui {
                 self.save(i);
             }
             self.rec = Rec::Finishing { offset_ms, end_ms, file };
-            self.status = Some(("Finishing the transcript…".into(), false));
+            self.inform("Finishing the transcript…");
         }
         set_meter(&self.meters.me, 0.0);
         set_meter(&self.meters.them, 0.0);
@@ -1289,7 +1309,7 @@ impl Ui {
                         self.dirty.get_or_insert(self.now);
                     }
                 }
-                Event::Status(s) => self.status = Some((s, false)),
+                Event::Status(s) => self.inform(s),
                 Event::Capture { speaker, live } => {
                     self.lost.retain(|s| *s != speaker);
                     if !live {
@@ -1297,7 +1317,7 @@ impl Ui {
                         // An older warning has been read by now. Not being able to save has not passed,
                         // and once stopped the warning says why.
                         if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
-                            self.status = None;
+                            self.clear_status();
                         }
                         set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
                     }
@@ -1646,11 +1666,11 @@ impl Ui {
         if again || (!pending && self.unsaved.is_empty()) {
             return true;
         }
-        self.closing = Some(Closing::default());
+        self.closing = Some(Closing { waiting: pending, ..Default::default() });
         self.warn(if pending {
             "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
         } else {
-            "Some changes could not be saved. Close again to quit without them."
+            CLOSE_UNSAVED
         });
         if let Some(app) = &self.app {
             app.open();
@@ -1659,18 +1679,29 @@ impl Ui {
     }
 
     /// Whether a waiting close can end now: the work finished, or it took too long. A failed
-    /// save keeps the app open.
+    /// save keeps the app open until it is closed again.
     fn close_due(&mut self, t: f64) -> bool {
         let idle = matches!(self.rec, Rec::Idle);
         let Some(c) = &mut self.closing else { return false };
+        if !c.waiting {
+            if self.unsaved.is_empty() {
+                self.closing = None; // saved since: the app goes on as if never closed
+            }
+            return false;
+        }
         let since = *c.since.get_or_insert(t);
         let heard = *c.heard.get_or_insert(t);
         if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
             return false;
         }
+        c.waiting = false;
         self.save_current();
         self.retry_unsaved();
-        self.unsaved.is_empty()
+        if !self.unsaved.is_empty() {
+            self.warn(CLOSE_UNSAVED);
+            return false;
+        }
+        true
     }
 }
 
@@ -1702,7 +1733,7 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     if s.closing.is_some() {
         if s.close_due(t) {
             tx.quit();
-        } else {
+        } else if s.closing.as_ref().is_some_and(|c| c.waiting) {
             tx.wake_after(Duration::from_secs(1));
         }
     }
@@ -3836,6 +3867,53 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_only_ends_when_closed_again() {
+        let (mut ui, dir) = ui_with_session("close-unsaved");
+        let blocker = dir.join("blocked");
+        let block = |ui: &mut Ui| {
+            std::fs::write(&blocker, "a file where a folder should be").unwrap();
+            ui.meetings[0].file = blocker.join("a.md");
+            ui.meetings[0].source.clear();
+        };
+        block(&mut ui);
+        assert!(!ui.close_requested());
+        for t in [0.0, 1.0, 2.0 * CLOSE_MAX_S] {
+            assert!(!ui.close_due(t));
+            assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)), "keeps saying what closing again does");
+        }
+        // The disk recovers: the app stays, and a later failure is asked about again.
+        std::fs::remove_file(&blocker).unwrap();
+        ui.retry_unsaved();
+        assert!(!ui.close_due(3.0 * CLOSE_MAX_S), "nobody asked to close now");
+        assert!(ui.closing.is_none());
+        std::fs::remove_dir_all(&blocker).unwrap();
+        block(&mut ui);
+        assert!(!ui.close_requested());
+        assert!(ui.close_requested(), "closing again quits");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conflict_notice_outlives_the_end_of_the_recording() {
+        let (mut ui, dir) = recording_ui("conflict-notice");
+        ui.save(0);
+        let file = dir.join("a.md");
+        let edited = std::fs::read_to_string(&file).unwrap().replace("## My notes\n\n", "## My notes\n\noutside\n");
+        std::fs::write(&file, edited).unwrap();
+        ui.meetings[0].notes = "inside".into();
+        ui.notes = TextEdit::new("inside");
+        ui.stop_recording();
+        assert!(dir.join("a (conflict).md").exists());
+        ui.events.0.send(Event::Status("Loading".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.status.as_ref().is_some_and(|s| s.1 && s.0.contains("a (conflict).md")), "{:?}", ui.status);
+        ui.clear_status(); // as a new recording does
+        assert!(ui.status.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
