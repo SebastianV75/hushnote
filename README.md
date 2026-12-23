@@ -67,8 +67,9 @@ captured separately, so the transcript says who spoke.
 **Your notes plus the transcript.** Write what matters to you while the meeting runs.
 Hushnote combines it with everything that was said and writes the summary around it.
 
-**English and Spanish.** It starts in Spanish. To change it, stop recording and click the
-language under your notes; each language downloads its own model once.
+**English and Spanish.** It starts in Spanish, and **New session** starts recording right away.
+To change the language, press **Stop** and click it under your notes; each language downloads its
+own model once.
 
 **Plain Markdown files.** Every meeting is one `.md` file in your Documents folder.
 Open it in any editor, sync it with the tools you already use, keep it forever.
@@ -107,7 +108,7 @@ Hushnote has no server and no analytics. These are the connections it makes:
 
 | When | Where | What is sent |
 |---|---|---|
-| You open the app, at most once a day, or press **Check now** | `api.github.com` | A question: is there a new version? To turn it off: Home › Updates › **Check automatically** |
+| You open the app, at most once a day (it tries again next time if it fails), or press **Check now** | `api.github.com` | A question: is there a new version? To turn it off: Home › Updates › **Check automatically** |
 | You press **Update** | `github.com` and its download servers | Nothing of yours |
 | You download a speech model, or press **New session** without one (740 MB) | `huggingface.co` and its download servers | Nothing of yours |
 | You open the app | The local LLM: Ollama on your own computer | A question: which models are there? |
@@ -122,8 +123,9 @@ What the LLM gets, local or not:
 - **Summary:** the transcript and your notes, then the finished summary to give it a title.
 - **Review** (study questions, in Class mode): the summary, or the transcript if there is none,
   and your notes.
-- **Ask:** your question, the previous ones, and everything in that session. If you ask about all
-  the classes in a notebook, also the summaries or notes of the others.
+- **Ask:** your question, your latest questions and their answers, and everything in that session.
+  If you ask about all the classes in a notebook, then instead of the whole session: the
+  notebook's name and each class's title, date and summary (or your notes if it has no summary).
 
 **The summary starts by itself when you stop recording**, with the service shown in the
 **Summary ·** button under your notes. That choice is remembered. If a conversation must stay in
