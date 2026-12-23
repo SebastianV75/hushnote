@@ -6,9 +6,9 @@ Linux x86-64 with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, an up
 Omarchy), PipeWire, and a CPU with AVX2 (most Intel since 2013 and AMD since 2015).
 
 ```sh
-curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.3.0/hushnote-0.3.0-linux-x86_64.tar.gz
-tar xzf hushnote-0.3.0-linux-x86_64.tar.gz
-cd hushnote-0.3.0-linux-x86_64 && ./install.sh
+curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.3.1/hushnote-0.3.1-linux-x86_64.tar.gz
+tar xzf hushnote-0.3.1-linux-x86_64.tar.gz
+cd hushnote-0.3.1-linux-x86_64 && ./install.sh
 ```
 
 Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`. On first run,
