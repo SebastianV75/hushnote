@@ -39,17 +39,50 @@ if [[ " $* " == *" --uninstall "* ]]; then
         exit 0
     fi
 
-    rm -rf "$app_data" "$config_dir"
-    echo "Removed the speech models and settings."
-
-    if [[ -d "$notes" ]]; then
-        count=$(find "$notes" -maxdepth 1 -name '*.md' | wc -l)
-        read -r -p "Delete your $count meeting(s) in $notes? This can't be undone. [y/N] " answer
-        if [[ "$answer" =~ ^[yY] ]]; then
-            rm -rf "$notes"
-            echo "Deleted the meetings."
+    # A meetings folder inside either one would go with it: then they are left alone.
+    notes_real=$(realpath -m -- "$notes")
+    for dir in "$app_data" "$config_dir"; do
+        if [[ "$notes_real/" == "$(realpath -m -- "$dir")/"* ]]; then
+            echo "Kept $dir: your meetings folder is inside it."
+        # Whatever the settings say (they may have been edited by hand), never with sessions in it.
+        elif grep -rqsE --include='*.md' '^<!-- hushnote:[a-z]+ -->' -- "$dir"; then
+            echo "Kept $dir: there are meetings in it."
         else
-            echo "Kept the meetings in $notes."
+            rm -rf "$dir"
+            echo "Removed $dir."
+        fi
+    done
+
+    # The folder may be an Obsidian vault, ~/Documents or even ~: only the sessions Hushnote
+    # wrote (front matter and a section marker) are deleted, never the folder as a whole.
+    if [[ "$notes" == /* && -d "$notes" ]]; then
+        sessions=()
+        while IFS= read -r -d '' file; do
+            if [[ "$(head -n 1 -- "$file" | tr -d '\r')" == "---" ]] && grep -qE '^<!-- hushnote:[a-z]+ -->' -- "$file"; then
+                sessions+=("$file")
+            fi
+        done < <(find -H "$notes" -mindepth 1 -name '.*' -prune -o -type f -name '*.md' -print0 2>/dev/null)
+        count=${#sessions[@]}
+        if (( count > 0 )); then
+            printf '  %s\n' "${sessions[@]}"
+            read -r -p "Delete these $count meeting(s) in $notes? This can't be undone. [y/N] " answer || answer=""
+            if [[ "$answer" =~ ^[yY] ]]; then
+                rm -f -- "${sessions[@]}"
+                # Folders left empty go too; rmdir refuses any that still holds something.
+                for file in "${sessions[@]}"; do
+                    dir=$(dirname -- "$file")
+                    while [[ "$dir" == "${notes%/}"/* ]] && rmdir -- "$dir" 2>/dev/null; do
+                        dir=$(dirname -- "$dir")
+                    done
+                done
+                rmdir -- "$notes" 2>/dev/null || true
+                echo "Deleted $count meeting(s)."
+            else
+                echo "Kept the meetings."
+            fi
+        fi
+        if [[ -d "$notes" ]]; then
+            echo "$notes is still there with whatever else it holds (other files, exports)."
         fi
     fi
 

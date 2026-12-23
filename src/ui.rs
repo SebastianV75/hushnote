@@ -1,7 +1,8 @@
 //! The window, laid out like OpenCode: a sidebar without a background of its own (Home,
 //! Search, New session, New notebook, then the notebooks, one group per subject), and a bordered main panel with the live
 //! transcript as a chat in a 720 point column, a composer for "My notes", and a footer with the
-//! notes folder and the You/Them level meters. After the meeting the summary reads like an
+//! notes folder and the You/Them level meters. Typing in Search (Ctrl+F) turns the sidebar list
+//! into results from every session (see `search`). After the meeting the summary reads like an
 //! assistant's answer: Key points, Decisions, Action items (checkboxes, due day on the right)
 //! and Open questions, with the headings in the meeting's language.
 //!
@@ -13,19 +14,20 @@ use crate::config::{Config, Summaries};
 use crate::export;
 use crate::inhibit::Awake;
 use crate::llm::{self, Llm, Scope, clock};
+use crate::search;
 use crate::session::{Event, Line, Recording};
-use crate::store::{self, Card, Meeting, Mode, Turn};
+use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
-    Align, App, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, TextEdit, Tx,
-    Waker, col, el, icon, row, text, text_input,
+    Align, App, AppHandle, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, TextEdit, Tx,
+    Span, Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use crate::{models, ollama};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -114,6 +116,16 @@ const AUTOSAVE_S: f64 = 2.0;
 /// arrive constantly). A crash loses up to this interval plus the phrase still being spoken and
 /// whatever is queued for transcription.
 const REC_AUTOSAVE_S: f64 = 15.0;
+/// On close the app waits for the transcript, giving up after this long without a new phrase,
+/// or after [`CLOSE_MAX_S`] in all.
+const CLOSE_STALL_S: f64 = 60.0;
+const CLOSE_MAX_S: f64 = 600.0;
+/// The most results the sidebar draws; a longer list asks for more letters.
+const SEARCH_SHOWN: usize = 100;
+/// In the warning about a conflict copy, which only shows once: other messages don't replace it.
+const BOTH_KEPT: &str = "Both versions are kept";
+const SAVE_FAILED: &str = "Could not save the session";
+const CLOSE_UNSAVED: &str = "Some changes could not be saved. Close again to quit without them.";
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
 const COLUMN_WIDE: f32 = 960.0;
@@ -177,6 +189,17 @@ struct Asking {
     /// The subject when it is about all its classes, else empty.
     scope: String,
     partial: String,
+}
+
+/// The window was closed with work pending. Times are `None` until the next poll sets them.
+#[derive(Default)]
+struct Closing {
+    /// The app ends by itself once the transcript is done. False when it stayed because a save
+    /// failed: then only closing again ends it.
+    waiting: bool,
+    since: Option<f64>,
+    /// When the last phrase arrived.
+    heard: Option<f64>,
 }
 
 enum Rec {
@@ -267,6 +290,26 @@ impl Updates {
     }
 }
 
+/// The sidebar's search box and what it found.
+struct Search {
+    edit: TextEdit,
+    /// What `hits` answers, or will answer while `pending` (`search::needle` of the box).
+    needle: String,
+    hits: Vec<search::Hit>,
+    /// A new query is still being searched, so `hits` belong to the previous one.
+    pending: bool,
+    /// The highlighted result.
+    at: usize,
+}
+
+impl Search {
+    fn new(query: &str) -> Search {
+        let mut edit = TextEdit::new(query);
+        edit.focused = true;
+        Search { edit, needle: String::new(), hits: Vec::new(), pending: false, at: 0 }
+    }
+}
+
 struct Meters {
     me: Vec<Live<Color>>,
     them: Vec<Live<Color>>,
@@ -311,6 +354,9 @@ pub struct Ui {
     summarizing: Option<PathBuf>,
     /// The summary being written; it replaces the stored one only once it is complete.
     summary_draft: String,
+    closing: Option<Closing>,
+    /// To bring the window back while a close waits.
+    app: Option<AppHandle<Ui>>,
     /// The class whose review questions are being written.
     reviewing: Option<PathBuf>,
     /// The card on screen in the review, and whether its answer is showing.
@@ -329,7 +375,13 @@ pub struct Ui {
     warned: HashSet<PathBuf>,
     /// Sessions whose last save failed: their edits live only in memory until a save works.
     unsaved: HashSet<PathBuf>,
-    search: Option<TextEdit>,
+    search: Option<Search>,
+    /// Results from the search threads, with the number of the search they answer.
+    found: (Sender<(u64, Vec<search::Hit>)>, Receiver<(u64, Vec<search::Hit>)>),
+    /// The number of the latest search; older ones stop and their results are dropped.
+    search_seq: Arc<AtomicU64>,
+    /// A session was saved or moved since the results were made.
+    search_stale: bool,
     /// When the open meeting changed without being saved yet.
     dirty: Option<f64>,
     /// The subject of the open session was edited since the last save: it may need a new folder.
@@ -384,6 +436,8 @@ impl Ui {
             meters: Meters::new(),
             summarizing: None,
             summary_draft: String::new(),
+            closing: None,
+            app: None,
             reviewing: None,
             card: 0,
             revealed: false,
@@ -395,6 +449,9 @@ impl Ui {
             warned: HashSet::new(),
             unsaved: HashSet::new(),
             search: None,
+            found: mpsc::channel(),
+            search_seq: Arc::new(AtomicU64::new(0)),
+            search_stale: false,
             dirty: None,
             subject_touched: false,
             relocate_pending: HashSet::new(),
@@ -661,21 +718,57 @@ impl Ui {
         self.status = Some((msg.into(), true));
     }
 
+    /// Says something in passing: a warning on screen stays.
+    fn inform(&mut self, msg: impl Into<String>) {
+        if !self.status.as_ref().is_some_and(|s| s.1) {
+            self.status = Some((msg.into(), false));
+        }
+    }
+
+    /// Takes the message off, unless it is the only notice of a conflict copy.
+    fn clear_status(&mut self) {
+        self.status.take_if(|s| !s.0.contains(BOTH_KEPT));
+    }
+
+    /// Writes the session if it changed, or takes in what changed in its file.
     fn save(&mut self, i: usize) {
+        self.search_stale = true;
         if self.demo {
             return;
         }
-        if let Some(m) = self.meetings.get(i) {
-            match m.save() {
-                Ok(()) => {
-                    let file = m.file.clone();
-                    self.unsaved.remove(&file);
+        let Some(m) = self.meetings.get_mut(i) else { return };
+        let (notes, subject) = (m.notes.clone(), m.subject.clone());
+        let result = m.save();
+        let file = m.file.clone();
+        // The boxes must show what was taken in, or typing would bring the old text back.
+        if self.selected == Some(i) {
+            let m = &self.meetings[i];
+            if m.notes != notes {
+                let focused = self.notes.focused;
+                self.notes = TextEdit::new(m.notes.clone());
+                self.notes.focused = focused;
+            }
+            if m.subject != subject {
+                self.subject = TextEdit::new(m.subject.clone());
+            }
+            self.card = self.card.min(m.review.len().saturating_sub(1));
+        }
+        match result {
+            Ok(saved) => {
+                self.unsaved.remove(&file);
+                if self.unsaved.is_empty() {
+                    self.status.take_if(|s| s.0.starts_with(SAVE_FAILED) || s.0 == CLOSE_UNSAVED); // no longer true
                 }
-                Err(e) => {
-                    let file = m.file.clone();
-                    self.unsaved.insert(file);
-                    self.warn(format!("Could not save the session: {e}"));
+                let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match saved {
+                    Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
+                    Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
+                    Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
                 }
+            }
+            Err(e) => {
+                self.unsaved.insert(file);
+                self.warn(format!("{SAVE_FAILED}: {e}"));
             }
         }
     }
@@ -720,8 +813,8 @@ impl Ui {
             // The same save failure again: do not bring back a warning the user dismissed.
             // Any other message (a failed move, a different error) is shown.
             let repeat = self.unsaved == before
-                && self.status.as_ref().is_some_and(|s| s.0.starts_with("Could not save the session"))
-                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref());
+                && self.status.as_ref().is_some_and(|s| s.0.starts_with(SAVE_FAILED))
+                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref() || s.0 == CLOSE_UNSAVED);
             if repeat {
                 self.status = status;
             }
@@ -746,10 +839,15 @@ impl Ui {
             return;
         }
         self.relocate_pending.remove(file);
+        self.save(i); // take in outside edits before the file moves
+        if self.unsaved.contains(file) {
+            return;
+        }
         let taken: Vec<PathBuf> = self.meetings.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.file.clone()).collect();
         let notes_dir = self.config.notes_dir.clone();
         match self.meetings[i].relocate(&notes_dir, &taken) {
             Ok(Some(old)) => {
+                self.search_stale = true;
                 self.unsaved.remove(&old);
                 let new = self.meetings[i].file.clone();
                 if self.unseen.remove(&old) {
@@ -808,6 +906,10 @@ impl Ui {
         }
         self.save_current();
         self.selected = Some(i);
+        // Show the file as it is now.
+        if !self.meetings[i].source.is_empty() {
+            self.save(i);
+        }
         self.notebook = None;
         self.nb_review = false;
         self.notes = TextEdit::new(self.meetings[i].notes.clone());
@@ -894,10 +996,11 @@ impl Ui {
         ) {
             Ok(handle) => {
                 self.lost.clear();
+                self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
-                self.status = None;
+                self.clear_status();
                 if let Some(c) = &self.capsule {
                     c.show();
                 }
@@ -921,7 +1024,7 @@ impl Ui {
                 self.save(i);
             }
             self.rec = Rec::Finishing { offset_ms, end_ms, file };
-            self.status = Some(("Finishing the transcript…".into(), false));
+            self.inform("Finishing the transcript…");
         }
         set_meter(&self.meters.me, 0.0);
         set_meter(&self.meters.them, 0.0);
@@ -1186,6 +1289,12 @@ impl Ui {
     /// Takes what the background threads sent. Returns whether anything changed.
     fn drain(&mut self) -> bool {
         let mut changed = false;
+        while let Ok((seq, hits)) = self.found.1.try_recv() {
+            if seq == self.search_seq.load(Ordering::Relaxed) {
+                changed = true;
+                self.show_results(hits);
+            }
+        }
         while let Ok(event) = self.events.1.try_recv() {
             changed = true;
             let offset = match &self.rec {
@@ -1196,12 +1305,15 @@ impl Ui {
             match event {
                 Event::Line(mut line) => {
                     line.t_ms += offset;
+                    if let Some(c) = &mut self.closing {
+                        c.heard = None;
+                    }
                     if let Some(i) = target {
                         self.meetings[i].lines.push(line);
                         self.dirty.get_or_insert(self.now);
                     }
                 }
-                Event::Status(s) => self.status = Some((s, false)),
+                Event::Status(s) => self.inform(s),
                 Event::Capture { speaker, live } => {
                     self.lost.retain(|s| *s != speaker);
                     if !live {
@@ -1209,7 +1321,7 @@ impl Ui {
                         // An older warning has been read by now. Not being able to save has not passed,
                         // and once stopped the warning says why.
                         if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
-                            self.status = None;
+                            self.clear_status();
                         }
                         set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
                     }
@@ -1237,7 +1349,7 @@ impl Ui {
                     if let Some(i) = target {
                         self.save(i);
                         let m = &self.meetings[i];
-                        if self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
+                        if self.closing.is_none() && self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
                             self.summarize();
                         }
                     }
@@ -1418,12 +1530,14 @@ impl Ui {
 
     /// What the footer says, and whether it is a warning. A track with no audio matters more than
     /// the rest for as long as it lasts, unless the session can't be saved either. A meeting in
-    /// person may have no system audio all along: that alone doesn't cover up another warning.
+    /// person may have no system audio all along: that alone doesn't cover up another warning, except
+    /// the one about a conflict copy, which is still there after stopping.
     fn footer_message(&self) -> Option<(String, bool)> {
         let warning = self.status.as_ref().is_some_and(|s| s.1);
+        let conflict = self.status.as_ref().is_some_and(|s| s.0.contains(BOTH_KEPT));
         let unsaved = self.rec_file().is_some_and(|f| self.unsaved.contains(f));
         match self.lost_message() {
-            Some(m) if !(warning && (unsaved || !self.lost.contains(&Speaker::Me))) => Some((m.to_string(), true)),
+            Some(m) if !(warning && (unsaved || !(conflict || self.lost.contains(&Speaker::Me)))) => Some((m.to_string(), true)),
             _ => self.status.clone(),
         }
     }
@@ -1450,15 +1564,87 @@ impl Ui {
         }
     }
 
-    fn matches_search(&self, m: &Meeting) -> bool {
-        let Some(q) = self.search.as_ref().map(|e| e.text.trim().to_lowercase()).filter(|q| !q.is_empty()) else {
-            return true;
+    /// Opens the search box, or goes back to it.
+    fn open_search(&mut self) {
+        match &mut self.search {
+            Some(search) => search.edit.focused = true,
+            None => self.search = Some(Search::new("")),
+        }
+    }
+
+    fn close_search(&mut self) {
+        self.search = None;
+        self.search_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the sidebar shows results instead of the notebooks.
+    fn searching(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| !s.needle.is_empty())
+    }
+
+    /// The box changed: search for what it says now.
+    fn query_changed(&mut self) {
+        let Some(search) = &mut self.search else { return };
+        let needle = search::needle(&search.edit.text);
+        if needle == search.needle {
+            return;
+        }
+        search.needle = needle;
+        search.at = 0;
+        search.pending = !search.needle.is_empty();
+        if search.needle.is_empty() {
+            search.hits.clear();
+            self.search_seq.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.run_search();
+        }
+    }
+
+    /// Searches a copy of every session on another thread, newest first; the results arrive in
+    /// [`Ui::drain`]. A later search cancels this one.
+    fn run_search(&mut self) {
+        let Some(needle) = self.search.as_ref().map(|s| s.needle.clone()).filter(|n| !n.is_empty()) else { return };
+        let mut order: Vec<&Meeting> = self.meetings.iter().collect();
+        order.sort_by(|a, b| b.date.cmp(&a.date));
+        let docs: Vec<search::Doc> = order.into_iter().map(search::Doc::from).collect();
+        let seq = self.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (latest, tx, wake) = (self.search_seq.clone(), self.found.0.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            if let Some(hits) = search::search(&docs, &needle, || latest.load(Ordering::Relaxed) != seq) {
+                let _ = tx.send((seq, hits));
+                wake();
+            }
+        });
+    }
+
+    /// A new query starts at its first result; a refresh keeps the highlighted session.
+    fn show_results(&mut self, hits: Vec<search::Hit>) {
+        let Some(search) = &mut self.search else { return };
+        let kept = (!search.pending).then(|| search.hits.get(search.at)).flatten();
+        search.at = kept.and_then(|k| hits.iter().position(|h| h.file == k.file)).filter(|&i| i < SEARCH_SHOWN).unwrap_or(0);
+        search.hits = hits;
+        search.pending = false;
+    }
+
+    /// Moves the highlight; returns the result it is on.
+    fn step_result(&mut self, delta: isize) -> Option<usize> {
+        let search = self.search.as_mut().filter(|s| !s.hits.is_empty())?;
+        search.at = step(search.at, search.hits.len().min(SEARCH_SHOWN), delta);
+        Some(search.at)
+    }
+
+    /// Opens the session of result `n`, on the view that has the match. The search stays.
+    fn open_result(&mut self, n: usize) {
+        let Some(search) = self.search.as_mut().filter(|s| !s.pending) else { return };
+        let Some((file, field)) = search.hits.get(n).map(|h| (h.file.clone(), h.field)) else { return };
+        search.at = n;
+        let Some(i) = self.index_of(&file) else { return };
+        self.select(i);
+        self.view = match field {
+            search::Field::Summary => View::Summary,
+            search::Field::Notes | search::Field::Transcript => View::Transcript,
+            search::Field::Title | search::Field::Subject => default_view(&self.meetings[i]),
         };
-        m.title.to_lowercase().contains(&q)
-            || m.subject.to_lowercase().contains(&q)
-            || m.notes.to_lowercase().contains(&q)
-            || m.summary.to_lowercase().contains(&q)
-            || m.lines.iter().any(|l| l.text.to_lowercase().contains(&q))
     }
 }
 
@@ -1468,6 +1654,65 @@ fn step(at: usize, len: usize, delta: isize) -> usize {
         return 0;
     }
     at.saturating_add_signed(delta).min(len - 1)
+}
+
+impl Ui {
+    /// The window's close. Stops recording and saves; returns whether the app can end now.
+    /// With a transcript still being written (or a save failing) it stays and brings the window
+    /// back to say so; closing again ends at once.
+    fn close_requested(&mut self) -> bool {
+        let again = self.closing.is_some();
+        if let Some(i) = self.selected {
+            self.meetings[i].notes = self.notes.text.clone();
+        }
+        self.stop_recording();
+        self.save_current();
+        self.retry_unsaved();
+        let pending = !matches!(self.rec, Rec::Idle);
+        if again || (!pending && self.unsaved.is_empty()) {
+            return true;
+        }
+        self.closing = Some(Closing { waiting: pending, ..Default::default() });
+        if !self.unsaved.is_empty() {
+            self.dirty.get_or_insert(self.now); // the autosave keeps trying
+        }
+        self.warn(if pending {
+            "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
+        } else {
+            CLOSE_UNSAVED
+        });
+        if let Some(app) = &self.app {
+            app.open();
+        }
+        false
+    }
+
+    /// Whether a waiting close can end now: the work finished, or it took too long. A failed
+    /// save keeps the app open until it is closed again.
+    fn close_due(&mut self, t: f64) -> bool {
+        let idle = matches!(self.rec, Rec::Idle);
+        let Some(c) = &mut self.closing else { return false };
+        if !c.waiting {
+            if self.unsaved.is_empty() {
+                self.closing = None; // saved since: the app goes on as if never closed
+            }
+            return false;
+        }
+        let since = *c.since.get_or_insert(t);
+        let heard = *c.heard.get_or_insert(t);
+        if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
+            return false;
+        }
+        c.waiting = false;
+        self.save_current();
+        self.retry_unsaved();
+        if !self.unsaved.is_empty() {
+            self.dirty.get_or_insert(self.now);
+            self.warn(CLOSE_UNSAVED);
+            return false;
+        }
+        true
+    }
 }
 
 fn default_view(m: &Meeting) -> View {
@@ -1483,15 +1728,27 @@ fn setup(s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     s.now = t;
     let mut changed = s.drain();
+    if std::mem::take(&mut s.search_stale) {
+        s.run_search();
+    }
     s.updates.blocked.store(s.update_blocker().is_some(), Ordering::Relaxed);
     if std::mem::take(&mut s.updates.restart) {
         s.relaunch();
         changed = true;
     }
+    let status = s.status.clone();
     s.retry_relocations();
     if let Some(wait) = s.autosave(t) {
         tx.wake_after(Duration::from_secs_f64(wait));
     }
+    if s.closing.is_some() {
+        if s.close_due(t) {
+            tx.quit();
+        } else if s.closing.is_some() {
+            tx.wake_after(Duration::from_secs(1));
+        }
+    }
+    changed |= s.status != status;
     if matches!(s.rec, Rec::Live { .. }) {
         // The clock ticks once a second; the meters move on their own through `Live`.
         tx.wake_after(Duration::from_millis(250));
@@ -1501,12 +1758,26 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_close(s: &mut Ui, _: &mut Tx) {
-    if let Some(i) = s.selected {
-        s.meetings[i].notes = s.notes.text.clone();
+/// Keys no control took: Ctrl+F searches, Escape closes the search.
+fn on_key(s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('f') {
+        s.open_search();
+        tx.focus("search-input", false);
+        return true;
     }
-    s.stop_recording();
-    s.save_current();
+    if matches!(ev.key, rune::Key::Escape) && s.search.is_some() {
+        s.close_search();
+        return true;
+    }
+    false
+}
+
+/// The app keeps running when its window closes (`keep_running`), so that this decides when
+/// it ends.
+fn on_close(s: &mut Ui, tx: &mut Tx) {
+    if s.close_requested() {
+        tx.quit();
+    }
 }
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
@@ -1546,7 +1817,7 @@ fn sidebar(s: &Ui) -> El {
     let mut nav = col().w_full().gap(2.0);
     nav = nav.child(nav_item("nav-home", &HOME, "Home", s.selected.is_none() && s.notebook.is_none(), |s: &mut Ui| s.go_home()));
     nav = match &s.search {
-        Some(edit) => nav.child(
+        Some(search) => nav.child(
             row()
                 .key("nav-search")
                 .w_full()
@@ -1559,26 +1830,38 @@ fn sidebar(s: &Ui) -> El {
                 .border(1.0, P::line())
                 .child(icon(&SEARCH, 17.0).color(P::secondary()))
                 .child(
-                    text_input(edit, sans(14.5, 400.0))
+                    text_input(&search.edit, sans(14.5, 400.0))
                         .key("search-input")
+                        .label("Search all sessions")
+                        // Else closing hands the focus, and the typing, to the subject box.
+                        .focus_return("nav-search")
                         .grow(1.0)
                         .min_w(0.0)
                         .color(P::text())
-                        .placeholder("Search", P::dim())
+                        .placeholder("Search all sessions", P::dim())
                         .caret(P::accent(), Color { a: 0.35, ..P::accent() })
-                        .on_edit(|s: &mut Ui| s.search.as_mut().expect("search open"))
-                        .on_input_key(|s: &mut Ui, ev: &rune::KeyEvent, _: &mut Tx| {
-                            if matches!(ev.key, rune::Key::Escape) {
-                                s.search = None;
-                                return true;
+                        .on_edit(|s: &mut Ui| &mut s.search.as_mut().expect("search open").edit)
+                        .on_input_change(|s: &mut Ui, _: &mut Tx| s.query_changed())
+                        .on_input_key(|s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
+                            match ev.key {
+                                rune::Key::Escape => s.close_search(),
+                                rune::Key::Enter => {
+                                    if let Some(at) = s.search.as_ref().map(|s| s.at) {
+                                        s.open_result(at);
+                                    }
+                                }
+                                rune::Key::Up | rune::Key::Down => {
+                                    if let Some(at) = s.step_result(if matches!(ev.key, rune::Key::Up) { -1 } else { 1 }) {
+                                        tx.scroll_into_view(format!("hit-{at}"));
+                                    }
+                                }
+                                _ => return false,
                             }
-                            false
+                            true
                         }),
                 ),
         ),
-        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| {
-            s.search = Some(TextEdit::new(""));
-        })),
+        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| s.open_search()).focusable(true).help("Search all sessions (Ctrl+F)")),
     };
     let recording = !matches!(s.rec, Rec::Idle);
     let mut new = nav_item("nav-new", &NEW, "New session", false, |s: &mut Ui| s.new_meeting());
@@ -1642,28 +1925,10 @@ fn sidebar(s: &Ui) -> El {
         }
     };
 
-    let mut list = col().key("meetings").w_full().gap(2.0);
-    let groups = store::notebooks(&s.meetings);
-    let mut shown = 0;
-    for g in &groups {
-        let hits: Vec<usize> = g.indices.iter().copied().filter(|&i| s.matches_search(&s.meetings[i])).collect();
-        if hits.is_empty() {
-            continue;
-        }
-        shown += hits.len();
-        let holds_selected = s.selected.is_some_and(|i| g.indices.contains(&i));
-        let open = holds_selected || !s.closed.contains(&g.key);
-        list = list.child(group_header(s, g, hits.len(), open));
-        if open {
-            for i in hits {
-                list = list.child(session_row(s, i));
-            }
-        }
-    }
-    if shown == 0 {
-        let msg = if s.meetings.is_empty() { "No sessions yet" } else { "Nothing matches" };
-        list = list.child(text(msg).font(sans(13.0, 400.0)).color(P::dim()).px(10.0).py(8.0));
-    }
+    let list = match &s.search {
+        Some(search) if s.searching() => result_list(s, search),
+        _ => notebook_list(s),
+    };
 
     col()
         .key("sidebar")
@@ -1678,6 +1943,80 @@ fn sidebar(s: &Ui) -> El {
         .child(nav)
         .child(list.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0))
         .children(update_notice(s))
+}
+
+/// The sidebar's sessions, grouped into notebooks.
+fn notebook_list(s: &Ui) -> El {
+    let mut list = col().key("meetings").w_full().gap(2.0);
+    for g in &store::notebooks(&s.meetings) {
+        let holds_selected = s.selected.is_some_and(|i| g.indices.contains(&i));
+        let open = holds_selected || !s.closed.contains(&g.key);
+        list = list.child(group_header(s, g, g.indices.len(), open));
+        if open {
+            for &i in &g.indices {
+                list = list.child(session_row(s, i));
+            }
+        }
+    }
+    if s.meetings.is_empty() {
+        list = list.child(text("No sessions yet").font(sans(13.0, 400.0)).color(P::dim()).px(10.0).py(8.0));
+    }
+    list
+}
+
+/// What the search found, in place of the notebooks.
+fn result_list(s: &Ui, search: &Search) -> El {
+    let note = |t: String| text(t).font(sans(13.0, 400.0)).color(P::dim()).wrap().px(10.0).py(8.0);
+    let mut list = col().key("results").w_full().gap(2.0);
+    let n = search.hits.len();
+    list = list.child(note(match n {
+        0 if search.pending => "Searching…".to_string(),
+        0 => "Nothing matches".to_string(),
+        1 => "1 result".to_string(),
+        _ => format!("{n} results"),
+    }));
+    let places: HashMap<&Path, usize> = s.meetings.iter().enumerate().map(|(i, m)| (m.file.as_path(), i)).collect();
+    for (k, hit) in search.hits.iter().take(SEARCH_SHOWN).enumerate() {
+        if let Some(&i) = places.get(hit.file.as_path()) {
+            list = list.child(result_row(&s.meetings[i], hit, k, k == search.at));
+        }
+    }
+    if n > SEARCH_SHOWN {
+        list = list.child(note(format!("Showing the {SEARCH_SHOWN} newest. Type more to narrow it down.")));
+    }
+    list
+}
+
+/// One result: the session's title and date, then the fragment with the match standing out.
+fn result_row(m: &Meeting, hit: &search::Hit, n: usize, highlighted: bool) -> El {
+    let label = format!("{}: ", hit.field.label());
+    let fragment = format!("{label}{}{}{}", hit.before, hit.matched, hit.after);
+    let from = label.len() + hit.before.len();
+    let mut spans = vec![Span::new(0, label.len()).color(P::dim())];
+    if !hit.matched.is_empty() {
+        spans.push(Span::new(from, from + hit.matched.len()).color(P::text()).bg(Color { a: 0.35, ..P::accent() }, 1.0));
+    }
+    col()
+        .key(format!("hit-{n}"))
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(3.0)
+        .radius(9.0)
+        .fill(if highlighted { P::raised() } else { P::clear() })
+        .hover(P::raised())
+        .role("button")
+        .label(format!("{}, {}. {fragment}", m.title, short_date(&m.date)))
+        .on_press(move |s: &mut Ui| s.open_result(n))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(m.title.clone()).font(sans(14.0, 500.0)).color(P::text()).truncate().min_w(0.0).grow(1.0))
+                .child(text(short_date(&m.date)).font(sans(12.5, 400.0)).color(P::dim())),
+        )
+        .child(text(fragment).spans(spans).font(sans(12.5, 400.0).lh(17.0)).color(P::secondary()).max_lines(3).w_full())
 }
 
 /// A notebook's heading: a chevron that opens and closes it, the name (opens the cover, and
@@ -3243,6 +3582,19 @@ fn scene_demo(s: &mut Ui) {
     s.warned.insert(s.meetings[4].file.clone());
 }
 
+/// A search across the demo meetings and classes, with its results in the sidebar.
+fn scene_search(s: &mut Ui) {
+    scene_demo(s);
+    s.meetings.extend(demo_classes());
+    let mut search = Search::new("limit");
+    search.needle = search::needle("limit");
+    let mut docs: Vec<&Meeting> = s.meetings.iter().collect();
+    docs.sort_by(|a, b| b.date.cmp(&a.date));
+    let docs: Vec<search::Doc> = docs.into_iter().map(search::Doc::from).collect();
+    search.hits = search::search(&docs, "limit", || false).unwrap_or_default();
+    s.search = Some(search);
+}
+
 fn scene_transcript(s: &mut Ui) {
     scene_demo(s);
     s.view = View::Transcript;
@@ -3377,6 +3729,7 @@ pub fn run(args: Vec<String>) {
         families: FAMILIES,
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         scenes: &[
             ("demo", scene_demo),
             ("summary", scene_demo),
@@ -3391,6 +3744,7 @@ pub fn run(args: Vec<String>) {
             ("notebook", scene_notebook),
             ("notebook-review", scene_notebook_review),
             ("empty", scene_empty),
+            ("search", scene_search),
             ("setup", scene_setup),
             ("update", scene_update),
             ("updating", scene_updating),
@@ -3401,9 +3755,10 @@ pub fn run(args: Vec<String>) {
         ],
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_close(on_close);
+    let mut app = App::new(spec).on_close(on_close).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
-    app.init(move || Ui::new(Some(capsule))).args(args).run();
+    let handle = app.handle();
+    app.init(move || Ui { app: Some(handle), ..Ui::new(Some(capsule)) }).args(args).run();
 }
 
 #[cfg(test)]
@@ -3466,6 +3821,20 @@ mod tests {
     }
 
     #[test]
+    fn navigating_does_not_overwrite_an_outside_edit() {
+        let (mut ui, dir) = ui_with_session("outside");
+        let file = ui.meetings[0].file.clone();
+        let edited = std::fs::read_to_string(&file).unwrap().replace("\nnotes\n", "\nedited outside\n");
+        std::fs::write(&file, &edited).unwrap();
+        ui.go_home();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        assert_eq!(ui.meetings[0].notes, "edited outside");
+        ui.select(0);
+        assert_eq!(ui.notes.text, "edited outside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_old_summary_stays_until_the_new_one_is_complete() {
         let (mut ui, dir) = ui_with_session("summary");
         let file = ui.meetings[0].file.clone();
@@ -3484,6 +3853,86 @@ mod tests {
             let want = result.unwrap_or_else(|_| "- [ ] old summary".into());
             assert_eq!((ui.meetings[0].summary.clone(), stored()), (want.clone(), want));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_for_the_transcript() {
+        let (mut ui, dir) = ui_with_session("close");
+        let file = ui.meetings[0].file.clone();
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+        assert!(!ui.close_requested(), "stays while the transcript finishes");
+        assert!(!ui.close_due(0.0));
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(CLOSE_STALL_S + 1.0), "a new phrase restarts the wait");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(CLOSE_STALL_S + 2.0));
+        assert!(ui.summarizing.is_none(), "no summary starts on the way out");
+        assert_eq!(Meeting::load(&file).unwrap().lines[0].text, "the last words");
+
+        // A transcript that never ends: the limit, or a second close.
+        ui.closing = None;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_only_ends_when_closed_again() {
+        let (mut ui, dir) = ui_with_session("close-unsaved");
+        let blocker = dir.join("blocked");
+        let block = |ui: &mut Ui| {
+            std::fs::write(&blocker, "a file where a folder should be").unwrap();
+            ui.meetings[0].file = blocker.join("a.md");
+            ui.meetings[0].source.clear();
+        };
+        block(&mut ui);
+        assert!(!ui.close_requested());
+        for t in [0.0, 1.0, 2.0 * CLOSE_MAX_S] {
+            assert!(!ui.close_due(t));
+            assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)), "keeps saying what closing again does");
+        }
+        assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S), "keeps trying by itself");
+        assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)));
+        // The disk recovers: the app stays, and a later failure is asked about again.
+        std::fs::remove_file(&blocker).unwrap();
+        assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
+        assert!(ui.meetings[0].file.exists());
+        assert_eq!(ui.status, None, "the warning goes once it is saved");
+        assert!(!ui.close_due(3.0 * CLOSE_MAX_S), "nobody asked to close now");
+        assert!(ui.closing.is_none());
+        std::fs::remove_dir_all(&blocker).unwrap();
+        block(&mut ui);
+        assert!(!ui.close_requested());
+        assert!(ui.close_requested(), "closing again quits");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conflict_notice_outlives_the_end_of_the_recording() {
+        let (mut ui, dir) = recording_ui("conflict-notice");
+        ui.save(0);
+        let file = dir.join("a.md");
+        let edited = std::fs::read_to_string(&file).unwrap().replace("## My notes\n\n", "## My notes\n\noutside\n");
+        std::fs::write(&file, edited).unwrap();
+        ui.meetings[0].notes = "inside".into();
+        ui.notes = TextEdit::new("inside");
+        ui.save(0);
+        ui.lost = vec![Speaker::Them];
+        assert!(ui.footer_message().unwrap().0.starts_with("No system audio"), "what isn't being recorded comes first");
+        ui.stop_recording();
+        assert!(dir.join("a (conflict).md").exists());
+        ui.events.0.send(Event::Status("Loading".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.status.as_ref().is_some_and(|s| s.1 && s.0.contains("a (conflict).md")), "{:?}", ui.status);
+        ui.clear_status(); // as a new recording does
+        assert!(ui.status.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3616,15 +4065,81 @@ mod tests {
         assert!(ui.notebook_input.is_some(), "nothing was created and the box stays");
     }
 
+    /// Waits for the search thread and takes its results.
+    fn results(ui: &mut Ui) -> Vec<PathBuf> {
+        for _ in 0..500 {
+            ui.drain();
+            if !ui.search.as_ref().unwrap().pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ui.search.as_ref().unwrap().hits.iter().map(|h| h.file.clone()).collect()
+    }
+
+    fn type_query(ui: &mut Ui, query: &str) {
+        ui.search.as_mut().unwrap().edit = TextEdit::new(query);
+        ui.query_changed();
+    }
+
     #[test]
-    fn search_finds_sessions_by_subject() {
+    fn searching_lists_results_that_open_with_the_keyboard_actions() {
         let mut ui = Ui::new(None);
+        ui.demo = true;
         ui.meetings = demo_meetings();
-        ui.meetings[3].subject = "Organic Chemistry".into();
-        ui.search = Some(TextEdit::new("chemis"));
-        let hits: Vec<_> = ui.meetings.iter().filter(|m| ui.matches_search(m)).collect();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].subject, "Organic Chemistry");
+        ui.meetings.extend(demo_classes());
+        ui.selected = None;
+        ui.open_search();
+        assert!(!ui.searching(), "an empty box keeps the notebooks");
+        type_query(&mut ui, "DANI");
+        assert_eq!(results(&mut ui), [ui.meetings[0].file.clone()]);
+        ui.open_result(0);
+        assert_eq!(ui.selected, Some(0));
+        assert!(ui.view == View::Transcript, "the first match is in the notes");
+        // Newest first, and the highlight stops at the ends.
+        type_query(&mut ui, "limit");
+        let found = results(&mut ui);
+        assert!(found.len() > 1);
+        assert_eq!(ui.step_result(-1), Some(0));
+        assert_eq!(ui.step_result(1), Some(1));
+        ui.open_result(1);
+        assert_eq!(ui.current().unwrap().file, found[1]);
+        assert!(ui.searching(), "the search stays open");
+        type_query(&mut ui, "nothing says this");
+        assert!(results(&mut ui).is_empty());
+        assert_eq!(ui.step_result(1), None);
+        ui.open_result(0);
+        type_query(&mut ui, "   ");
+        assert!(!ui.searching());
+        ui.close_search();
+        assert!(ui.search.is_none());
+    }
+
+    #[test]
+    fn old_results_are_not_opened_and_saving_refreshes_them() {
+        let mut ui = Ui::new(None);
+        ui.demo = true;
+        ui.meetings = demo_meetings();
+        ui.selected = None;
+        ui.open_search();
+        type_query(&mut ui, "dani");
+        results(&mut ui);
+        type_query(&mut ui, "zebra");
+        ui.open_result(0); // still showing the results for "dani"
+        assert_eq!(ui.selected, None);
+        assert!(results(&mut ui).is_empty());
+        ui.meetings[2].notes = "A zebra".into();
+        ui.save(2);
+        assert!(std::mem::take(&mut ui.search_stale));
+        ui.run_search();
+        for _ in 0..500 {
+            ui.drain();
+            if !ui.search.as_ref().unwrap().hits.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ui.search.as_ref().unwrap().hits[0].file, ui.meetings[2].file);
     }
 
     #[test]
