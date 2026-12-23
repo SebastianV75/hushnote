@@ -203,6 +203,8 @@ struct Closing {
     since: Option<f64>,
     /// When the last phrase arrived.
     heard: Option<f64>,
+    /// Closed again, or it took too long: end without the phrases still missing.
+    skip_wait: bool,
 }
 
 enum Rec {
@@ -1676,6 +1678,9 @@ impl Ui {
         self.save_current();
         self.retry_unsaved();
         let pending = !matches!(self.rec, Rec::Idle);
+        if let Some(c) = &mut self.closing {
+            c.skip_wait = true;
+        }
         if again || (!pending && self.unsaved.is_empty()) {
             return true;
         }
@@ -1711,6 +1716,7 @@ impl Ui {
             return false;
         }
         c.waiting = false;
+        c.skip_wait = true;
         self.save_current();
         self.retry_unsaved();
         if !self.unsaved.is_empty() {
@@ -1723,20 +1729,19 @@ impl Ui {
 
     /// The app is ending, whoever asked: a signal, the desktop going away, or a close that
     /// already saved. Saves what is there first, then waits up to `limit` for the last phrases,
-    /// saving each one, because the system may not wait that long. Closing the window again
-    /// means not waiting.
+    /// saving each one, because the system may not wait that long.
     fn finish(&mut self, limit: Duration) {
         if self.demo {
             return;
         }
-        let wait = self.closing.is_none() || crate::shutdown::requested();
-        self.closing.get_or_insert_default(); // no summary starts on the way out
+        // Set, no summary starts on the way out.
+        let skip_wait = self.closing.get_or_insert_default().skip_wait;
         self.drain();
         self.save_current();
         self.retry_unsaved();
         self.stop_recording();
         let deadline = Instant::now() + limit;
-        while wait && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline {
+        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline {
             if self.drain() {
                 self.save_current();
             }
@@ -1754,18 +1759,18 @@ fn default_view(m: &Meeting) -> View {
 }
 
 fn setup(s: &mut Ui, waker: Waker) {
-    s.wake = waker.clone();
-    crate::shutdown::watch(move || waker(), QUIT_WAIT + Duration::from_secs(5));
+    s.wake = waker;
+    // Asked of the app, not through `poll`: that doesn't run while the window is hidden. Runs
+    // without a window have no handle, and there the signals end the process as usual.
+    if let Some(app) = s.app.clone() {
+        crate::shutdown::watch(move || app.quit(), QUIT_WAIT + Duration::from_secs(5));
+    }
     s.check_llm();
     s.check_for_updates(false);
 }
 
 fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     s.now = t;
-    if crate::shutdown::requested() {
-        tx.quit(); // `on_quit` saves
-        return false;
-    }
     let mut changed = s.drain();
     if std::mem::take(&mut s.search_stale) {
         s.run_search();
@@ -1793,6 +1798,9 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(250));
         s.update_capsule();
         changed = true;
+    } else if !matches!(s.rec, Rec::Idle) {
+        // A hidden window doesn't draw, and only a timer gets the last phrases to disk.
+        tx.wake_after(Duration::from_secs(1));
     }
     changed
 }
@@ -3939,16 +3947,23 @@ mod tests {
             ui.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file };
             ui.meetings[0].save().unwrap();
             hear(&mut ui, "said before");
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: the default action, in case whoever runs the tests ignores them.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
             crate::shutdown::watch(|| {}, Duration::from_secs(20));
             std::fs::write(dir.join("ready"), "").unwrap();
+            let started = Instant::now();
             while !crate::shutdown::requested() {
+                assert!(started.elapsed() < Duration::from_secs(30), "no signal arrived");
                 std::thread::sleep(Duration::from_millis(5));
             }
             let (events, saved) = (ui.events.0.clone(), dir.join("a.md"));
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                let before = std::fs::read_to_string(saved).unwrap();
-                assert!(before.contains("said before"), "saved before waiting");
+                // Only once what was there is saved, without waiting for these; else they never come.
+                while !std::fs::read_to_string(&saved).unwrap().contains("said before") {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 events.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 2_000, text: "the last words".into() })).unwrap();
                 events.send(Event::Finished).unwrap();
             });
@@ -3989,6 +4004,12 @@ mod tests {
         ui.finish(Duration::from_millis(100)); // a transcript that never ends
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "typed");
+        // Closed once and the desktop goes away: it still waits. Closed again: it doesn't.
+        ui.closing = None;
+        assert!(!ui.close_requested());
+        let started = Instant::now();
+        ui.finish(Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
         let started = Instant::now();
         assert!(ui.close_requested(), "closing again");
         ui.finish(QUIT_WAIT);
