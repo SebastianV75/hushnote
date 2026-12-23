@@ -1197,8 +1197,9 @@ impl Ui {
                     self.lost.retain(|s| *s != speaker);
                     if !live {
                         self.lost.push(speaker);
-                        // An older warning has been read by now; not being able to save has not passed.
-                        if self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
+                        // An older warning has been read by now. Not being able to save has not passed,
+                        // and once stopped the warning says why.
+                        if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
                             self.status = None;
                         }
                         set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
@@ -3839,6 +3840,17 @@ mod tests {
         assert!(matches!(ui.rec, Rec::Idle));
         assert_eq!(ui.status.clone(), Some(("Could not load the speech model".into(), true)), "the reason stays on screen");
         assert!(ui.warned.contains(&dir.join("a.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reason_it_stopped_outlives_a_track_reported_late() {
+        let (mut ui, dir) = recording_ui("failed-lost");
+        for event in [Event::Failed("Could not load the speech model".into()), Event::Capture { speaker: Speaker::Me, live: false }, Event::Finished] {
+            ui.events.0.send(event).unwrap();
+        }
+        ui.drain();
+        assert_eq!(ui.footer_message(), Some(("Could not load the speech model".into(), true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
