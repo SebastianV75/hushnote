@@ -15,6 +15,7 @@ mod ollama;
 mod search;
 mod segmenter;
 mod session;
+mod shutdown;
 mod store;
 mod ui;
 mod update;
