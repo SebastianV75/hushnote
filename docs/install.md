@@ -2,12 +2,13 @@
 
 ## Install
 
-Linux x86-64 with an AVX2 CPU (Intel since 2013, AMD since 2015) and PipeWire, e.g. Omarchy.
+Linux x86-64 with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, an up-to-date Arch or
+Omarchy), PipeWire, and a CPU with AVX2 (most Intel since 2013 and AMD since 2015).
 
 ```sh
-curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.1.0/hushnote-0.1.0-linux-x86_64.tar.gz
-tar xzf hushnote-0.1.0-linux-x86_64.tar.gz
-cd hushnote-0.1.0-linux-x86_64 && ./install.sh
+curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.2.4/hushnote-0.2.4-linux-x86_64.tar.gz
+tar xzf hushnote-0.2.4-linux-x86_64.tar.gz
+cd hushnote-0.2.4-linux-x86_64 && ./install.sh
 ```
 
 Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`. On first run,
@@ -18,7 +19,8 @@ needed.
 
 ## Update
 
-Hushnote looks for a new release on GitHub once a day (turn it off in Home › Updates). When
+When it opens, Hushnote looks for a new release on GitHub, at most once a day (turn it off in
+Home › Updates). When
 there is one, the sidebar shows **Update**: it downloads the release, checks its sha256, and replaces `~/.local/bin/hushnote`; press **Restart** to run it. It
 waits while you record or a summary is being written. A copy that isn't installed (a build in
 `target/`, or a folder you can't write to) shows a link to the releases page instead. You can
@@ -30,7 +32,7 @@ always update by hand by running the new release's `install.sh`.
 |---|---|---|
 | The app | `~/.local/bin/hushnote` | `--uninstall` |
 | Launcher entry and icon | `~/.local/share/applications/hushnote.desktop`, `~/.local/share/icons/hicolor/256x256/apps/hushnote.png` | `--uninstall` |
-| Speech models (Parakeet, Silero VAD), ~740 MB each | `~/.local/share/hushnote/` | `--uninstall --purge` |
+| Speech models (Parakeet, ~740 MB per language; Silero VAD, 1 MB) | `~/.local/share/hushnote/` | `--uninstall --purge` |
 | Settings | `~/.config/hushnote/` | `--uninstall --purge` |
 | Your meetings (Markdown) | `~/Documents/Hushnote/` (or the `notes_dir` in the settings) | `--uninstall --purge`, only if you say yes |
 | Summary model in Ollama (if downloaded), 2.5 GB | Ollama's store | `--uninstall --purge`, only if you say yes |
