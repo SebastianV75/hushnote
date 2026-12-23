@@ -154,7 +154,9 @@ fn read(path: &Path) -> Result<Option<Config>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| e.to_string()),
         // Not a first run: the settings are elsewhere, on a disk that isn't there right now.
-        Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => Err("it links to a file that doesn't exist".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound && path.ancestors().any(|p| p.is_symlink() && !p.exists()) => {
+            Err("it links to a place that doesn't exist".into())
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -288,6 +290,15 @@ mod tests {
         }
         assert!(path.is_symlink());
         assert_eq!(names(&dir), ["config.json"]);
+        // The same when the link is the folder.
+        let folder = dir.join("hushnote");
+        std::os::unix::fs::symlink(dir.join("unmounted"), &folder).unwrap();
+        assert!(Config::load_from(&folder.join("config.json")).1.is_some());
+        for keep in [false, true] {
+            assert!(Config::default().save_to(&folder.join("config.json"), keep).is_err());
+        }
+        assert!(folder.is_symlink());
+        assert_eq!(names(&dir), ["config.json", "hushnote"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
