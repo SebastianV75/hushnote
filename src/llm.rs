@@ -9,8 +9,17 @@
 use crate::config::Summaries;
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// How long the local server may stay silent. A model that has to load and read a long prompt
+/// on a CPU takes minutes to say its first word, so this only catches one that hung.
+const LOCAL_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+const EMPTY: &str = "The local LLM returned an empty answer. Try again.";
+
+const NO_ROOM: &str = "The local LLM ran out of room before finishing the summary. Give it a longer context, or use another model.";
 
 const PART_CHARS: usize = 8_000;
 /// Far more than any meeting; the hosted models take it in one go.
@@ -333,12 +342,92 @@ impl ThinkFilter {
     }
 }
 
+/// What an error answer says: `{"error": {"message": "…"}}`, `{"error": "…"}`, `{"message": "…"}`.
+fn server_error(json: &serde_json::Value) -> Option<String> {
+    let e = json.get("error").or(json.get("message")).filter(|e| !e.is_null())?;
+    Some(brief(e["message"].as_str().or(e.as_str()).map_or_else(|| e.to_string(), str::to_string)))
+}
+
+/// Short enough for the footer.
+fn brief(s: String) -> String {
+    match s.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s,
+    }
+}
+
+struct Answer {
+    text: String,
+    /// False when the model stopped because it ran out of room, not because it was done.
+    whole: bool,
+}
+
+/// Reads a streamed chat answer. Only one that got to its end counts: a server that fails halfway
+/// (Ollama out of memory, or stopped) reports it inside the stream or just closes it, and half a
+/// summary must not take the place of a good one.
+fn read_stream(reader: impl BufRead, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
+    let mut filter = ThinkFilter::default();
+    let mut text = String::new();
+    let mut end: Option<String> = None;
+    let mut plain = String::new(); // an answer that is not a stream
+    for line in reader.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) if end.is_some() => break, // it was done already
+            Err(e) => return Err(format!("The local LLM's answer was cut off: {e}")),
+        };
+        let Some(data) = line.strip_prefix("data:") else {
+            if plain.len() < 1 << 20 {
+                plain.push_str(&line);
+            }
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            end.get_or_insert_default();
+            break;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+        if let Some(e) = server_error(&json) {
+            return Err(format!("The local LLM stopped halfway: {e}"));
+        }
+        let choice = &json["choices"][0];
+        if let Some(delta) = choice["delta"]["content"].as_str() {
+            let clean = filter.push(delta);
+            if !clean.is_empty() {
+                text.push_str(&clean);
+                on_delta(&clean);
+            }
+        }
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|r| !r.is_empty()) {
+            end = Some(reason.to_string());
+        }
+    }
+    let Some(end) = end else {
+        let json = serde_json::from_str(&plain).unwrap_or_default();
+        return Err(match server_error(&json) {
+            Some(e) => format!("The local LLM couldn't answer: {e}"),
+            None => "The local LLM's answer was cut off. Try again.".into(),
+        });
+    };
+    if end == "abort" || end == "error" {
+        return Err("The local LLM stopped halfway. Try again.".into());
+    }
+    Ok(Answer { text: text.trim().to_string(), whole: end != "length" })
+}
+
 impl Llm {
-    fn chat(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
+    /// An answer with something in it, even if it ran out of room.
+    fn chat(&self, system: &str, user: &str, on_delta: impl FnMut(&str)) -> Result<String, String> {
+        let text = self.answer(system, user, on_delta)?.text;
+        if text.is_empty() { Err(EMPTY.into()) } else { Ok(text) }
+    }
+
+    fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
         if self.provider != Summaries::Local {
             let text = self.run_cli(system, user)?;
             on_delta(&text);
-            return Ok(text);
+            return Ok(Answer { text, whole: true });
         }
         self.chat_local(system, user, on_delta)
     }
@@ -411,7 +500,7 @@ impl Llm {
         Ok(answer)
     }
 
-    fn chat_local(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
+    fn chat_local(&self, system: &str, user: &str, on_delta: impl FnMut(&str)) -> Result<Answer, String> {
         let url = format!("{}/chat/completions", self.url.trim_end_matches('/'));
         // The original Qwen3 thinks before answering unless told not to; notes don't need it, and
         // on a CPU it would take minutes. (The 2507 instruct models never think.)
@@ -426,32 +515,35 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
-        let response = ureq::post(&url).send_json(&body).map_err(|e| {
-            format!(
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(LOCAL_SILENCE))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = agent.post(&url).send_json(&body).map_err(|e| match e {
+            ureq::Error::Timeout(ureq::Timeout::PerRead) => {
+                format!("The local LLM took the request but said nothing for {} minutes.", LOCAL_SILENCE.as_secs() / 60)
+            }
+            ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {
+                "The local LLM closed the connection without answering. Try again.".into()
+            }
+            e => format!(
                 "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
                 self.url, self.model
-            )
+            ),
         })?;
-        let reader = BufReader::new(response.into_body().into_reader());
-        let mut filter = ThinkFilter::default();
-        let mut full = String::new();
-        for line in reader.lines() {
-            let line = line.map_err(|e| format!("response cut off: {e}"))?;
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-            if let Some(delta) = json["choices"][0]["delta"]["content"].as_str() {
-                let clean = filter.push(delta);
-                if !clean.is_empty() {
-                    full.push_str(&clean);
-                    on_delta(&clean);
-                }
-            }
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.into_body().read_to_string().unwrap_or_default();
+            let why = match serde_json::from_str(&text) {
+                Ok(json) => server_error(&json),
+                Err(_) => Some(brief(text.trim().to_string())).filter(|t| !t.is_empty() && !t.starts_with('<')),
+            };
+            let why = why.unwrap_or_else(|| status.to_string());
+            return Err(format!("The local LLM couldn't answer: {why}"));
         }
-        Ok(full.trim().to_string())
+        read_stream(BufReader::new(response.into_body().into_reader()), on_delta)
     }
 
     /// Writes the final notes; `on_delta` receives the text as it arrives.
@@ -484,15 +576,31 @@ impl Llm {
                     pieces.len(),
                     sections.language
                 );
-                let summary = self.chat(system(self.mode), &prompt, |_| {})?;
-                partial.push_str(&format!("### Part {}\n{summary}\n\n", i + 1));
+                // A part where nothing happened may well come back empty.
+                let Answer { text: summary, whole } = self.answer(system(self.mode), &prompt, |_| {})?;
+                if summary.is_empty() && !whole {
+                    return Err(NO_ROOM.into()); // it only got to think
+                }
+                if !summary.is_empty() {
+                    partial.push_str(&format!("### Part {}\n{summary}\n\n", i + 1));
+                }
+            }
+            if partial.is_empty() {
+                return Err(EMPTY.into());
             }
             let what = if self.mode == Mode::Class { "class" } else { "meeting" };
             format!("Partial notes of the {what}, in order:\n{partial}")
         };
         let notes = if notes.trim().is_empty() { "(the user took no notes)".to_string() } else { notes.to_string() };
         let prompt = format!("The user's notes:\n{notes}\n\n{material}\n\n{}", format(sections));
-        self.chat(system(self.mode), &prompt, on_delta)
+        let answer = self.answer(system(self.mode), &prompt, on_delta)?;
+        if !answer.whole {
+            return Err(NO_ROOM.into());
+        }
+        if answer.text.is_empty() {
+            return Err(EMPTY.into());
+        }
+        Ok(answer.text)
     }
 
     /// A short title for the meeting.
@@ -807,6 +915,93 @@ pub fn parse_review(text: &str) -> Vec<Card> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn delta(text: &str) -> String {
+        format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]}))
+    }
+
+    #[test]
+    fn only_a_whole_answer_counts() {
+        let read = |stream: &str| read_stream(stream.as_bytes(), |_| {}).map(|a| (a.text, a.whole));
+        let end = |reason: &str| format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n");
+        let done = "data: [DONE]\n";
+        let half = delta("## Key points\n") + &delta("- We ship on");
+        assert_eq!(read(&(half.clone() + &delta(" Friday\n") + done)).unwrap(), ("## Key points\n- We ship on Friday".into(), true));
+        assert!(read(&(half.clone() + &end("stop"))).unwrap().1, "a server without [DONE]");
+        assert!(!read(&(half.clone() + &end("length") + done)).unwrap().1, "it ran out of room");
+        for cut in [String::new(), end("")] {
+            assert!(read(&(half.clone() + &cut)).unwrap_err().contains("cut off"), "the server died");
+        }
+        assert!(read(&(half.clone() + &end("abort") + done)).unwrap_err().contains("halfway"));
+        let failed = half + "data: {\"error\":{\"message\":\"out of memory\"}}\n\ndata: [DONE]\n";
+        assert!(read(&failed).unwrap_err().contains("out of memory"));
+        assert!(read("{\"error\":\"Unexpected endpoint\"}").unwrap_err().contains("Unexpected endpoint"), "not a stream");
+        assert_eq!(read(&(delta("<think>hm</think>") + done)).unwrap().0, "", "it only thought");
+    }
+
+    fn local(url: String) -> Llm {
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting }
+    }
+
+    /// A server that gives each of `responses` to one request.
+    fn serve(responses: Vec<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(socket.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while request.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    fn stream(body: String) -> String {
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn a_failed_summary_says_why() {
+        let fails = |response: String| local(serve(vec![response])).summarize("notes", &[], |_| {}).unwrap_err();
+        let http = |body: &str| format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert!(fails(http("{\"error\":{\"message\":\"model 'qwen3:4b' not found\"}}")).contains("model 'qwen3:4b' not found"));
+        assert!(fails(http("{\"message\":\"no such route\"}")).contains("no such route"));
+        assert!(fails(http(&"x".repeat(5_000))).chars().count() < 400);
+        assert!(fails(http("<html>")).contains("404"));
+        assert!(fails(stream(delta("- half"))).contains("cut off"));
+        assert!(fails(stream(delta("- half") + "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n")).contains("ran out of room"));
+        assert!(fails(stream("data: [DONE]\n".into())).contains("empty"));
+        assert!(fails(String::new()).contains("without answering"));
+    }
+
+    #[test]
+    fn a_part_with_nothing_to_say_does_not_sink_the_summary() {
+        let line = Line { speaker: crate::audio::Speaker::Me, t_ms: 0, text: "word ".repeat(1_000) };
+        let lines = vec![line; 4];
+        let n = parts(&transcript_text(&lines), PART_CHARS).len();
+        assert!(n >= 2);
+        let done = "data: [DONE]\n";
+        let mut answers = vec![stream(delta("- a point") + done); n + 1];
+        answers[1] = stream(done.into());
+        assert_eq!(local(serve(answers)).summarize("", &lines, |_| {}).unwrap(), "- a point");
+        let e = local(serve(vec![stream(done.into()); n])).summarize("", &lines, |_| {}).unwrap_err();
+        assert!(e.contains("empty"), "{e}");
+        // Running out of room before writing a word is not the same as having nothing to say.
+        let spent = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n";
+        let mut answers = vec![stream(delta("- a point") + done); n + 1];
+        answers[1] = stream(spent.into());
+        assert!(local(serve(answers)).summarize("", &lines, |_| {}).unwrap_err().contains("ran out of room"));
+        assert!(local(serve(vec![stream(spent.into())])).summarize("notes", &[], |_| {}).unwrap_err().contains("ran out of room"));
+    }
 
     #[test]
     fn strips_reasoning_even_when_split() {

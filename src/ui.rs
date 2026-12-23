@@ -309,6 +309,8 @@ pub struct Ui {
     wake: Waker,
     meters: Meters,
     summarizing: Option<PathBuf>,
+    /// The summary being written; it replaces the stored one only once it is complete.
+    summary_draft: String,
     /// The class whose review questions are being written.
     reviewing: Option<PathBuf>,
     /// The card on screen in the review, and whether its answer is showing.
@@ -381,6 +383,7 @@ impl Ui {
             wake: std::sync::Arc::new(|| {}),
             meters: Meters::new(),
             summarizing: None,
+            summary_draft: String::new(),
             reviewing: None,
             card: 0,
             revealed: false,
@@ -810,6 +813,9 @@ impl Ui {
         self.notes = TextEdit::new(self.meetings[i].notes.clone());
         self.subject = TextEdit::new(self.meetings[i].subject.clone());
         self.view = default_view(&self.meetings[i]);
+        if self.summarizing.as_deref() == Some(self.meetings[i].file.as_path()) {
+            self.view = View::Summary;
+        }
         self.reset_review();
         self.ask_all = false;
         self.ask_input = TextEdit::new("");
@@ -934,7 +940,7 @@ impl Ui {
         let llm = Llm::from_config(&self.config).with_mode(m.mode);
         let by = llm.by();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
-        self.meetings[i].summary.clear();
+        self.summary_draft.clear();
         self.summarizing = Some(file.clone());
         self.view = View::Summary;
         std::thread::spawn(move || {
@@ -1127,6 +1133,9 @@ impl Ui {
     /// Ticks or unticks the `line`th line of a meeting's summary (a `- [ ]` task).
     fn toggle_task(&mut self, i: usize, line: usize) {
         let Some(m) = self.meetings.get_mut(i) else { return };
+        if self.summarizing.as_deref() == Some(m.file.as_path()) {
+            return; // the text on screen is the new draft, not this summary
+        }
         let mut lines: Vec<String> = m.summary.lines().map(str::to_string).collect();
         if let Some(l) = lines.get_mut(line) {
             *l = if l.contains("- [ ]") { l.replacen("- [ ]", "- [x]", 1) } else { l.replacen("- [x]", "- [ ]", 1).replacen("- [X]", "- [ ]", 1) };
@@ -1301,12 +1310,13 @@ impl Ui {
             changed = true;
             match msg {
                 LlmMsg::Delta(file, delta) => {
-                    if let Some(i) = self.index_of(&file) {
-                        self.meetings[i].summary.push_str(&delta);
+                    if self.summarizing.as_ref() == Some(&file) {
+                        self.summary_draft.push_str(&delta);
                     }
                 }
                 LlmMsg::Done(file, result, by) => {
                     self.summarizing = None;
+                    self.summary_draft.clear();
                     let i = self.index_of(&file);
                     match result {
                         Ok(summary) => {
@@ -2189,7 +2199,8 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
         return column("summary", c, false);
     }
     let style = markdown_style();
-    for (n, piece) in pieces(&m.summary).into_iter().enumerate() {
+    let shown = if running { &s.summary_draft } else { &m.summary };
+    for (n, piece) in pieces(shown).into_iter().enumerate() {
         c = c.child(match piece {
             Piece::Md(src) => Markdown::new(src).render(&style).key(format!("md-{n}")).pt(if n > 0 { 12.0 } else { 0.0 }),
             Piece::Task { line, done, text, due } => task_row(i, line, done, &text, due.as_deref()),
@@ -3435,6 +3446,44 @@ mod tests {
         assert!(ui.unsaved.is_empty());
         assert!(std::fs::read_to_string(blocker.join("a.md")).unwrap().contains("Edited"));
         assert!(ui.status.as_ref().unwrap().0.contains("Could not start the new version"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A UI over one saved session in a scratch folder.
+    fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = Meeting::new(&dir, Mode::Meeting);
+        m.notes = "notes".into();
+        m.summary = "- [ ] old summary".into();
+        m.save().unwrap();
+        let mut ui = Ui::new(None);
+        ui.config.notes_dir = dir.clone();
+        ui.meetings = vec![m];
+        ui.selected = None;
+        ui.select(0);
+        (ui, dir)
+    }
+
+    #[test]
+    fn the_old_summary_stays_until_the_new_one_is_complete() {
+        let (mut ui, dir) = ui_with_session("summary");
+        let file = ui.meetings[0].file.clone();
+        let stored = || Meeting::load(&file).unwrap().summary;
+        for result in [Err("model gone".to_string()), Ok("new summary".to_string())] {
+            // As `summarize` does, without the model.
+            ui.summarizing = Some(file.clone());
+            ui.llm.0.send(LlmMsg::Delta(file.clone(), "half a".into())).unwrap();
+            ui.drain();
+            assert_eq!(ui.summary_draft, "half a");
+            ui.toggle_task(0, 0);
+            ui.go_home(); // what a save or a close in the middle writes
+            assert_eq!((ui.meetings[0].summary.as_str(), stored().as_str()), ("- [ ] old summary", "- [ ] old summary"));
+            ui.llm.0.send(LlmMsg::Done(file.clone(), result.clone(), "Test".into())).unwrap();
+            ui.drain();
+            let want = result.unwrap_or_else(|_| "- [ ] old summary".into());
+            assert_eq!((ui.meetings[0].summary.clone(), stored()), (want.clone(), want));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
