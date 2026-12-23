@@ -5,9 +5,9 @@
 Linux x86-64 with an AVX2 CPU (Intel since 2013, AMD since 2015) and PipeWire, e.g. Omarchy.
 
 ```sh
-curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.1.0/hushnote-0.1.0-linux-x86_64.tar.gz
-tar xzf hushnote-0.1.0-linux-x86_64.tar.gz
-cd hushnote-0.1.0-linux-x86_64 && ./install.sh
+curl -LO https://github.com/SebastianV75/hushnote/releases/download/v0.2.4/hushnote-0.2.4-linux-x86_64.tar.gz
+tar xzf hushnote-0.2.4-linux-x86_64.tar.gz
+cd hushnote-0.2.4-linux-x86_64 && ./install.sh
 ```
 
 Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`. On first run,

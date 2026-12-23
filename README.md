@@ -19,9 +19,10 @@
 
 Hushnote listens to your meeting and gives you a clean write-up when it ends: what
 was decided, who owes what, and what is still open. **Everything happens on your own
-computer.** Your audio, your transcript and your summary never touch the internet.
+computer.** Your audio never leaves it, and neither do your transcript and your summary
+unless you choose a cloud service to write the summary.
 
-No account. No subscription. Nobody training on your calls.
+No account. No subscription. No analytics. [What goes online, exactly.](#what-goes-online)
 
 <br>
 
@@ -31,7 +32,8 @@ Most AI note-takers send your audio to a server, process it somewhere you cannot
 and send a summary back. Your client calls, hiring chats and roadmap arguments end up
 on someone else's machine.
 
-Hushnote keeps all of it on yours. It works on a plane, in a basement, or under an NDA.
+Hushnote keeps all of it on yours. Once the models are downloaded it works with no network
+at all: on a plane or in a basement.
 
 <br>
 
@@ -65,13 +67,13 @@ captured separately, so the transcript says who spoke.
 **Your notes plus the transcript.** Write what matters to you while the meeting runs.
 Hushnote combines it with everything that was said and writes the summary around it.
 
-**25 languages.** English, Spanish, French, German, Portuguese and more.
+**English and Spanish.** Pick the language next to the Record button. It starts in Spanish.
 
 **Plain Markdown files.** Every meeting is one `.md` file in your Documents folder.
 Open it in any editor, sync it with the tools you already use, keep it forever.
 
-**Fast on ordinary hardware.** It uses your graphics card when there is one and runs
-fine on the processor when there is not.
+**Ordinary hardware.** It runs on the processor (Intel since 2013, AMD since 2015); no
+graphics card needed.
 
 <br>
 
@@ -89,6 +91,7 @@ fine on the processor when there is not.
 | | Typical cloud tool | Hushnote |
 |---|---|---|
 | Your audio is sent to a server | Yes | Never |
+| Your transcript is sent to a server | Yes | Only if you pick Claude, Codex or OpenCode for summaries |
 | Price | Monthly subscription | Free |
 | Works offline | No | Yes |
 | Account required | Yes | No |
@@ -97,10 +100,36 @@ fine on the processor when there is not.
 
 <br>
 
+## What goes online
+
+Hushnote has no server and no analytics. These are all the connections it makes:
+
+| When | Where | What is sent |
+|---|---|---|
+| On first start, then once a day | `api.github.com` | A question: is there a new version? Turn it off in Home › Updates |
+| You press **Update** | `github.com` | Nothing of yours; it downloads the new version |
+| You download a speech model (740 MB, one per language) | `huggingface.co` | Nothing of yours |
+| Summaries, reviews and Ask with **Local** (the default) | Ollama on your computer, or the `llm_url` in your settings | Your transcript and notes, to that address |
+| You download the summary model (once, 2.5 GB) | Ollama's own library, through Ollama | Nothing of yours |
+| Summaries, reviews and Ask with **Claude**, **Codex** or **OpenCode** | Anthropic, OpenAI or OpenCode, through their own app on your computer | **Your transcript and your notes** |
+
+As with any connection, those sites see your IP address.
+
+The last row only happens if you choose it: the **Summary ·** button under your notes switches
+between Local and the services installed on your computer, and every summary goes to the one it
+shows until you switch it back. If a conversation must stay in the room, check that it says
+**Summary · Local**.
+
+<br>
+
 ## Get started
 
 Hushnote is an **early version** for **Linux**, with [Omarchy](https://omarchy.org) as
 the main target. Expect rough edges and quick progress.
+
+You need PipeWire (Omarchy and most current desktops have it) and, for summaries,
+[Ollama](https://ollama.com): Home › Set up says how to install it. Transcription works
+without it.
 
 **Install (no compiling):** download the tarball from the
 [latest release](https://github.com/SebastianV75/hushnote/releases/latest), then:
@@ -113,9 +142,10 @@ cd hushnote-*-linux-x86_64
 
 It puts `hushnote` in `~/.local/bin` and adds it to your app launcher. The speech model
 downloads from the app in one click (Home › Set up). To remove it: `./install.sh --uninstall`
-(add `--purge` to also delete models and settings).
+(add `--purge` to also delete models and settings). More in [docs/install.md](docs/install.md).
 
-**From source** (needs Rust):
+**From source** (needs Rust, a C++ compiler, CMake, pkg-config and the libxkbcommon headers;
+the first build takes several minutes):
 
 ```bash
 git clone https://github.com/SebastianV75/hushnote
