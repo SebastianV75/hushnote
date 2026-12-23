@@ -19,6 +19,8 @@ const LOCAL_SILENCE: Duration = Duration::from_secs(30 * 60);
 
 const EMPTY: &str = "The local LLM returned an empty answer. Try again.";
 
+const NO_ROOM: &str = "The local LLM ran out of room before finishing the summary. Give it a longer context, or use another model.";
+
 const PART_CHARS: usize = 8_000;
 /// Far more than any meeting; the hosted models take it in one go.
 const CLI_PART_CHARS: usize = 600_000;
@@ -575,7 +577,10 @@ impl Llm {
                     sections.language
                 );
                 // A part where nothing happened may well come back empty.
-                let summary = self.answer(system(self.mode), &prompt, |_| {})?.text;
+                let Answer { text: summary, whole } = self.answer(system(self.mode), &prompt, |_| {})?;
+                if summary.is_empty() && !whole {
+                    return Err(NO_ROOM.into()); // it only got to think
+                }
                 if !summary.is_empty() {
                     partial.push_str(&format!("### Part {}\n{summary}\n\n", i + 1));
                 }
@@ -589,11 +594,11 @@ impl Llm {
         let notes = if notes.trim().is_empty() { "(the user took no notes)".to_string() } else { notes.to_string() };
         let prompt = format!("The user's notes:\n{notes}\n\n{material}\n\n{}", format(sections));
         let answer = self.answer(system(self.mode), &prompt, on_delta)?;
+        if !answer.whole {
+            return Err(NO_ROOM.into());
+        }
         if answer.text.is_empty() {
             return Err(EMPTY.into());
-        }
-        if !answer.whole {
-            return Err("The local LLM ran out of room before finishing the summary. Give it a longer context, or use another model.".into());
         }
         Ok(answer.text)
     }
@@ -990,6 +995,12 @@ mod tests {
         assert_eq!(local(serve(answers)).summarize("", &lines, |_| {}).unwrap(), "- a point");
         let e = local(serve(vec![stream(done.into()); n])).summarize("", &lines, |_| {}).unwrap_err();
         assert!(e.contains("empty"), "{e}");
+        // Running out of room before writing a word is not the same as having nothing to say.
+        let spent = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n";
+        let mut answers = vec![stream(delta("- a point") + done); n + 1];
+        answers[1] = stream(spent.into());
+        assert!(local(serve(answers)).summarize("", &lines, |_| {}).unwrap_err().contains("ran out of room"));
+        assert!(local(serve(vec![stream(spent.into())])).summarize("notes", &[], |_| {}).unwrap_err().contains("ran out of room"));
     }
 
     #[test]
