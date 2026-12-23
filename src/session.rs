@@ -21,6 +21,10 @@ pub enum Event {
     Line(Line),
     Status(String),
     Error(String),
+    /// Nothing can be transcribed (the speech model did not load): recording on is pointless.
+    Failed(String),
+    /// A track stopped delivering audio (`live` is false), or it is back.
+    Capture { speaker: Speaker, live: bool },
     /// All transcription is done (after stopping).
     Finished,
 }
@@ -40,11 +44,13 @@ pub fn load_model(path: &Path) -> Result<Arc<Model>, String> {
     }
     if !path.exists() {
         return Err(format!(
-            "Speech model not found at {}. Download it with `scripts/download-model.sh`.",
+            "Speech model not found at {}. Download it from Home.",
             path.display()
         ));
     }
-    let model = Arc::new(Model::load(path).map_err(|e| format!("could not load the speech model: {e}"))?);
+    let model = Arc::new(Model::load(path).map_err(|e| {
+        format!("Could not load the speech model. Try again; if it keeps failing, delete {} and download it again from Home. ({e})", path.display())
+    })?);
     *slot = Some((path.to_path_buf(), model.clone()));
     Ok(model)
 }
@@ -142,7 +148,7 @@ fn spawn_transcriber(model_path: PathBuf, language: Option<String>, events: Send
         let mut session = match session {
             Ok(s) => s,
             Err(e) => {
-                send(Event::Error(e));
+                send(Event::Failed(e));
                 for _ in rx {} // drain the queue so nobody blocks
                 send(Event::Finished);
                 return;
@@ -224,9 +230,16 @@ impl Recording {
     ) -> Result<Recording, String> {
         // Capture first: if there is no way to record, don't load the model for nothing.
         let (btx, brx) = mpsc::channel();
-        let mut captures = vec![audio::start(Speaker::Me, btx.clone())?];
+        let notice = |speaker: Speaker| -> audio::Notice {
+            let (events, wake) = (events.clone(), wake.clone());
+            Box::new(move |live| {
+                let _ = events.send(Event::Capture { speaker, live });
+                wake();
+            })
+        };
+        let mut captures = vec![audio::start(Speaker::Me, btx.clone(), notice(Speaker::Me))?];
         if system_audio {
-            match audio::start(Speaker::Them, btx.clone()) {
+            match audio::start(Speaker::Them, btx.clone(), notice(Speaker::Them)) {
                 Ok(c) => captures.push(c),
                 Err(e) => {
                     let _ = events.send(Event::Status(format!("Microphone only: {e}")));

@@ -334,6 +334,8 @@ pub struct Ui {
     notes: TextEdit,
     view: View,
     rec: Rec,
+    /// The tracks that stopped delivering audio during this recording.
+    lost: Vec<Speaker>,
     /// Keeps the screen awake while `rec` is live (released by `stop_recording`, `Finished` and `relaunch`).
     awake: Awake,
     /// The app clock, in seconds, as of the last poll.
@@ -418,6 +420,7 @@ impl Ui {
             notes,
             view: View::Transcript,
             rec: Rec::Idle,
+            lost: Vec::new(),
             awake: Awake::system(),
             now: 0.0,
             events: mpsc::channel(),
@@ -468,7 +471,7 @@ impl Ui {
     }
 
     fn speech_ready(&self) -> bool {
-        self.speech_ready_override.unwrap_or_else(|| self.config.speech_model.exists())
+        self.speech_ready_override.unwrap_or_else(|| models::ready(&self.config.speech_model))
     }
 
     /// The catalog entry for the configured model (the language's for a path outside it).
@@ -498,7 +501,8 @@ impl Ui {
             return;
         }
         let artifact = self.speech_artifact();
-        if models::for_path(&self.config.speech_model).is_none() {
+        // It goes to the standard folder: a model missing from another one is used from there.
+        if self.config.speech_model != artifact.path() {
             self.config.speech_model = artifact.path();
             self.save_config();
         }
@@ -967,6 +971,7 @@ impl Ui {
             levels,
         ) {
             Ok(handle) => {
+                self.lost.clear();
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
@@ -1284,6 +1289,26 @@ impl Ui {
                     }
                 }
                 Event::Status(s) => self.status = Some((s, false)),
+                Event::Capture { speaker, live } => {
+                    self.lost.retain(|s| *s != speaker);
+                    if !live {
+                        self.lost.push(speaker);
+                        // An older warning has been read by now. Not being able to save has not passed,
+                        // and once stopped the warning says why.
+                        if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
+                            self.status = None;
+                        }
+                        set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
+                    }
+                }
+                Event::Failed(e) => {
+                    if let Some(f) = self.rec_file().map(Path::to_path_buf) {
+                        self.warned.insert(f);
+                    }
+                    // Don't let the user talk to a recording that keeps nothing.
+                    self.stop_recording();
+                    self.warn(e);
+                }
                 Event::Error(e) => {
                     if let Some(f) = self.rec_file().map(Path::to_path_buf) {
                         self.warned.insert(f);
@@ -1465,6 +1490,31 @@ impl Ui {
         changed
     }
 
+    /// What to say while a track of the live recording delivers no audio.
+    fn lost_message(&self) -> Option<&'static str> {
+        if !matches!(self.rec, Rec::Live { .. }) {
+            return None;
+        }
+        match (self.lost.contains(&Speaker::Me), self.lost.contains(&Speaker::Them)) {
+            (true, true) => Some("Nothing is being recorded: no microphone or system audio."),
+            (true, false) => Some("No microphone: your voice isn't being recorded."),
+            (false, true) => Some("No system audio: the other side isn't being recorded."),
+            (false, false) => None,
+        }
+    }
+
+    /// What the footer says, and whether it is a warning. A track with no audio matters more than
+    /// the rest for as long as it lasts, unless the session can't be saved either. A meeting in
+    /// person may have no system audio all along: that alone doesn't cover up another warning.
+    fn footer_message(&self) -> Option<(String, bool)> {
+        let warning = self.status.as_ref().is_some_and(|s| s.1);
+        let unsaved = self.rec_file().is_some_and(|f| self.unsaved.contains(f));
+        match self.lost_message() {
+            Some(m) if !(warning && (unsaved || !self.lost.contains(&Speaker::Me))) => Some((m.to_string(), true)),
+            _ => self.status.clone(),
+        }
+    }
+
     fn update_capsule(&mut self) {
         let Some(c) = &self.capsule else { return };
         if !matches!(self.rec, Rec::Live { .. }) {
@@ -1477,6 +1527,7 @@ impl Ui {
             .and_then(|i| self.meetings[i].lines.last())
             .map(|l| l.text.clone())
             .unwrap_or_else(|| "Listening…".into());
+        let last = self.lost_message().map(str::to_string).unwrap_or(last);
         if self.capsule_shown != (time.clone(), last.clone()) {
             self.capsule_shown = (time.clone(), last.clone());
             c.update(move |cap, _| {
@@ -2177,8 +2228,14 @@ fn column_of(key: &str, content: El, follow_end: bool, max: f32) -> El {
 fn transcript_view(s: &Ui, m: &Meeting) -> El {
     let mut lines = col().w_full().gap(22.0).pt(8.0).pb(24.0);
     if m.lines.is_empty() {
-        let hint = if s.is_live(m) {
+        // In full here: the footer cuts it, and it ends with what to do.
+        let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
+        let hint = if s.is_live(m) && s.lost.contains(&Speaker::Me) {
+            "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
+        } else if s.is_live(m) {
             "Listening. Phrases show up here a moment after they are spoken."
+        } else if let Some((why, _)) = failure {
+            why
         } else {
             "No transcript yet. Press Record to start."
         };
@@ -3270,7 +3327,8 @@ fn meter(label: &str, bars: &[Live<Color>]) -> El {
 }
 
 fn footer(s: &Ui, m: Option<&Meeting>) -> El {
-    let left = match &s.status {
+    let shown = s.footer_message();
+    let left = match &shown {
         Some((msg, warn)) => row()
             .gap(8.0)
             .center_y()
@@ -4191,6 +4249,74 @@ mod tests {
         ui.stop_recording();
         assert_eq!(ui.meetings[0].duration_ms, 110_000);
         assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().duration_ms, 110_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_track_without_audio_is_said_until_it_is_back() {
+        let (mut ui, dir) = recording_ui("lost");
+        let capture = |ui: &mut Ui, speaker, live| {
+            ui.events.0.send(Event::Capture { speaker, live }).unwrap();
+            ui.drain();
+        };
+        assert_eq!(ui.lost_message(), None);
+        capture(&mut ui, Speaker::Me, false);
+        assert!(ui.lost_message().unwrap().starts_with("No microphone"));
+        assert!(matches!(ui.rec, Rec::Live { .. }), "the other side is still recorded");
+        capture(&mut ui, Speaker::Them, false);
+        assert!(ui.lost_message().unwrap().starts_with("Nothing is being recorded"));
+        capture(&mut ui, Speaker::Me, true);
+        assert!(ui.lost_message().unwrap().starts_with("No system audio"));
+        capture(&mut ui, Speaker::Them, true);
+        assert_eq!(ui.lost_message(), None);
+        capture(&mut ui, Speaker::Me, false);
+        ui.stop_recording();
+        assert_eq!(ui.lost_message(), None, "nothing is expected once stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_saved_is_said_even_without_a_track() {
+        let (mut ui, dir) = recording_ui("lost-unsaved");
+        let says = |ui: &Ui, what: &str| ui.footer_message().is_some_and(|(m, warn)| warn && m.starts_with(what));
+        ui.lost = vec![Speaker::Them];
+        assert!(says(&ui, "No system audio"));
+        ui.warn("Could not export");
+        assert!(says(&ui, "Could not export"));
+        ui.lost.push(Speaker::Me);
+        assert!(says(&ui, "Nothing is being recorded"));
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings[0].file = blocker.join("a.md");
+        ui.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file: blocker.join("a.md") };
+        ui.save(0);
+        assert!(says(&ui, "Could not save the session"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_stops_when_nothing_can_be_transcribed() {
+        let (mut ui, dir) = recording_ui("failed");
+        ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.drain();
+        ui.stop_recording();
+        assert!(matches!(ui.rec, Rec::Finishing { .. }), "pressing Stop meanwhile changes nothing");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(matches!(ui.rec, Rec::Idle));
+        assert_eq!(ui.status.clone(), Some(("Could not load the speech model".into(), true)), "the reason stays on screen");
+        assert!(ui.warned.contains(&dir.join("a.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reason_it_stopped_outlives_a_track_reported_late() {
+        let (mut ui, dir) = recording_ui("failed-lost");
+        for event in [Event::Failed("Could not load the speech model".into()), Event::Capture { speaker: Speaker::Me, live: false }, Event::Finished] {
+            ui.events.0.send(event).unwrap();
+        }
+        ui.drain();
+        assert_eq!(ui.footer_message(), Some(("Could not load the speech model".into(), true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

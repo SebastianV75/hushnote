@@ -6,12 +6,14 @@
 //! `stream.capture.sink=true` records the monitor of the default output.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 16_000;
 
@@ -46,9 +48,21 @@ pub struct Block {
     pub pcm: Vec<f32>,
 }
 
-/// A running capture process; dropping it stops it.
+/// A capture that ended (no microphone, PipeWire restarted) is started again this often.
+const RETRY: Duration = Duration::from_secs(2);
+/// A working capture delivers a block every 100 ms, silent or not. After this long without one,
+/// nothing is being recorded: `pw-record` stays open, waiting, when its device is unplugged.
+const STALL: Duration = Duration::from_secs(3);
+/// A shorter break is not worth a word, but the time it took still counts.
+const BREAK: Duration = Duration::from_millis(500);
+
+/// Told `false` when a track stops delivering audio, and `true` when it is back.
+pub type Notice = Box<dyn Fn(bool) + Send>;
+
+/// A running capture; dropping it stops it.
 pub struct Capture {
-    child: Child,
+    /// The capture process, which changes when it has to be started again.
+    child: Arc<Mutex<Option<Child>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -59,18 +73,25 @@ impl Capture {
     }
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // The capture runs in its own process group: kill all of it, so a wrapper's children
-        // can't keep the pipe open and leave the reader (and the transcript) waiting forever.
-        if let Ok(pgid) = i32::try_from(self.child.id()) {
-            // SAFETY: kill(2) with a negative pid only sends a signal to that process group.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        end(&self.child);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark(); // it may be waiting to try again
             let _ = t.join();
         }
     }
+}
+
+/// Kills and reaps the process in `slot`, if any.
+fn end(slot: &Mutex<Option<Child>>) {
+    let Some(mut child) = slot.lock().unwrap().take() else { return };
+    // The capture runs in its own process group: kill all of it, so a wrapper's children
+    // can't keep the pipe open and leave the reader (and the transcript) waiting forever.
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) with a negative pid only sends a signal to that process group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for Capture {
@@ -92,52 +113,130 @@ fn pw_record_takes_raw() -> bool {
         .unwrap_or(false)
 }
 
-fn capture_command(speaker: Speaker) -> Result<Command, String> {
+/// The program that records `speaker`, with its arguments.
+fn capture_command(speaker: Speaker) -> Result<Vec<&'static str>, String> {
     if has("pw-record") {
-        let mut c = Command::new("pw-record");
-        c.args(["--rate", "16000", "--channels", "1", "--format", "s16"]);
+        let mut c = vec!["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16"];
         if speaker == Speaker::Them {
-            c.args(["-P", "{ stream.capture.sink=true }"]);
+            c.extend(["-P", "{ stream.capture.sink=true }"]);
         }
         if pw_record_takes_raw() {
-            c.arg("--raw");
+            c.push("--raw");
         }
-        c.arg("-");
+        c.push("-");
         return Ok(c);
     }
     if has("parec") {
-        let mut c = Command::new("parec");
-        c.args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"]);
+        let mut c = vec!["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=100"];
         if speaker == Speaker::Them {
-            c.arg("--device=@DEFAULT_MONITOR@");
+            c.push("--device=@DEFAULT_MONITOR@");
         }
         return Ok(c);
     }
     Err("Found neither `pw-record` (PipeWire) nor `parec` to record audio. On Arch/Omarchy: `sudo pacman -S pipewire`.".into())
 }
 
-/// Starts capturing one track; blocks (~100 ms) arrive on `tx`.
-pub fn start(speaker: Speaker, tx: Sender<Block>) -> Result<Capture, String> {
-    let mut child = capture_command(speaker)?
+fn spawn(command: &[&str]) -> Result<(Child, ChildStdout), String> {
+    let mut child = Command::new(command[0])
+        .args(&command[1..])
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("could not start capturing {}: {e}", speaker.name()))?;
-    let mut out = child.stdout.take().ok_or("no stdout")?;
+        .map_err(|e| e.to_string())?;
+    let out = child.stdout.take().ok_or("no stdout")?;
+    Ok((child, out))
+}
+
+/// Whether `out` has something to read (or was closed) within `timeout`.
+fn readable(out: &ChildStdout, timeout: Duration) -> bool {
+    let mut fd = libc::pollfd { fd: out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd, on a descriptor that `out` keeps open.
+    unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as i32) != 0 }
+}
+
+/// Starts capturing one track; blocks (~100 ms) arrive on `tx`. A capture that ends or goes
+/// quiet is reported through `notice` and picked up again on its own.
+pub fn start(speaker: Speaker, tx: Sender<Block>, notice: Notice) -> Result<Capture, String> {
+    capture(speaker, capture_command(speaker)?, tx, notice, RETRY, STALL)
+}
+
+fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, notice: Notice, retry: Duration, stall: Duration) -> Result<Capture, String> {
+    let (first, mut out) = spawn(&command).map_err(|e| format!("could not start capturing {}: {e}", speaker.name()))?;
+    let child = Arc::new(Mutex::new(Some(first)));
     let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+    let (slot, flag) = (child.clone(), stop.clone());
     let thread = std::thread::spawn(move || {
-        let mut reader = PcmReader::default();
+        let began = Instant::now();
+        let mut sent = 0u64;
+        let mut live = true;
+        let mut broken = false; // there was a break: what comes next does not follow what was sent
+        let mut heard = began;
+        let send = |pcm: Vec<f32>| tx.send(Block { speaker, pcm }).is_ok();
         let mut buf = vec![0u8; 3200]; // 100 ms of s16 mono at 16 kHz
-        while !flag.load(Ordering::Relaxed) {
-            match out.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let pcm = reader.push(&buf[..n]);
-                    if !pcm.is_empty() && tx.send(Block { speaker, pcm }).is_err() {
-                        break;
+        loop {
+            let mut reader = PcmReader::default();
+            while !flag.load(Ordering::Relaxed) {
+                if !readable(&out, BREAK.min(stall)) {
+                    broken = true;
+                    if live && heard.elapsed() >= stall {
+                        live = false;
+                        notice(false);
                     }
+                    continue;
+                }
+                let n = match out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let pcm = reader.push(&buf[..n]);
+                if pcm.is_empty() {
+                    continue;
+                }
+                heard = Instant::now();
+                if broken {
+                    // Positions in the track are times in the meeting: fill in what was missed.
+                    let due = (began.elapsed().as_secs_f64() * RATE as f64) as u64;
+                    let mut gap = due.saturating_sub(sent + pcm.len() as u64);
+                    while gap > 0 {
+                        let n = gap.min(RATE as u64);
+                        if !send(vec![0.0; n as usize]) {
+                            return;
+                        }
+                        sent += n;
+                        gap -= n;
+                    }
+                    broken = false;
+                }
+                if !live {
+                    live = true;
+                    notice(true);
+                }
+                sent += pcm.len() as u64;
+                if !send(pcm) {
+                    return;
+                }
+            }
+            // It ended on its own (or was stopped): try again until it works or is stopped.
+            end(&slot);
+            broken = true;
+            if !flag.load(Ordering::Relaxed) && std::mem::take(&mut live) {
+                notice(false);
+            }
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::park_timeout(retry);
+                // Under the lock `shutdown` takes, so it can't miss the new process.
+                let mut slot = slot.lock().unwrap();
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok((c, o)) = spawn(&command) {
+                    *slot = Some(c);
+                    out = o;
+                    break;
                 }
             }
         }
@@ -248,6 +347,87 @@ mod tests {
         let out = PcmReader::default().push(&bytes);
         assert_eq!(out.len(), 30);
         assert!(out.iter().all(|&s| s == 0.25));
+    }
+
+    const SHORT: Duration = Duration::from_millis(300);
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// Runs `script` as a capture with short waits, and returns it with its blocks and notices.
+    fn fake(script: String, stall: Duration) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<bool>) {
+        let (tx, blocks) = std::sync::mpsc::channel();
+        let (ntx, notices) = std::sync::mpsc::channel();
+        let command = vec!["sh", "-c", &*script.leak()];
+        let c = capture(Speaker::Me, command, tx, Box::new(move |live| ntx.send(live).unwrap_or(())), SHORT, stall).unwrap();
+        (c, blocks, notices)
+    }
+
+    #[test]
+    fn a_capture_that_ends_is_reported_and_started_again_in_time() {
+        // Like `pw-record` with no microphone: it exits at once until one is plugged in.
+        let plugged = std::env::temp_dir().join(format!("hushnote-test-mic-{}", std::process::id()));
+        let _ = std::fs::remove_file(&plugged);
+        let began = Instant::now();
+        let (c, blocks, notices) = fake(format!("[ -e '{}' ] || exit 1; exec tr '\\0' @ < /dev/zero", plugged.display()), SHORT);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(false), "nothing is being recorded");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(notices.try_recv().is_err(), "said once, not on every try");
+        assert!(blocks.try_recv().is_err());
+        let missed = began.elapsed();
+        std::fs::write(&plugged, "").unwrap();
+        assert_eq!(notices.recv_timeout(WAIT), Ok(true), "it is back");
+        let back = began.elapsed();
+        // The missed time arrives first, so the sound is at its real time in the meeting.
+        let mut at = 0;
+        loop {
+            let block = blocks.recv_timeout(WAIT).unwrap().pcm;
+            match block.iter().position(|&s| s != 0.0) {
+                Some(i) => break at += i,
+                None => at += block.len(),
+            }
+        }
+        let at = Duration::from_secs_f64(at as f64 / RATE as f64);
+        assert!(at + Duration::from_millis(150) >= missed && at <= back, "{at:?}, plugged in at {missed:?}, back by {back:?}");
+        c.stop();
+        let _ = std::fs::remove_file(&plugged);
+    }
+
+    #[test]
+    fn short_breaks_keep_the_time_without_a_word() {
+        // Like a headset changing profile: too short to report, but the breaks would add up.
+        let sound = "head -c 6400 /dev/zero | tr '\\0' @";
+        let began = Instant::now();
+        let (c, blocks, notices) = fake(format!("{sound}; sleep 0.9; {sound}; sleep 0.9; {sound}; exec sleep 60"), WAIT);
+        let (mut heard, mut at) = (0, 0);
+        while heard < 3 * 3200 {
+            let block = blocks.recv_timeout(WAIT).unwrap().pcm;
+            heard += block.iter().filter(|&&s| s != 0.0).count();
+            at += block.len();
+        }
+        let (at, now) = (at as f64 / RATE as f64, began.elapsed().as_secs_f64());
+        assert!(at >= 1.8 && at <= now + 0.2, "the last sound ends at {at} s, {now} s after the start");
+        assert!(notices.try_recv().is_err());
+        c.stop();
+    }
+
+    #[test]
+    fn a_capture_that_goes_quiet_is_reported() {
+        // Like `pw-record` when its device is unplugged: it stays open and sends nothing.
+        let (c, blocks, notices) = fake("head -c 6400 /dev/zero; sleep 1; head -c 6400 /dev/zero; exec sleep 60".into(), SHORT);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(true));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
+        let before = Instant::now();
+        c.stop();
+        assert!(before.elapsed() < Duration::from_secs(5), "stopping does not wait for it");
+        let samples: usize = blocks.iter().map(|b| b.pcm.len()).sum();
+        assert!(samples >= RATE as usize * 9 / 10, "the quiet second is filled in: {samples}");
+    }
+
+    #[test]
+    fn stopping_while_waiting_to_try_again_returns() {
+        let (c, _blocks, notices) = fake("exit 1".into(), SHORT);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
+        c.stop();
     }
 
     #[test]
