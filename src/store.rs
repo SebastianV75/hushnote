@@ -244,7 +244,10 @@ impl Meeting {
         let stem = self.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let wanted = self.file.with_file_name(format!("{stem} (conflict).md"));
         let copy = unique_path(&wanted, Path::new(""), &[]);
-        std::fs::write(&copy, text).map_err(|e| format!("{}: {e}", copy.display()))?;
+        std::fs::write(&copy, text).map_err(|e| {
+            let _ = std::fs::remove_file(&copy); // cut short (a full disk): the next try makes another
+            format!("{}: {e}", copy.display())
+        })?;
         Ok(copy)
     }
 

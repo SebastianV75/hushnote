@@ -1736,6 +1736,7 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
         s.relaunch();
         changed = true;
     }
+    let status = s.status.clone();
     s.retry_relocations();
     if let Some(wait) = s.autosave(t) {
         tx.wake_after(Duration::from_secs_f64(wait));
@@ -1747,6 +1748,7 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_secs(1));
         }
     }
+    changed |= s.status != status;
     if matches!(s.rec, Rec::Live { .. }) {
         // The clock ticks once a second; the meters move on their own through `Live`.
         tx.wake_after(Duration::from_millis(250));
