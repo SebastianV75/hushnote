@@ -972,6 +972,7 @@ impl Ui {
         ) {
             Ok(handle) => {
                 self.lost.clear();
+                self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
