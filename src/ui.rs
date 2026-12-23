@@ -1760,11 +1760,6 @@ fn default_view(m: &Meeting) -> View {
 
 fn setup(s: &mut Ui, waker: Waker) {
     s.wake = waker;
-    // Asked of the app, not through `poll`: that doesn't run while the window is hidden. Runs
-    // without a window have no handle, and there the signals end the process as usual.
-    if let Some(app) = s.app.clone() {
-        crate::shutdown::watch(move || app.quit(), QUIT_WAIT + Duration::from_secs(5));
-    }
     s.check_llm();
     s.check_for_updates(false);
 }
@@ -3810,6 +3805,13 @@ pub fn run(args: Vec<String>) {
     let mut app = App::new(spec).on_close(on_close).on_quit(on_quit).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
     let handle = app.handle();
+    // With Rune's flags (a screenshot, a script) there is nothing to save: the signals end the
+    // process as usual.
+    if args.is_empty() {
+        // Asked of the app, not through `poll`: that doesn't run while the window is hidden.
+        let app = handle.clone();
+        crate::shutdown::watch(move || app.quit(), QUIT_WAIT + Duration::from_secs(5));
+    }
     app.init(move || Ui { app: Some(handle), ..Ui::new(Some(capsule)) }).args(args).run();
 }
 
