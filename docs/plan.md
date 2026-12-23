@@ -101,7 +101,8 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   portable release tarball (speech engine pinned to AVX2, never AVX-512); `scripts/install.sh`
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
 - **Settings:** `~/.config/hushnote/config.json` (created on first run; the app saves the model
-  and language picked in the composer).
+  and language picked in the composer). If it can't be read, the window says why and it is left
+  alone; it is only replaced after keeping a copy, `config (damaged).json`.
 
 ## Status
 
@@ -116,7 +117,7 @@ Done and tested in the sandbox:
 - End to end through the UI state with a fake `pw-record` playing Spanish speech: New meeting →
   phrases arrive live → Stop → transcript finishes → meeting saved with the notes; the automatic
   summary fails cleanly without an LLM. `cargo test e2e -- --ignored --nocapture` (needs the
-  model, the fake `pw-record` on `PATH` and `XDG_CONFIG_HOME` pointing at scratch settings).
+  model, the fake `pw-record` on `PATH` and `HUSHNOTE_TEST_CONFIG` pointing at a scratch `config.json`).
 - 14 unit tests (`cargo test`); ignored ones for the end-to-end run and the real Silero model.
 
 Not tested here (no PipeWire, GPU or disk for an LLM in the sandbox): real mic and system
