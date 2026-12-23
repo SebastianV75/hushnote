@@ -124,6 +124,7 @@ const CLOSE_MAX_S: f64 = 600.0;
 const SEARCH_SHOWN: usize = 100;
 /// In the warning about a conflict copy, which only shows once: other messages don't replace it.
 const BOTH_KEPT: &str = "Both versions are kept";
+const SAVE_FAILED: &str = "Could not save the session";
 const CLOSE_UNSAVED: &str = "Some changes could not be saved. Close again to quit without them.";
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
@@ -755,6 +756,9 @@ impl Ui {
         match result {
             Ok(saved) => {
                 self.unsaved.remove(&file);
+                if self.unsaved.is_empty() {
+                    self.status.take_if(|s| s.0.starts_with(SAVE_FAILED) || s.0 == CLOSE_UNSAVED); // no longer true
+                }
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match saved {
                     Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
@@ -764,7 +768,7 @@ impl Ui {
             }
             Err(e) => {
                 self.unsaved.insert(file);
-                self.warn(format!("Could not save the session: {e}"));
+                self.warn(format!("{SAVE_FAILED}: {e}"));
             }
         }
     }
@@ -809,8 +813,8 @@ impl Ui {
             // The same save failure again: do not bring back a warning the user dismissed.
             // Any other message (a failed move, a different error) is shown.
             let repeat = self.unsaved == before
-                && self.status.as_ref().is_some_and(|s| s.0.starts_with("Could not save the session"))
-                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref());
+                && self.status.as_ref().is_some_and(|s| s.0.starts_with(SAVE_FAILED))
+                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref() || s.0 == CLOSE_UNSAVED);
             if repeat {
                 self.status = status;
             }
@@ -1526,12 +1530,14 @@ impl Ui {
 
     /// What the footer says, and whether it is a warning. A track with no audio matters more than
     /// the rest for as long as it lasts, unless the session can't be saved either. A meeting in
-    /// person may have no system audio all along: that alone doesn't cover up another warning.
+    /// person may have no system audio all along: that alone doesn't cover up another warning, except
+    /// the one about a conflict copy, which is still there after stopping.
     fn footer_message(&self) -> Option<(String, bool)> {
         let warning = self.status.as_ref().is_some_and(|s| s.1);
+        let conflict = self.status.as_ref().is_some_and(|s| s.0.contains(BOTH_KEPT));
         let unsaved = self.rec_file().is_some_and(|f| self.unsaved.contains(f));
         match self.lost_message() {
-            Some(m) if !(warning && (unsaved || !self.lost.contains(&Speaker::Me))) => Some((m.to_string(), true)),
+            Some(m) if !(warning && (unsaved || !(conflict || self.lost.contains(&Speaker::Me)))) => Some((m.to_string(), true)),
             _ => self.status.clone(),
         }
     }
@@ -1667,6 +1673,9 @@ impl Ui {
             return true;
         }
         self.closing = Some(Closing { waiting: pending, ..Default::default() });
+        if !self.unsaved.is_empty() {
+            self.dirty.get_or_insert(self.now); // the autosave keeps trying
+        }
         self.warn(if pending {
             "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
         } else {
@@ -1698,6 +1707,7 @@ impl Ui {
         self.save_current();
         self.retry_unsaved();
         if !self.unsaved.is_empty() {
+            self.dirty.get_or_insert(self.now);
             self.warn(CLOSE_UNSAVED);
             return false;
         }
@@ -1733,7 +1743,7 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     if s.closing.is_some() {
         if s.close_due(t) {
             tx.quit();
-        } else if s.closing.as_ref().is_some_and(|c| c.waiting) {
+        } else if s.closing.is_some() {
             tx.wake_after(Duration::from_secs(1));
         }
     }
@@ -3885,9 +3895,13 @@ mod tests {
             assert!(!ui.close_due(t));
             assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)), "keeps saying what closing again does");
         }
+        assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S), "keeps trying by itself");
+        assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)));
         // The disk recovers: the app stays, and a later failure is asked about again.
         std::fs::remove_file(&blocker).unwrap();
-        ui.retry_unsaved();
+        assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
+        assert!(ui.meetings[0].file.exists());
+        assert_eq!(ui.status, None, "the warning goes once it is saved");
         assert!(!ui.close_due(3.0 * CLOSE_MAX_S), "nobody asked to close now");
         assert!(ui.closing.is_none());
         std::fs::remove_dir_all(&blocker).unwrap();
@@ -3906,6 +3920,9 @@ mod tests {
         std::fs::write(&file, edited).unwrap();
         ui.meetings[0].notes = "inside".into();
         ui.notes = TextEdit::new("inside");
+        ui.save(0);
+        ui.lost = vec![Speaker::Them];
+        assert!(ui.footer_message().unwrap().0.starts_with("No system audio"), "what isn't being recorded comes first");
         ui.stop_recording();
         assert!(dir.join("a (conflict).md").exists());
         ui.events.0.send(Event::Status("Loading".into())).unwrap();
