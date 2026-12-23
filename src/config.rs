@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,14 +48,24 @@ impl Default for Config {
             llm_model: crate::ollama::DEFAULT_MODEL.into(),
             summaries: Summaries::Local,
             summary_cli_model: String::new(),
-            notes_dir: dirs::document_dir()
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Hushnote"),
+            notes_dir: default_notes_dir(),
             system_audio: true,
             check_updates: true,
         }
     }
+}
+
+#[cfg(test)]
+fn test_home() -> PathBuf {
+    std::env::temp_dir().join(format!("hushnote-test-home-{}", std::process::id()))
+}
+
+/// Where the sessions go unless the settings say otherwise.
+fn default_notes_dir() -> PathBuf {
+    #[cfg(test)]
+    return test_home().join("notes");
+    #[cfg(not(test))]
+    dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(".")).join("Hushnote")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -64,9 +75,8 @@ pub fn data_dir() -> PathBuf {
 pub fn config_path() -> PathBuf {
     // The tests never touch the settings of whoever runs them.
     #[cfg(test)]
-    if std::env::var_os("XDG_CONFIG_HOME").is_none() {
-        return std::env::temp_dir().join(format!("hushnote-test-home-{}", std::process::id())).join("config.json");
-    }
+    return std::env::var_os("HUSHNOTE_TEST_CONFIG").map_or_else(|| test_home().join("config.json"), PathBuf::from);
+    #[cfg(not(test))]
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("hushnote").join("config.json")
 }
 
@@ -121,12 +131,15 @@ impl Config {
         let copy = if read(path).is_err() || (keep && path.exists()) { Some(keep_copy(path)?) } else { None };
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         // Written apart and moved into place: a crash or a full disk leaves the old file whole.
-        let tmp = path.with_extension("json.tmp");
-        let written = write_synced(&tmp, json.as_bytes(), path).and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
+        let tmp = tmp_name(path);
+        if let Err(e) = write_synced(&tmp, json.as_bytes(), path).and_then(|()| std::fs::rename(&tmp, path)) {
+            // The old file is still there: neither the draft nor another copy of it is needed.
+            for left in [Some(&tmp), copy.as_ref()].into_iter().flatten() {
+                let _ = std::fs::remove_file(left);
+            }
             return Err(format!("{}: {e}", path.display()));
         }
+        sync_folder(path);
         Ok(copy)
     }
 
@@ -140,6 +153,8 @@ impl Config {
 fn read(path: &Path) -> Result<Option<Config>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| e.to_string()),
+        // Not a first run: the settings are elsewhere, on a disk that isn't there right now.
+        Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => Err("it links to a file that doesn't exist".into()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -151,11 +166,27 @@ fn keep_copy(path: &Path) -> Result<PathBuf, String> {
         .map(|n| path.with_file_name(if n == 1 { "config (damaged).json".to_string() } else { format!("config (damaged {n}).json") }))
         .find(|p| !p.exists())
         .expect("a free name");
-    std::fs::copy(path, &copy).map_err(|e| {
+    // On the disk before the original is replaced.
+    let copied = std::fs::copy(path, &copy).and_then(|_| std::fs::File::open(&copy)?.sync_all());
+    if let Err(e) = copied {
         let _ = std::fs::remove_file(&copy);
-        format!("{}: {e}", copy.display())
-    })?;
+        return Err(format!("{} can't be copied, so it was not replaced: {e}", path.display()));
+    }
+    sync_folder(&copy);
     Ok(copy)
+}
+
+/// A name of its own for each save: another copy of the app may be saving too.
+fn tmp_name(path: &Path) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    path.with_extension(format!("json.{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Makes a new or renamed file in the folder of `path` last through a power cut.
+fn sync_folder(path: &Path) {
+    if let Some(dir) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// Writes `tmp` down to the disk, with the permissions of `like` when it exists.
@@ -230,12 +261,33 @@ mod tests {
 
     #[test]
     fn a_save_that_fails_leaves_the_old_file_whole() {
-        let text = b"{ \"language\": \"en\" }";
-        let dir = scratch("fails", text);
+        use std::os::unix::fs::PermissionsExt;
+        for text in [&b"{ \"language\": \"en\" }"[..], b"{ damaged"] {
+            let dir = scratch("fails", text);
+            let path = dir.join("config.json");
+            let allow = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555); // neither the new version nor a copy can be written
+            let result = Config::default().save_to(&path, false);
+            allow(0o755);
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+            assert_eq!(names(&dir), ["config.json"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_missing_file_is_reported_and_left_alone() {
+        let dir = scratch("dangling", b"");
         let path = dir.join("config.json");
-        std::fs::create_dir(dir.join("config.json.tmp")).unwrap(); // the new version can't be written
-        assert!(Config::default().save_to(&path, false).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), text);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("unmounted/config.json"), &path).unwrap();
+        assert!(Config::load_from(&path).1.is_some());
+        for keep in [false, true] {
+            assert!(Config::default().save_to(&path, keep).is_err());
+        }
+        assert!(path.is_symlink());
+        assert_eq!(names(&dir), ["config.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

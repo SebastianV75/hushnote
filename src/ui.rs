@@ -3221,7 +3221,7 @@ fn config_notice(s: &Ui) -> Option<El> {
             .child(row().gap(8.0).center_y().child(dot(P::warn())).child(text("Your settings can't be read").font(sans(13.5, 500.0)).color(P::text()).wrap().min_w(0.0)))
             .child(detail(format!("config.json: {why}"), P::warn()))
             .child(detail(
-                "Hushnote is using the default settings and folder, so your sessions may not show here. They are still on disk. Fix the file and open Hushnote again; until then, changes to the settings are not saved.".into(),
+                "Hushnote is using the default settings: your sessions may not show here, though they are still on disk, and recordings include the system audio. Fix the file and open Hushnote again; until then, changes to the settings are not saved.".into(),
                 P::secondary(),
             ))
             .child(
@@ -4621,7 +4621,7 @@ mod tests {
     /// The whole recording path through the window's state, in real time: New meeting starts
     /// capturing, phrases arrive while recording, Stop finishes the transcript and the meeting
     /// is saved as Markdown with the notes. Needs the speech model and a `pw-record` on `PATH`
-    /// that plays speech (see docs/plan.md), and `XDG_CONFIG_HOME` pointing at a config whose
+    /// that plays speech (see docs/plan.md), and `HUSHNOTE_TEST_CONFIG` pointing at a `config.json` whose
     /// `notes_dir` is scratch space:
     /// `cargo test --release e2e -- --ignored --nocapture`
     #[test]
