@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---- Look ----------------------------------------------------------------------------------
 
@@ -120,6 +120,9 @@ const REC_AUTOSAVE_S: f64 = 15.0;
 /// or after [`CLOSE_MAX_S`] in all.
 const CLOSE_STALL_S: f64 = 60.0;
 const CLOSE_MAX_S: f64 = 600.0;
+/// How long the last phrases may take when the app is told to end from outside. What was already
+/// transcribed is saved before waiting: a logout may allow as little as two seconds.
+const QUIT_WAIT: Duration = Duration::from_secs(10);
 /// The most results the sidebar draws; a longer list asks for more letters.
 const SEARCH_SHOWN: usize = 100;
 /// In the warning about a conflict copy, which only shows once: other messages don't replace it.
@@ -200,6 +203,8 @@ struct Closing {
     since: Option<f64>,
     /// When the last phrase arrived.
     heard: Option<f64>,
+    /// Closed again, or it took too long: end without the phrases still missing.
+    skip_wait: bool,
 }
 
 enum Rec {
@@ -1310,7 +1315,11 @@ impl Ui {
                     }
                     if let Some(i) = target {
                         self.meetings[i].lines.push(line);
-                        self.dirty.get_or_insert(self.now);
+                        if self.meetings[i].source.is_empty() {
+                            self.dirty = Some(f64::NEG_INFINITY); // no file yet: write it now
+                        } else {
+                            self.dirty.get_or_insert(self.now);
+                        }
                     }
                 }
                 Event::Status(s) => self.inform(s),
@@ -1669,6 +1678,9 @@ impl Ui {
         self.save_current();
         self.retry_unsaved();
         let pending = !matches!(self.rec, Rec::Idle);
+        if let Some(c) = &mut self.closing {
+            c.skip_wait = true;
+        }
         if again || (!pending && self.unsaved.is_empty()) {
             return true;
         }
@@ -1704,6 +1716,7 @@ impl Ui {
             return false;
         }
         c.waiting = false;
+        c.skip_wait = true;
         self.save_current();
         self.retry_unsaved();
         if !self.unsaved.is_empty() {
@@ -1712,6 +1725,32 @@ impl Ui {
             return false;
         }
         true
+    }
+
+    /// The app is ending, whoever asked: a signal, the desktop going away, or a close that
+    /// already saved. Saves what is there first, then waits up to `limit` for the last phrases,
+    /// saving each one, because the system may not wait that long.
+    fn finish(&mut self, limit: Duration) {
+        if self.demo {
+            return;
+        }
+        // Set, no summary starts on the way out.
+        let skip_wait = self.closing.get_or_insert_default().skip_wait;
+        self.drain();
+        self.save_current();
+        self.retry_unsaved();
+        self.stop_recording();
+        let deadline = Instant::now() + limit;
+        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline {
+            if self.drain() {
+                self.save_current();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.retry_unsaved();
+        for file in &self.unsaved {
+            eprintln!("hushnote: {SAVE_FAILED}: {}", file.display());
+        }
     }
 }
 
@@ -1754,6 +1793,9 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(250));
         s.update_capsule();
         changed = true;
+    } else if !matches!(s.rec, Rec::Idle) {
+        // A hidden window doesn't draw, and only a timer gets the last phrases to disk.
+        tx.wake_after(Duration::from_secs(1));
     }
     changed
 }
@@ -1778,6 +1820,11 @@ fn on_close(s: &mut Ui, tx: &mut Tx) {
     if s.close_requested() {
         tx.quit();
     }
+}
+
+/// Every way of ending goes through here, also losing the connection to the desktop.
+fn on_quit(s: &mut Ui, _: &mut Tx) {
+    s.finish(QUIT_WAIT);
 }
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
@@ -3755,9 +3802,16 @@ pub fn run(args: Vec<String>) {
         ],
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_close(on_close).keep_running();
+    let mut app = App::new(spec).on_close(on_close).on_quit(on_quit).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
     let handle = app.handle();
+    // With Rune's flags (a screenshot, a script) there is nothing to save: the signals end the
+    // process as usual.
+    if args.is_empty() {
+        // Asked of the app, not through `poll`: that doesn't run while the window is hidden.
+        let app = handle.clone();
+        crate::shutdown::watch(move || app.quit(), QUIT_WAIT + Duration::from_secs(5));
+    }
     app.init(move || Ui { app: Some(handle), ..Ui::new(Some(capsule)) }).args(args).run();
 }
 
@@ -3879,6 +3933,103 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Told to end by a signal in the middle of a recording. The signal ends a process, so this
+    /// runs itself again as a child that records, and sends it the signal.
+    #[test]
+    fn a_signal_saves_the_recording_before_ending() {
+        const DIR: &str = "HUSHNOTE_TEST_SIGNAL_DIR";
+        let name = "ui::tests::a_signal_saves_the_recording_before_ending";
+        if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
+            let (mut ui, scratch) = recording_ui("signal-child");
+            let file = dir.join("a.md");
+            ui.meetings[0].file = file.clone();
+            ui.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file };
+            ui.meetings[0].save().unwrap();
+            hear(&mut ui, "said before");
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: the default action, in case whoever runs the tests ignores them.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+            crate::shutdown::watch(|| {}, Duration::from_secs(20));
+            std::fs::write(dir.join("ready"), "").unwrap();
+            let started = Instant::now();
+            while !crate::shutdown::requested() {
+                assert!(started.elapsed() < Duration::from_secs(30), "no signal arrived");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (events, saved) = (ui.events.0.clone(), dir.join("a.md"));
+            std::thread::spawn(move || {
+                // Only once what was there is saved, without waiting for these; else they never come.
+                while !std::fs::read_to_string(&saved).unwrap().contains("said before") {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                events.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 2_000, text: "the last words".into() })).unwrap();
+                events.send(Event::Finished).unwrap();
+            });
+            on_quit(&mut ui, &mut Tx::default());
+            assert!(ui.summarizing.is_none(), "no summary starts on the way out");
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let dir = std::env::temp_dir().join(format!("hushnote-test-signal-{signal}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact"])
+                .env(DIR, &dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            while !dir.join("ready").exists() {
+                assert!(child.try_wait().unwrap().is_none(), "the child ended early");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // SAFETY: a signal to the child just started, which has not been waited for.
+            unsafe { libc::kill(child.id() as i32, signal) };
+            assert!(child.wait().unwrap().success(), "signal {signal} ended the process");
+            let saved = Meeting::load(&dir.join("a.md")).unwrap();
+            assert_eq!(saved.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["said before", "the last words"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn quitting_does_not_wait_forever_nor_after_closing_again() {
+        let (mut ui, dir) = recording_ui("quit-limit");
+        ui.meetings[0].notes = "typed".into();
+        ui.notes = TextEdit::new("typed");
+        let started = Instant::now();
+        ui.finish(Duration::from_millis(100)); // a transcript that never ends
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "typed");
+        // Closed once and the desktop goes away: it still waits. Closed again: it doesn't.
+        ui.closing = None;
+        assert!(!ui.close_requested());
+        let started = Instant::now();
+        ui.finish(Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(ui.close_requested(), "closing again");
+        ui.finish(QUIT_WAIT);
+        assert!(started.elapsed() < QUIT_WAIT / 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_phrase_of_a_new_session_is_written_right_away() {
+        let (mut ui, dir) = recording_ui("first-line");
+        let mut tx = Tx::default();
+        ui.now = 100.0;
+        hear(&mut ui, "first");
+        poll(&mut ui, 100.0, &mut tx);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 1);
+        hear(&mut ui, "second");
+        poll(&mut ui, 101.0, &mut tx);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 1, "the rest at the usual interval");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4304,11 +4455,12 @@ mod tests {
     #[test]
     fn lines_heard_while_recording_reach_disk_after_the_interval() {
         let (mut ui, dir) = recording_ui("autosave");
+        ui.save(0); // a new session's first phrase does not wait
         ui.now = 100.0;
         hear(&mut ui, "hello class");
         assert!(ui.dirty.is_some());
         assert_eq!(ui.autosave(100.0 + REC_AUTOSAVE_S - 1.0), Some(1.0), "not yet: waits");
-        assert!(!dir.join("a.md").exists());
+        assert!(Meeting::load(&dir.join("a.md")).unwrap().lines.is_empty());
         assert_eq!(ui.autosave(100.0 + REC_AUTOSAVE_S), None);
         assert!(matches!(ui.rec, Rec::Live { .. }), "saving does not stop the recording");
         let saved = Meeting::load(&dir.join("a.md")).expect("written while live");
@@ -4512,11 +4664,12 @@ mod tests {
     #[test]
     fn poll_saves_while_recording_once_the_interval_has_passed() {
         let (mut ui, dir) = recording_ui("poll");
+        ui.save(0);
         let mut tx = Tx::default();
         ui.now = 100.0;
         hear(&mut ui, "hello");
         poll(&mut ui, 100.0 + REC_AUTOSAVE_S - 1.0, &mut tx);
-        assert!(!dir.join("a.md").exists());
+        assert!(Meeting::load(&dir.join("a.md")).unwrap().lines.is_empty());
         poll(&mut ui, 100.0 + REC_AUTOSAVE_S, &mut tx);
         assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 1);
         assert!(ui.dirty.is_none());
