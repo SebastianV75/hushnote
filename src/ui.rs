@@ -331,6 +331,9 @@ fn set_meter(bars: &[Live<Color>], level: f32) {
 
 pub struct Ui {
     config: Config,
+    /// Why `config.json` could not be read. While set, `config` holds the defaults and is not
+    /// written: the file still has the user's settings.
+    config_problem: Option<String>,
     meetings: Vec<Meeting>,
     /// `None` is Home, or a notebook cover when `notebook` is set.
     selected: Option<usize>,
@@ -414,7 +417,7 @@ pub struct Ui {
 
 impl Ui {
     fn new(capsule: Option<OverlayHandle<Capsule>>) -> Ui {
-        let config = Config::load();
+        let (config, config_problem) = Config::load();
         let meetings = store::list(&config.notes_dir);
         let notes = TextEdit::new(meetings.first().map(|m| m.notes.clone()).unwrap_or_default());
         let subject = TextEdit::new(meetings.first().map(|m| m.subject.clone()).unwrap_or_default());
@@ -424,6 +427,7 @@ impl Ui {
             nb_review: false,
             meetings,
             config,
+            config_problem,
             notes,
             view: View::Transcript,
             rec: Rec::Idle,
@@ -604,7 +608,8 @@ impl Ui {
         if self.demo || self.updates.checking {
             return;
         }
-        if !explicit && !(self.config.check_updates && self.updates.state.due(update::now())) {
+        // Without the user's settings, whether they turned this off isn't known.
+        if !explicit && !(self.config_problem.is_none() && self.config.check_updates && self.updates.state.due(update::now())) {
             return;
         }
         self.updates.checking = true;
@@ -1260,9 +1265,10 @@ impl Ui {
             self.config.speech_model = models::for_language(code).path();
         }
         crate::session::prewarm(&self.config.speech_model);
-        self.save_config();
-        let a = self.speech_artifact();
-        self.status = Some((format!("{} · {}: {}", language_label(code), a.name, a.note), false));
+        if self.save_config() {
+            let a = self.speech_artifact();
+            self.status = Some((format!("{} · {}: {}", language_label(code), a.name, a.note), false));
+        }
     }
 
     /// Local → Claude → Codex → OpenCode, skipping the CLIs that aren't installed.
@@ -1271,18 +1277,46 @@ impl Ui {
         let at = all.iter().position(|p| *p == self.config.summaries).unwrap_or(0);
         let next = (1..=all.len()).map(|k| all[(at + k) % all.len()]).find(|p| self.demo || p.installed()).unwrap_or(Summaries::Local);
         self.config.summaries = next;
-        self.save_config();
+        let saved = self.save_config();
         if next == Summaries::Local {
             self.check_llm();
         }
-        self.status = Some((format!("Summaries · {}: {}", next.label(), next.note()), false));
+        if saved {
+            self.status = Some((format!("Summaries · {}: {}", next.label(), next.note()), false));
+        }
     }
 
-    fn save_config(&mut self) {
-        if !self.demo {
-            if let Err(e) = self.config.save() {
-                self.warn(format!("Could not save the settings: {e}"));
+    /// Returns whether the change was saved, or the reason it wasn't is on screen.
+    fn save_config(&mut self) -> bool {
+        if self.demo || self.config_problem.is_some() {
+            return true; // the notice in the sidebar says that nothing is being saved
+        }
+        match self.config.save() {
+            Ok(None) => true,
+            Ok(Some(copy)) => {
+                self.warn(damaged_copy(&copy));
+                false
             }
+            Err(e) => {
+                self.warn(format!("Could not save the settings: {e}"));
+                false
+            }
+        }
+    }
+
+    /// "Start over": the settings in use replace the file that can't be read, kept in a copy.
+    fn replace_config(&mut self) {
+        if self.demo {
+            return;
+        }
+        match self.config.start_over() {
+            Ok(copy) => {
+                self.config_problem = None;
+                if let Some(copy) = copy {
+                    self.warn(damaged_copy(&copy));
+                }
+            }
+            Err(e) => self.warn(format!("Could not save the settings: {e}")),
         }
     }
 
@@ -1942,6 +1976,7 @@ fn sidebar(s: &Ui) -> El {
         .gap(22.0)
         .child(nav)
         .child(list.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0))
+        .children(config_notice(s))
         .children(update_notice(s))
 }
 
@@ -3164,6 +3199,45 @@ fn download_progress(d: &Download, width: f32) -> El {
         .child(chip_button("cancel-download", "Cancel".into(), false, |s: &mut Ui| s.cancel_download()))
 }
 
+fn damaged_copy(copy: &Path) -> String {
+    let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("The old settings file was kept as \"{name}\" and a new one was written.")
+}
+
+/// The sidebar's notice while `config.json` can't be read.
+fn config_notice(s: &Ui) -> Option<El> {
+    let why = s.config_problem.as_ref()?;
+    let detail = |t: String, color: Color| text(t).font(sans(12.5, 400.0)).color(color).wrap();
+    Some(
+        col()
+            .key("config-notice")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(9.0)
+            .fill(P::raised())
+            .border(1.0, P::line())
+            .child(row().gap(8.0).center_y().child(dot(P::warn())).child(text("Your settings can't be read").font(sans(13.5, 500.0)).color(P::text()).wrap().min_w(0.0)))
+            .child(detail(format!("config.json: {why}"), P::warn()))
+            .child(detail(
+                "Hushnote is using the default settings and folder, so your sessions may not show here. They are still on disk. Fix the file and open Hushnote again; until then, changes to the settings are not saved.".into(),
+                P::secondary(),
+            ))
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(plain_button("config-folder", "Open folder", |s: &mut Ui| {
+                        if let Some(dir) = crate::config::config_path().parent() {
+                            s.open_file(dir);
+                        }
+                    }))
+                    .child(chip_button("config-replace", "Start over".into(), false, |s: &mut Ui| s.replace_config()).help("Writes a new settings file. The damaged one is kept in a copy.")),
+            ),
+    )
+}
+
 /// The sidebar's notice: a new version is out (Update, Later), it is installing, it is ready
 /// (Restart) or it failed (Retry). `None` when there is nothing to say.
 fn update_notice(s: &Ui) -> Option<El> {
@@ -3683,6 +3757,11 @@ fn scene_update(s: &mut Ui) {
     s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
 }
 
+fn scene_damaged_config(s: &mut Ui) {
+    scene_empty(s);
+    s.config_problem = Some("trailing comma at line 5 column 1".into());
+}
+
 fn scene_updating(s: &mut Ui) {
     scene_update(s);
     s.updates.phase = Upgrade::Downloading { version: Version(0, 2, 2), have: 9_300_000, total: 17_700_000 };
@@ -3746,6 +3825,7 @@ pub fn run(args: Vec<String>) {
             ("empty", scene_empty),
             ("search", scene_search),
             ("setup", scene_setup),
+            ("damaged-config", scene_damaged_config),
             ("update", scene_update),
             ("updating", scene_updating),
             ("updated", scene_updated),
@@ -3802,6 +3882,21 @@ mod tests {
         assert!(std::fs::read_to_string(blocker.join("a.md")).unwrap().contains("Edited"));
         assert!(ui.status.as_ref().unwrap().0.contains("Could not start the new version"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_are_not_written_nor_trusted() {
+        let mut ui = Ui::new(None);
+        let path = crate::config::config_path();
+        let before = std::fs::read(&path).unwrap();
+        ui.config_problem = Some("trailing comma".into());
+        ui.updates.state.checked_at = 0;
+        ui.config.check_updates = true;
+        ui.check_for_updates(false);
+        assert!(!ui.updates.checking, "it may have been turned off");
+        ui.config.language = "changed by this test".into();
+        assert!(ui.save_config());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// A UI over one saved session in a scratch folder.

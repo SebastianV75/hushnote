@@ -101,7 +101,8 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   portable release tarball (speech engine pinned to AVX2, never AVX-512); `scripts/install.sh`
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
 - **Settings:** `~/.config/hushnote/config.json` (created on first run; the app saves the model
-  and language picked in the composer).
+  and language picked in the composer). If it can't be read, the window says why and it is left
+  alone; it is only replaced after keeping a copy, `config (damaged).json`.
 
 ## Status
 

@@ -63,7 +63,7 @@ fn transcribe(args: &[String]) -> ExitCode {
         eprintln!("Missing the file. Usage: hushnote transcribe <file.wav> [--summarize]");
         return ExitCode::from(2);
     };
-    let config = Config::load();
+    let (config, _) = Config::load();
     let (tx, rx) = mpsc::channel();
     eprintln!("Model: {}", config.speech_model.display());
     let started = std::time::Instant::now();
