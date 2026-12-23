@@ -11,6 +11,11 @@ use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// How long the local server may stay silent. A model that has to load and read a long prompt
+/// on a CPU takes minutes to say its first word, so this only catches one that hung.
+const LOCAL_SILENCE: Duration = Duration::from_secs(15 * 60);
 
 const PART_CHARS: usize = 8_000;
 /// Far more than any meeting; the hosted models take it in one go.
@@ -333,6 +338,51 @@ impl ThinkFilter {
     }
 }
 
+/// The message of an error answer: `{"error": {"message": "…"}}`, or `{"error": "…"}`.
+fn server_error(json: &serde_json::Value) -> Option<String> {
+    let e = json.get("error").filter(|e| !e.is_null())?;
+    Some(e["message"].as_str().or(e.as_str()).map_or_else(|| e.to_string(), str::to_string))
+}
+
+/// Reads a streamed chat answer. Only a whole one counts: a server that fails halfway (Ollama
+/// out of memory, or stopped) reports it inside the stream or just closes it, and half a
+/// summary must not take the place of a good one.
+fn read_stream(reader: impl BufRead, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
+    let mut filter = ThinkFilter::default();
+    let mut full = String::new();
+    let mut finished = false;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("The local LLM's answer was cut off: {e}"))?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            finished = true;
+            break;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+        if let Some(e) = server_error(&json) {
+            return Err(format!("The local LLM stopped halfway: {e}"));
+        }
+        let choice = &json["choices"][0];
+        if let Some(delta) = choice["delta"]["content"].as_str() {
+            let clean = filter.push(delta);
+            if !clean.is_empty() {
+                full.push_str(&clean);
+                on_delta(&clean);
+            }
+        }
+        finished |= choice["finish_reason"].is_string();
+    }
+    if !finished {
+        return Err("The local LLM's answer was cut off. Try again.".into());
+    }
+    let full = full.trim();
+    if full.is_empty() {
+        return Err("The local LLM returned an empty answer. Try again.".into());
+    }
+    Ok(full.to_string())
+}
+
 impl Llm {
     fn chat(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
         if self.provider != Summaries::Local {
@@ -411,7 +461,7 @@ impl Llm {
         Ok(answer)
     }
 
-    fn chat_local(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
+    fn chat_local(&self, system: &str, user: &str, on_delta: impl FnMut(&str)) -> Result<String, String> {
         let url = format!("{}/chat/completions", self.url.trim_end_matches('/'));
         // The original Qwen3 thinks before answering unless told not to; notes don't need it, and
         // on a CPU it would take minutes. (The 2507 instruct models never think.)
@@ -426,32 +476,25 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
-        let response = ureq::post(&url).send_json(&body).map_err(|e| {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(LOCAL_SILENCE))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = agent.post(&url).send_json(&body).map_err(|e| {
             format!(
                 "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
                 self.url, self.model
             )
         })?;
-        let reader = BufReader::new(response.into_body().into_reader());
-        let mut filter = ThinkFilter::default();
-        let mut full = String::new();
-        for line in reader.lines() {
-            let line = line.map_err(|e| format!("response cut off: {e}"))?;
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-            if let Some(delta) = json["choices"][0]["delta"]["content"].as_str() {
-                let clean = filter.push(delta);
-                if !clean.is_empty() {
-                    full.push_str(&clean);
-                    on_delta(&clean);
-                }
-            }
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.into_body().read_to_string().unwrap_or_default();
+            let why = serde_json::from_str(&text).ok().and_then(|j| server_error(&j)).unwrap_or_else(|| status.to_string());
+            return Err(format!("The local LLM couldn't answer: {why}"));
         }
-        Ok(full.trim().to_string())
+        read_stream(BufReader::new(response.into_body().into_reader()), on_delta)
     }
 
     /// Writes the final notes; `on_delta` receives the text as it arrives.
@@ -807,6 +850,55 @@ pub fn parse_review(text: &str) -> Vec<Card> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn delta(text: &str) -> String {
+        format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]}))
+    }
+
+    #[test]
+    fn only_a_whole_answer_counts() {
+        let read = |stream: &str| read_stream(stream.as_bytes(), |_| {});
+        let half = delta("## Key points\n") + &delta("- We ship on");
+        assert_eq!(read(&(half.clone() + &delta(" Friday\n") + "data: [DONE]\n")).unwrap(), "## Key points\n- We ship on Friday");
+        let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n";
+        assert!(read(&(half.clone() + stop)).is_ok(), "a server without [DONE]");
+        assert!(read(&half).unwrap_err().contains("cut off"), "the server died");
+        let failed = half + "data: {\"error\":{\"message\":\"out of memory\"}}\n\ndata: [DONE]\n";
+        assert!(read(&failed).unwrap_err().contains("out of memory"));
+        assert!(read("data: [DONE]\n").unwrap_err().contains("empty"));
+        assert!(read(&(delta("<think>hm</think>") + "data: [DONE]\n")).unwrap_err().contains("empty"), "it only thought");
+    }
+
+    /// A server that gives `response` to the first request.
+    fn serve(response: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(socket.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while request.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn the_servers_own_reason_is_shown() {
+        let local = |url: String| Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting };
+        let body = "{\"error\":{\"message\":\"model 'qwen3:4b' not found\"}}";
+        let url = serve(format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let e = local(url).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(e.contains("model 'qwen3:4b' not found"), "{e}");
+        let url = serve(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", delta("- half")));
+        assert!(local(url).summarize("notes", &[], |_| {}).unwrap_err().contains("cut off"));
+    }
 
     #[test]
     fn strips_reasoning_even_when_split() {
