@@ -139,6 +139,12 @@ pub fn for_path(path: &std::path::Path) -> Option<&'static Artifact> {
     SPEECH.iter().find(|a| a.file == file)
 }
 
+/// Whether the model at `path` can be used: one of the catalog's must have its full size (a
+/// copy cut short by a full disk doesn't load), any other just has to be there.
+pub fn ready(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| for_path(path).is_none_or(|a| m.len() == a.bytes))
+}
+
 pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -172,6 +178,21 @@ mod tests {
         assert_eq!(megabytes(PARAKEET_V3.bytes), "740 MB");
         assert_eq!(for_language("en").name, "Parakeet English");
         assert_eq!(for_language("es").name, "Parakeet v3");
+    }
+
+    #[test]
+    fn a_model_cut_short_is_not_ready() {
+        let dir = std::env::temp_dir().join(format!("hushnote-test-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cut, custom) = (dir.join(PARAKEET_V3.file), dir.join("custom.gguf"));
+        assert!(!ready(&cut), "missing");
+        std::fs::write(&cut, "GGUF").unwrap();
+        std::fs::write(&custom, "GGUF").unwrap();
+        assert!(!ready(&cut));
+        assert!(ready(&custom), "a model of the user's own is trusted");
+        std::fs::File::options().write(true).open(&cut).unwrap().set_len(PARAKEET_V3.bytes).unwrap(); // sparse
+        assert!(ready(&cut));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Downloads Silero VAD (1.2 MB) into a scratch data dir, interrupted once and resumed.
