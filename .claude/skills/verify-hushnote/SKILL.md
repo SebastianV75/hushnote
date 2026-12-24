@@ -23,8 +23,11 @@ scripts/verify.sh clean             # remove this task's evidence, once you no l
 `app` is a smoke test. Also run the Rust tests:
 
 ```bash
-flock ~/.cache/agent-scratch/heavy-build.lock -c 'touch src/main.rs && cargo test --locked -j4'
+flock ~/.cache/agent-scratch/heavy-build-hushnote.lock -c 'touch src/main.rs && cargo test --locked -j4'
 ```
+
+The lock lets one Hushnote build run at a time. Other projects build too, so wait if `free -g` shows
+less than 3 GB available; `verify.sh` does both on its own.
 
 ## What to check
 
