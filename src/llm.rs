@@ -620,7 +620,8 @@ impl Llm {
                 format!("{system}\n\n{user}")
             }
             Summaries::OpenCode => {
-                let version = Command::new(exe).arg("--version").stdin(Stdio::null()).output();
+                // From the same folder as the summary: mise can choose another version in each.
+                let version = Command::new(exe).arg("--version").current_dir(&dir).stdin(Stdio::null()).output();
                 let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
