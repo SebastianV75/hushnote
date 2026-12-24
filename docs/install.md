@@ -18,7 +18,12 @@ From a clone of the repository, `scripts/install.sh` does the same with the code
 always builds with Cargo first (a release build, with the versions in `Cargo.lock`), which takes
 several minutes the first time and little when nothing changed. It installs the binary from wherever
 Cargo leaves it, so `build.target-dir` and `CARGO_TARGET_DIR` work. If the build fails, nothing is
-installed.
+installed. Cargo goes by the dates of the files: if you copied the code over with its old dates
+(`cp -a`, `rsync -t`), run `touch src/main.rs` before `scripts/install.sh`, or it may install the
+previous build.
+
+If the new files can't be written in full (a full disk, for example), nothing is installed and the
+app you had stays as it was.
 
 ## Update
 
