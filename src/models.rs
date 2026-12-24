@@ -344,6 +344,35 @@ mod tests {
     const ALL: Reply =
         Reply { answers: true, resumes: true, length: true, sends: usize::MAX, silent: false, pieces: (1, Duration::ZERO) };
 
+    impl Reply {
+        fn serve(self, mut socket: std::net::TcpStream, body: &[u8], seen: &std::sync::Mutex<Vec<String>>) {
+            use std::io::{BufRead, BufReader};
+            let mut range = String::new();
+            for line in BufReader::new(&socket).lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                if let Some(asked) = line.to_lowercase().strip_prefix("range: ") {
+                    range = asked.to_string();
+                }
+            }
+            let from = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-')?.parse().ok());
+            seen.lock().unwrap().push(range);
+            let from: usize = from.filter(|_| self.resumes).unwrap_or(0);
+            if self.answers {
+                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                let length = if self.length { format!("Content-Length: {}\r\n", body.len() - from) } else { String::new() };
+                let _ = write!(socket, "HTTP/1.1 {status}\r\n{length}Connection: close\r\n\r\n");
+                let rest = &body[from..];
+                let rest = &rest[..self.sends.min(rest.len())];
+                for piece in rest.chunks(rest.len().div_ceil(self.pieces.0).max(1)) {
+                    let _ = socket.write_all(piece);
+                    std::thread::sleep(self.pieces.1);
+                }
+            }
+            if self.silent {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+    }
+
     /// A model that isn't in the catalog, a folder of its own and a server that has it.
     struct Fake {
         artifact: Artifact,
@@ -358,7 +387,6 @@ mod tests {
         /// Answers one connection with each reply, in order.
         fn new(name: &str, replies: &[Reply]) -> Fake {
             use sha2::{Digest, Sha256};
-            use std::io::{BufRead, BufReader};
             let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
             let sha: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
             let artifact = Artifact { name: "Fake", bytes: data.len() as u64, sha256: sha.leak(), ..VAD };
@@ -371,30 +399,10 @@ mod tests {
             let (body, seen, replies) = (data.clone(), ranges.clone(), replies.to_vec());
             std::thread::spawn(move || {
                 for reply in replies {
-                    let (mut socket, _) = listener.accept().unwrap();
-                    let mut range = String::new();
-                    for line in BufReader::new(&socket).lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
-                        if let Some(asked) = line.to_lowercase().strip_prefix("range: ") {
-                            range = asked.to_string();
-                        }
-                    }
-                    let from = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-')?.parse().ok());
-                    seen.lock().unwrap().push(range);
-                    let from: usize = from.filter(|_| reply.resumes).unwrap_or(0);
-                    if reply.answers {
-                        let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
-                        let length = if reply.length { format!("Content-Length: {}\r\n", body.len() - from) } else { String::new() };
-                        let _ = write!(socket, "HTTP/1.1 {status}\r\n{length}Connection: close\r\n\r\n");
-                        let rest = &body[from..];
-                        let rest = &rest[..reply.sends.min(rest.len())];
-                        for piece in rest.chunks(rest.len().div_ceil(reply.pieces.0).max(1)) {
-                            let _ = socket.write_all(piece);
-                            std::thread::sleep(reply.pieces.1);
-                        }
-                    }
-                    if reply.silent {
-                        std::thread::sleep(Duration::from_secs(3));
-                    }
+                    let (socket, _) = listener.accept().unwrap();
+                    let (body, seen) = (body.clone(), seen.clone());
+                    // Apart, so a silent connection doesn't hold up the next one.
+                    std::thread::spawn(move || reply.serve(socket, &body, &seen));
                 }
             });
             Fake { artifact, data, url, dir, ranges }
