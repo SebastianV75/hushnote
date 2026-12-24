@@ -1281,6 +1281,33 @@ mod tests {
     }
 
     #[test]
+    fn two_calls_at_once_keep_their_own_answers() {
+        let home = std::env::temp_dir().join(format!("hushnote-test-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let exe = home.join("codex");
+        std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/codex"), &exe).unwrap();
+        let llm = Llm { provider: Summaries::Codex, ..local(String::new()) };
+        let ask = |what: &str| llm.run_exe(&exe, "SYSTEM", what);
+
+        let (summary, question) = std::thread::scope(|s| {
+            let summary = s.spawn(|| ask("summary, together"));
+            let question = ask("question, together");
+            (summary.join().unwrap(), question)
+        });
+        assert_eq!(summary.as_deref(), Ok("answer to: summary, together"));
+        assert_eq!(question.as_deref(), Ok("answer to: question, together"));
+        assert_eq!(ask("fail"), Err("Codex couldn't write the summary: not signed in".into()));
+
+        // Each had a private folder, and none is left.
+        let folders = std::fs::read_to_string(home.join("folders")).unwrap();
+        let folders: Vec<&str> = folders.lines().map(|l| l.strip_prefix("700 ").unwrap_or_else(|| panic!("not private: {l}"))).collect();
+        assert_eq!(folders.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{folders:?}");
+        assert!(!folders.iter().any(|f| Path::new(f).exists()), "{folders:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn opencode_errors_are_read_in_both_versions() {
         let two = r#"{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: a/b"}}"#;
         let one = r#"{"type":"error","error":{"name":"UnknownError","data":{"message":"Unexpected server error."}}}"#;

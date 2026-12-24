@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stands in for Codex in the tests: answers what it was asked, in the file it is told to. Its
+# folder must be private. The calls that say "together" end only once both have answered.
+home=$(dirname "$0")
+[ "$1" = exec ] || exit 2
+while [ $# -gt 0 ]; do
+    [ "$1" = -o ] && answer=$2
+    shift
+done
+asked=$(cat)
+echo "$(stat -c %a .) $PWD" >> "$home/folders"
+case $asked in
+*fail*) echo "not signed in" >&2; exit 1 ;;
+esac
+echo "answer to: $(echo "$asked" | tail -n 1)" > "$answer"
+case $asked in
+*together*)
+    echo >> "$home/answered"
+    tries=0
+    while [ "$(wc -l < "$home/answered")" -lt 2 ] && [ $tries -lt 1000 ]; do
+        sleep 0.01
+        tries=$((tries + 1))
+    done
+    ;;
+esac
