@@ -10,8 +10,8 @@ struct Sandbox(PathBuf);
 impl Sandbox {
     fn new(name: &str) -> Self {
         // The space is on purpose: a clone can be in any folder.
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("install {name}"));
-        let _ = fs::remove_dir_all(&dir);
+        // The process id, because clones that share a target folder can run these at once.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("install {name} {}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
