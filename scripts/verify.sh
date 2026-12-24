@@ -25,8 +25,65 @@ Commands:
   clean [--dry-run]     Remove this task's evidence folder; --dry-run lists all of them
 
 The evidence goes to ~/.cache/agent-scratch/hushnote-verify-<task>/. <task> is VERIFY_TASK,
-or the name of this checkout's folder.
+or the name of this checkout's folder. Each command has its own --help, with examples.
 EOF
+}
+
+# help_for COMMAND : what it does, with calls that can be copied.
+help_for() {
+  case "$1" in
+    doctor)
+      cat <<'EOF'
+Usage: scripts/verify.sh doctor
+Checks the required tools and repo files. Changes nothing.
+
+Examples:
+  scripts/verify.sh doctor
+EOF
+      ;;
+    app)
+      cat <<'EOF'
+Usage: scripts/verify.sh app
+Builds, then searches, edits and saves a session in a throwaway home. Never opens your notes.
+
+Examples:
+  scripts/verify.sh app
+  VERIFY_TASK=search-fix scripts/verify.sh app
+EOF
+      ;;
+    scenes)
+      cat <<'EOF'
+Usage: scripts/verify.sh scenes [NAME...]
+Builds, then takes a picture of each scene in two window sizes. Without names, all of them.
+Once "app" or "scenes" has built, list the names with: scripts/verify.sh run --list-scenes
+
+Examples:
+  scripts/verify.sh scenes
+  scripts/verify.sh scenes demo
+EOF
+      ;;
+    run)
+      cat <<'EOF'
+Usage: scripts/verify.sh run ARGS...
+Runs the binary that "app" or "scenes" built, in the throwaway home. ARGS go to Hushnote as they are.
+Put -- first to pass --help on to Hushnote.
+
+Examples:
+  scripts/verify.sh run --list-scenes
+  scripts/verify.sh run -- --help
+EOF
+      ;;
+    clean)
+      cat <<'EOF'
+Usage: scripts/verify.sh clean [--dry-run]
+Removes this task's evidence folder. --dry-run only lists what it would remove and keep.
+
+Examples:
+  scripts/verify.sh clean --dry-run
+  scripts/verify.sh clean
+EOF
+      ;;
+  esac
 }
 
 die() {
@@ -245,6 +302,7 @@ cmd_scenes() {
 cmd_run() {
   [[ -x "$EVIDENCE/bin/hushnote" ]] || die 'no binary yet; run "scripts/verify.sh app" first'
   [[ -d "$PERSON" ]] || fresh_home
+  [[ "${1:-}" != -- ]] || shift
   hushnote "$@"
 }
 
@@ -276,6 +334,19 @@ cmd_clean() {
 
 cmd="${1:-}"
 shift || true
+
+case "$cmd" in
+  doctor | app | scenes | run | clean)
+    case "${1:-}" in
+      -h | --help) help_for "$cmd"; exit 0 ;;
+    esac
+    ;;
+esac
+case "$cmd" in
+  doctor | app)
+    [[ $# -eq 0 ]] || die "'$cmd' takes no arguments, got '$1'; try scripts/verify.sh $cmd --help"
+    ;;
+esac
 
 case "$cmd" in
   app | scenes | run | clean)
