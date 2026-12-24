@@ -16,6 +16,6 @@ Written by a local model through Ollama, or by Claude, Codex or OpenCode if the 
 - `cargo test --locked cli_summaries -- --ignored --nocapture` uses the person's Claude, Codex and
   OpenCode accounts. Ask first, and never send a real session.
 - OpenCode needs no account. In the throwaway home, after `verify.sh app`, set `"summaries":"opencode"`
-  in `$E/home/.config/hushnote/config.json` and ask for a summary with a script (see
-  [`window.md`](window.md)). It sends the made-up session to OpenCode's free models, which have a
+  in `$E/home/.config/hushnote/config.json` and click `summarize` with a script (see
+  [`window.md`](window.md)), with `--realtime --at 60` so the app waits for the answer. It sends the made-up session to OpenCode's free models, which have a
   limit per day. The transcript must not be left in `$E/home/.local/share/opencode`.
