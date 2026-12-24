@@ -3575,9 +3575,9 @@ fn summaries_label(s: &Ui) -> String {
 
 /// What the service in the settings needs.
 fn summaries_note(s: &Ui) -> String {
-    let own = Destination::new(Summaries::OpenCode, "", "", "");
-    if s.config.summaries == Summaries::OpenCode && s.destination() != own {
-        format!("Uses {} through OpenCode.", s.config.summary_cli_model.trim())
+    let model = s.config.summary_cli_model.trim();
+    if s.config.summaries == Summaries::OpenCode && !model.is_empty() {
+        format!("Uses {model} through OpenCode.")
     } else {
         s.config.summaries.note().to_string()
     }
@@ -4532,7 +4532,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             for name in ["claude", "codex", "opencode"] {
-                let script = format!("#!/bin/sh\necho {name} >> '{}'\ncat > /dev/null\necho '- from {name}'\n", dir.join("calls").display());
+                // OpenCode is asked for its version first, and answers in events.
+                let answer = if name == "opencode" {
+                    r#"{"type":"text","part":{"text":"- from opencode"}} {"type":"step_finish","part":{"reason":"stop"}}"#.replace("}} {", "}}\n{")
+                } else {
+                    format!("- from {name}")
+                };
+                let script = format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] && echo 'opencode v2.5.1' && exit\necho {name} >> '{}'\ncat > /dev/null\necho '{answer}'\n",
+                    dir.join("calls").display()
+                );
                 std::fs::write(dir.join("bin").join(name), script).unwrap();
                 std::fs::set_permissions(dir.join("bin").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
             }
@@ -4615,8 +4624,8 @@ mod tests {
             work(&mut ui);
             called.push(name.into());
             assert_eq!(calls(), called);
-            if provider == Summaries::Claude {
-                assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().summary, "- from claude");
+            if provider != Summaries::Codex {
+                assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().summary, format!("- from {name}"));
             }
             assert!(ui.waiting.is_empty());
             let reopened = Ui::new(None);

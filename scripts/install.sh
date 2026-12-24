@@ -9,6 +9,7 @@
 #
 # The speech model downloads from the app in one click (Home › Set up).
 set -euo pipefail
+unset CDPATH # with it, cd can print the folder it goes to
 here="$(cd "$(dirname "$0")" && pwd)"
 bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -120,10 +121,26 @@ else
     logo="$root/assets/logo.png"
 fi
 
-install -Dm755 "$binary" "$bin_dir/hushnote"
-[[ -f "$logo" ]] && install -Dm644 "$logo" "$icon"
-mkdir -p "$(dirname "$desktop")"
-cat > "$desktop" <<DESKTOP
+# Everything is written in full next to where it goes, and only then takes the place of what was
+# there: a copy cut short (a full disk) leaves the app as it was, open or not. If this script is
+# killed, the name lets the app's next update remove the copy of the program (src/update.rs).
+copy=".hushnote-update-$$-install"
+new_binary="$bin_dir/$copy"
+new_icon="$(dirname "$icon")/$copy"
+new_desktop="$(dirname "$desktop")/$copy"
+trap 'rm -f "$new_binary" "$new_icon" "$new_desktop"' EXIT
+
+not_installed() {
+    echo "Couldn't write the new files (is the disk full?): nothing was installed." >&2
+    exit 1
+}
+
+install -Dm755 "$binary" "$new_binary" || not_installed
+if [[ -f "$logo" ]]; then
+    install -Dm644 "$logo" "$new_icon" || not_installed
+fi
+mkdir -p "$(dirname "$desktop")" || not_installed
+cat > "$new_desktop" <<DESKTOP || not_installed
 [Desktop Entry]
 Type=Application
 Name=Hushnote
@@ -134,6 +151,14 @@ Terminal=false
 Categories=Office;AudioVideo;
 Keywords=meeting;notes;transcribe;transcript;
 DESKTOP
+# Some disks only say they are full here.
+sync "$new_binary" "$new_desktop" || not_installed
+
+mv -fT "$new_binary" "$bin_dir/hushnote" || not_installed
+if [[ -f "$new_icon" ]]; then
+    mv -fT "$new_icon" "$icon"
+fi
+mv -fT "$new_desktop" "$desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" >/dev/null 2>&1 || true
 
 echo "Installed: $bin_dir/hushnote"
