@@ -1371,8 +1371,9 @@ impl Ui {
                     }
                     if signal != Signal::Live {
                         // An older warning has been read by now. Not being able to save has not passed,
-                        // and once stopped the warning says why.
-                        if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
+                        // and once stopped the warning says why. A mute may be on purpose: it takes
+                        // nothing off.
+                        if signal == Signal::Lost && matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
                             self.clear_status();
                         }
                         set_meter(if speaker == Speaker::Them { &self.meters.them } else { &self.meters.me }, 0.0);
@@ -4669,6 +4670,21 @@ mod tests {
         signal(&mut ui, Speaker::Me, Signal::Muted);
         ui.stop_recording();
         assert_eq!(ui.lost_message(), None, "nothing is expected once stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muting_the_microphone_does_not_take_an_error_off() {
+        let (mut ui, dir) = recording_ui("muted-error");
+        ui.events.0.send(Event::Error("boom".into())).unwrap();
+        ui.drain();
+        let error = ui.footer_message();
+        assert!(error.as_ref().is_some_and(|(m, warning)| m.contains("boom") && *warning));
+        signal(&mut ui, Speaker::Me, Signal::Muted);
+        assert_eq!(ui.footer_message(), error, "still said while muted");
+        assert!(ui.capsule_text().1.starts_with("Your microphone seems muted"), "the capsule still says it");
+        signal(&mut ui, Speaker::Me, Signal::Live);
+        assert_eq!(ui.footer_message(), error, "and once sound is back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
