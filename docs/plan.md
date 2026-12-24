@@ -64,11 +64,22 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   - Optional, picked in the composer ("Summary · …") or in Home › Set up: **Claude** (the user's
     subscription, `claude -p` with no tools, no settings and no saved session), **Codex**
     (`codex exec` read-only, ephemeral, ignoring the user's config) or **OpenCode** (`opencode run
-    --pure --format json`; its free models need no account). These send the transcript to that
+    --format json`; its free models need no account). These send the transcript to that
     service, and the UI says so. Each runs in an empty temp folder. Only installed CLIs are
     offered. `summary_cli_model` picks their model (empty = their default). Tested here: the
     same Spanish meeting summarized correctly by all three (Claude ~6 s, Codex and OpenCode
     ~18 s).
+  - **OpenCode, both versions:** 2 dropped `--pure`, and 1 (what `opencode-ai` still installs from
+    npm) rejects `--standalone`, so the app asks for the version first. Both get an empty
+    configuration folder and a database in memory. Version 2 keeps accounts in the same database as
+    the sessions, so an account can't be used without saving the transcript there too: a paid model
+    in `summary_cli_model` needs its key in the environment. The free models refuse requests that
+    don't offer the `read` and `shell` tools, so those are set to "ask", which `opencode run`
+    always turns down; every other tool is denied. Up to 1.3.2 the database can't be kept
+    in memory, so nothing is sent to versions before 1.3.4, nor to one whose number can't be read.
+  - **An OpenCode answer counts only if it is whole.** It prints the text of failed steps too, so
+    the app keeps the steps that end in `stop`, joins the ones that ran out of room and went on,
+    and drops the retried ones. Anything else is an error, and the summary there was stays.
   Prompts are in English; the summary is written in the language picked in the composer, with
   four sections whose headings the app gives already translated (a 4B model left some in
   English): Key points, Decisions, Action items (`- [ ] Owner does the task · due`) and Open
