@@ -3,7 +3,8 @@
 # `version` file next to it, refuses the other version's, and writes what it was given to `seen`.
 here=$(dirname "$0")
 version=$(cat "$here/version")
-[ "$1" = --version ] && { echo "$version"; exit 0; }
+[ "$1" = --version ] && { pwd >"$here/asked-in"; echo "$version"; exit 0; }
+[ "$(pwd)" = "$(cat "$here/asked-in")" ] || { echo "it asked for the version from another folder" >&2; exit 1; }
 case "$version" in
   1.*) unknown=--standalone ;;
   *) unknown=--pure ;;
@@ -18,6 +19,9 @@ case "$*" in
     exit 1 ;;
   *opencode/cut*)
     cat "$(dirname "$(readlink -f "$0")")/opencode-output/1-too-long.jsonl"
+    exit 0 ;;
+  *opencode/failed-after*)
+    cat "$(dirname "$(readlink -f "$0")")/opencode-output/1-compacted-failed.jsonl"
     exit 0 ;;
 esac
 cat <<'E'

@@ -1,16 +1,19 @@
 //! Summaries. By default from a local LLM over the OpenAI-compatible API
 //! (`/v1/chat/completions`), which Ollama, llama-server (llama.cpp) and LM Studio all speak, so
 //! nothing leaves the machine. Optionally through a coding agent's CLI the user is already
-//! signed in to (Claude Code, Codex, OpenCode), which sends the transcript to that service.
+//! signed in to (Claude Code, Codex, OpenCode), which sends the transcript to that service. Nothing
+//! is sent to a service or another computer until the person accepts it (see `destination`).
 //!
 //! Ollama uses a short context by default, so with it a long meeting is summarized in parts and
 //! the partial summaries are then merged. The hosted models take a whole meeting at once.
 
 use crate::config::Summaries;
+use crate::destination::Destination;
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -172,6 +175,8 @@ pub struct Llm {
     pub language: String,
     /// Whether the notes are for a meeting or a class.
     pub mode: Mode,
+    /// Where the person agreed to send the text.
+    pub accepted: Vec<String>,
 }
 
 impl Llm {
@@ -183,6 +188,7 @@ impl Llm {
             cli_model: c.summary_cli_model.clone(),
             language: c.language.clone(),
             mode: Mode::Meeting,
+            accepted: c.accepted_destinations.clone(),
         }
     }
 
@@ -241,13 +247,13 @@ impl Summaries {
         self.binary().is_none_or(|b| find_binary(b).is_some())
     }
 
-    /// What it needs, for the setup row.
+    /// What it needs. Where the text goes is in `Destination`.
     pub fn note(self) -> &'static str {
         match self {
-            Summaries::Local => "Writes the summary on this machine.",
-            Summaries::Claude => "Uses your Claude subscription through Claude Code. The transcript is sent to Anthropic.",
-            Summaries::Codex => "Uses your ChatGPT subscription through Codex. The transcript is sent to OpenAI.",
-            Summaries::OpenCode => "Uses OpenCode's free models; no account needed. The transcript is sent to OpenCode.",
+            Summaries::Local => "",
+            Summaries::Claude => "Uses your Claude subscription through Claude Code.",
+            Summaries::Codex => "Uses your ChatGPT subscription through Codex.",
+            Summaries::OpenCode => "Uses OpenCode's free models; no account needed.",
         }
     }
 
@@ -316,6 +322,11 @@ fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &
     }
     cmd.arg("run");
     if old {
+        // An `opencode` installed with mise asks mise for the version to run, and mise keeps that in
+        // the same folder.
+        if let Some(mise) = mise_config_dir(|name| std::env::var_os(name).filter(|v| !v.is_empty())) {
+            cmd.env("MISE_CONFIG_DIR", mise);
+        }
         cmd.env("XDG_CONFIG_HOME", config_dir);
         cmd.env("OPENCODE_PURE", "1").env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1");
         // Where it looks for `~/.opencode`, which holds settings and commands to run too.
@@ -335,7 +346,11 @@ fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &
     }
     // `run` turns down whatever would "ask". The free models refuse a request that doesn't offer
     // these two tools, so they are offered and never allowed (anomalyco/opencode#51241).
+    //
+    // Without compaction off, a text that nearly fills the model is swapped for a short version of
+    // it, and the summary would be of that.
     let config = serde_json::json!({
+        "compaction": {"auto": false},
         "permission": {"*": "deny", "bash": "ask", "read": "ask"},
         "enabled_providers": [provider],
         "share": "disabled",
@@ -352,6 +367,12 @@ fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &
     Ok(())
 }
 
+/// Where mise keeps its configuration, given the variables it reads.
+fn mise_config_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let config = || var("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(var("HOME")?).join(".config")));
+    var("MISE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(config()?.join("mise")))
+}
+
 /// The version in `opencode --version`: "opencode v2.5.1" or "1.19.6".
 fn opencode_version(told: &str) -> Option<[u32; 3]> {
     let word = told.split_whitespace().last()?.trim_start_matches('v');
@@ -365,7 +386,14 @@ fn opencode_error(stdout: &str) -> Option<String> {
     let events = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
     let event = events.filter(|j| j["type"] == "error").last()?;
     let error = &event["error"];
-    error["message"].as_str().or(error["data"]["message"].as_str()).map(str::to_string)
+    // The provider's own words count tokens, or say to "run compaction".
+    // 1.19.6 also calls it an overflow when they ask to slow down.
+    let says = |code: &str| error.to_string().contains(code);
+    if says("context_length_exceeded") || error["name"] == "ContextOverflowError" && !says("rate_limit") {
+        return Some("the text is too long for this model.".into());
+    }
+    let told = error["message"].as_str().or(error["data"]["message"].as_str()).or(error["name"].as_str());
+    Some(told.unwrap_or("it reported an error.").to_string())
 }
 
 /// The answer in `opencode run --format json`, or why it isn't whole.
@@ -374,15 +402,28 @@ fn opencode_error(stdout: &str) -> Option<String> {
 /// in `stop` finishes the answer. One that ends in `length` ran out of room and the next one goes
 /// on from there, in the middle of a word if need be. Any other (retried, cut or spent on a tool)
 /// is started over by the next one. The end of a retried step can arrive last, so each event
-/// counts only for the message of the step in course.
+/// counts only for the message of the step in course. A step that used a tool isn't the answer
+/// even if it says `stop`, and one that only thought isn't either: 2.6.5 and later ask it to go on.
+///
+/// It is an error when the answer may be something else: if there is a step after the one that
+/// finished it, which is what OpenCode 1 does when it shortens the conversation (1.3.4 even when
+/// told not to), or if a step spent on a tool said more than the answer does, which then is
+/// likely "The summary is above".
 fn opencode_text(stdout: &str) -> Result<String, &'static str> {
     const CUT: &str = "the answer arrived cut short. Try again.";
     let (mut before, mut text, mut reason, mut message) = (String::new(), String::new(), String::new(), String::new());
+    let (mut spent, mut tool) = (0, false);
     for event in stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
         let part = &event["part"];
         let of = part["messageID"].as_str().or(event["messageID"].as_str()).unwrap_or_default();
         match event["type"].as_str().unwrap_or_default() {
             "step_start" => {
+                if reason == "stop" && !text.trim().is_empty() {
+                    return Err("it gave more than one answer. Try again.");
+                }
+                if reason == "tool-calls" {
+                    spent = spent.max(text.trim().len());
+                }
                 if reason == "length" {
                     before.push_str(&text);
                 } else if !before.is_empty() && !reason.is_empty() {
@@ -392,6 +433,7 @@ fn opencode_text(stdout: &str) -> Result<String, &'static str> {
                 }
                 text.clear();
                 reason.clear();
+                tool = false;
                 message = of.to_string();
             }
             _ if of != message => {}
@@ -402,12 +444,19 @@ fn opencode_text(stdout: &str) -> Result<String, &'static str> {
                 }
                 text.push_str(part["text"].as_str().unwrap_or_default());
             }
+            "tool_use" => tool = true,
             "step_finish" => reason = part["reason"].as_str().unwrap_or_default().to_string(),
             _ => {}
         }
+        if tool && reason == "stop" {
+            reason = "tool-calls".into();
+        }
     }
     match reason.as_str() {
-        "stop" => Ok(before + &text),
+        "stop" => {
+            let answer = before + &text;
+            if spent > answer.trim().len() { Err("the model tried to use a tool in the middle of the answer. Try again.") } else { Ok(answer) }
+        }
         "length" => Err("the model ran out of room before the end."),
         "tool-calls" => Err("the model tried to use a tool instead of answering."),
         _ => Err(CUT),
@@ -537,7 +586,12 @@ impl Llm {
         if text.is_empty() { Err(EMPTY.into()) } else { Ok(text) }
     }
 
+    /// Everything that is sent goes through here, so this is where it is checked.
     fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
+        let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        if !to.accepted(&self.accepted) {
+            return Err(format!("Nothing was sent: you haven't accepted sending your text to {}. Hushnote asks when you write a summary in the app.", to.name()));
+        }
         if self.provider != Summaries::Local {
             let text = self.run_cli(system, user)?;
             on_delta(&text);
@@ -585,7 +639,8 @@ impl Llm {
                 format!("{system}\n\n{user}")
             }
             Summaries::OpenCode => {
-                let version = Command::new(exe).arg("--version").stdin(Stdio::null()).output();
+                // From the same folder as the summary: mise can choose another version in each.
+                let version = Command::new(exe).arg("--version").current_dir(&dir).stdin(Stdio::null()).output();
                 let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
@@ -619,11 +674,12 @@ impl Llm {
         };
         let _ = std::fs::remove_dir_all(&dir);
         let answer = answer.trim().to_string();
+        // OpenCode 1.3.4 can fail and still say all went well. A retry that worked prints no error.
+        if let Some(told) = opencode_error(&stdout).filter(|_| self.provider == Summaries::OpenCode) {
+            return Err(format!("{name} couldn't write the summary: {told}"));
+        }
         if !out.status.success() || answer.is_empty() {
             let err = String::from_utf8_lossy(&out.stderr);
-            if let Some(told) = opencode_error(&stdout).filter(|_| self.provider == Summaries::OpenCode) {
-                return Err(format!("{name} couldn't write the summary: {told}"));
-            }
             // Without events OpenCode never got to answer, and the last line says why.
             let events = self.provider == Summaries::OpenCode && stdout.starts_with('{');
             if let Some(why) = cut.filter(|_| events) {
@@ -651,7 +707,10 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
+        let here = Destination::new(self.provider, &self.url, &self.model, "").is_here();
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            // Through the proxy in HTTP_PROXY, what is for this computer would leave it.
+            .proxy(if here { None } else { ureq::Proxy::try_from_env() })
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_per_read(Some(LOCAL_SILENCE))
             .http_status_as_error(false)
@@ -1076,7 +1135,7 @@ mod tests {
     }
 
     fn local(url: String) -> Llm {
-        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting }
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, accepted: Vec::new() }
     }
 
     /// A server that gives each of `responses` to one request.
@@ -1103,6 +1162,20 @@ mod tests {
 
     fn stream(body: String) -> String {
         format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn nothing_is_sent_to_a_place_that_was_not_accepted() {
+        // The server is here, but Ollama passes this model's text on to its own servers.
+        let mut llm = local(serve(vec![stream("data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into())]));
+        llm.model = "gpt-oss:120b-cloud".into();
+        for sent in [llm.summarize("notes", &[], |_| {}), llm.title("a summary"), llm.ask("notes", &[], "what?", |_| {})] {
+            assert!(sent.unwrap_err().contains("Nothing was sent"));
+        }
+        assert!(llm.review("summary", "notes", &[]).is_err());
+        // The server answers once: what was refused never got to it.
+        llm.accepted = vec!["ollama-cloud".into()];
+        assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
     }
 
     #[test]
@@ -1168,10 +1241,11 @@ mod tests {
             opencode_text(&std::fs::read_to_string(path).unwrap())
         };
         // Started over after a lost connection or a refused tool, or gone on after running out of room.
-        for name in ["2-whole", "2-retry", "2-late-finish", "2-tool", "2-continued", "2-continued-retry", "1-whole", "1-retry"] {
+        for name in ["2-whole", "2-retry", "2-late-finish", "2-tool", "2-continued", "2-continued-retry", "2-thought-first", "1-whole", "1-retry"] {
             assert_eq!(read(name).as_deref(), Ok(WHOLE), "{name}");
         }
-        for (name, why) in [("2-too-long", "ran out of room"), ("1-too-long", "ran out of room"), ("1-tool", "use a tool"), ("2-continued-tool", "cut short")] {
+        for (name, why) in [("2-too-long", "ran out of room"), ("1-too-long", "ran out of room"), ("1-tool", "use a tool"), ("1-tool-stop", "use a tool"), ("2-continued-tool", "cut short"),
+            ("2-tool-after", "middle of the answer"), ("1-compacted-after", "more than one"), ("1-compacted-first", "more than one")] {
             assert!(read(name).is_err_and(|e| e.contains(why)), "{name}: {:?}", read(name));
         }
         // It ended before the step did.
@@ -1218,6 +1292,9 @@ mod tests {
             assert!(seen.contains(&format!("{folder}{}", std::env::temp_dir().join("hushnote-opencode-").display())), "{seen}");
             assert_eq!(seen.contains("OPENCODE_PURE=1\n"), old, "{seen}");
             assert_eq!(seen.contains("OPENCODE_TEST_HOME="), old, "{seen}");
+            let mise = mise_config_dir(|name| std::env::var_os(name).filter(|v| !v.is_empty())).unwrap();
+            assert!(!old || seen.contains(&format!("MISE_CONFIG_DIR={}\n", mise.display())), "{seen}");
+            assert!(seen.contains(r#""compaction":{"auto":false}"#), "{seen}");
             // Only OpenCode's own models, and no tool allowed.
             assert!(seen.contains(r#""enabled_providers":["opencode"]"#), "{seen}");
             assert!(seen.contains(r#""permission":{"*":"deny","bash":"ask","read":"ask"}"#), "{seen}");
@@ -1230,6 +1307,10 @@ mod tests {
         assert_eq!(answer, Err("OpenCode couldn't write the summary: Free usage limit reached.".into()));
         let (answer, _) = fake_opencode("1.19.6", "opencode/cut");
         assert_eq!(answer, Err("OpenCode couldn't write the summary: the model ran out of room before the end.".into()));
+
+        // It shortened the text, failed after that and said all went well.
+        let (answer, _) = fake_opencode("1.3.4", "opencode/failed-after");
+        assert_eq!(answer, Err("OpenCode couldn't write the summary: Invalid API key.".into()));
 
         // Too old to trust with the transcript, or of an unknown age: nothing is sent.
         for (version, says) in [("0.15.31", "Update OpenCode"), ("1.2.27", "Update OpenCode"), ("1.3.3", "Update OpenCode"), ("local", "version"), ("", "version")] {
@@ -1247,6 +1328,23 @@ mod tests {
         assert_eq!(opencode_error(two).as_deref(), Some("Model unavailable: a/b"));
         assert_eq!(opencode_error(one).as_deref(), Some("Unexpected server error."));
         assert_eq!(opencode_error("not json"), None);
+        // Too long: the free models of 2.5.1, and 1.3.4, which then went on with a short version.
+        let long = r#"{"type":"error","error":{"type":"provider.invalid-request","message":"Your request resulted in more tokens than this model's maximum context length allows. Please reduce the length of the messages or run compaction.","status":400,"response":{"body":"{\"error\":{\"code\":\"context_length_exceeded\"}}"}}}"#;
+        let compacted = include_str!("testdata/opencode-output/1-compacted-first.jsonl");
+        assert_eq!([long, compacted].map(|o| opencode_error(o).unwrap()), ["the text is too long for this model."; 2]);
+        // Too many requests, which 1.19.6 reports as the text being too long.
+        let busy = include_str!("testdata/opencode-output/1-busy.jsonl");
+        assert_eq!(opencode_error(busy).as_deref(), Some("Too many tokens processed per minute, please slow down."));
+        assert_eq!(opencode_error(r#"{"type":"error","error":{"name":"MessageOutputLengthError","data":{}}}"#).as_deref(), Some("MessageOutputLengthError"));
+    }
+
+    #[test]
+    fn mise_keeps_its_folder() {
+        let dir = |vars: &[(&str, &str)]| mise_config_dir(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()));
+        assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.config/mise".into()));
+        assert_eq!(dir(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")]), Some("/x/mise".into()));
+        assert_eq!(dir(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x"), ("MISE_CONFIG_DIR", "/m")]), Some("/m".into()));
+        assert_eq!(dir(&[]), None);
     }
 
     /// Writes a real summary through each installed CLI (`HUSHNOTE_CLI=claude,codex,opencode`).
@@ -1261,7 +1359,7 @@ mod tests {
         ];
         let wanted = std::env::var("HUSHNOTE_CLI").unwrap_or_else(|_| "claude,codex,opencode".into());
         for provider in Summaries::ALL.into_iter().filter(|p| wanted.contains(&p.label().to_lowercase())) {
-            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting };
+            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, accepted: ["claude", "codex", "opencode"].map(String::from).into() };
             let start = std::time::Instant::now();
             let summary = llm.summarize("", &lines, |_| {}).unwrap_or_else(|e| panic!("{e}"));
             let title = llm.title(&summary).unwrap();
@@ -1436,7 +1534,7 @@ mod tests {
         let h = history_text(&turns);
         assert!(!h.contains("question 3") && h.contains("question 4") && h.contains("question 9"));
         assert!(used(&h) < HISTORY_TURNS * (HISTORY_ANSWER_CHARS + 60));
-        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class };
+        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, accepted: Vec::new() };
         assert!(local.ask_budget(&turns, "q") < LOCAL_ASK_CHARS - used(&h));
         assert!(ask_system("es").contains("Spanish") || ask_system("es").contains("español") || ask_system("es").contains("wasn't"));
     }
