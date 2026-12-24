@@ -11,6 +11,7 @@
 
 use crate::audio::{Signal, Speaker};
 use crate::config::{Config, Summaries};
+use crate::destination::Destination;
 use crate::export;
 use crate::inhibit::Awake;
 use crate::llm::{self, Llm, Scope, clock};
@@ -20,7 +21,7 @@ use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
-    Align, App, AppHandle, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, TextEdit, Tx,
+    Align, App, AppHandle, AppSpec, Color, Cx, El, Icon, Live, OverlayHandle, OverlaySpec, ScreenEdge, ScrollSpec, Side, TextEdit, Tx,
     Span, Waker, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
@@ -334,6 +335,22 @@ fn set_meter(bars: &[Live<Color>], level: f32) {
     }
 }
 
+/// "Send your notes to Anthropic?", before the first time something goes to `to`.
+struct Question {
+    provider: Summaries,
+    to: Destination,
+    then: Then,
+}
+
+/// What was asked for when the question came up, to go on with it after a yes.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Switch,
+    Summarize,
+    Ask,
+    Review,
+}
+
 pub struct Ui {
     config: Config,
     /// Why `config.json` could not be read. While set, `config` holds the defaults and is not
@@ -383,6 +400,11 @@ pub struct Ui {
     unseen: HashSet<PathBuf>,
     /// Meetings whose transcription or summary failed.
     warned: HashSet<PathBuf>,
+    /// Sessions whose summary didn't start by itself: where it goes isn't accepted yet.
+    waiting: HashSet<PathBuf>,
+    /// The button (its key) whose menu of places that write the summary is open.
+    menu: Option<&'static str>,
+    question: Option<Question>,
     /// Sessions whose last save failed: their edits live only in memory until a save works.
     unsaved: HashSet<PathBuf>,
     search: Option<Search>,
@@ -459,6 +481,9 @@ impl Ui {
             status: None,
             unseen: HashSet::new(),
             warned: HashSet::new(),
+            waiting: HashSet::new(),
+            menu: None,
+            question: None,
             unsaved: HashSet::new(),
             search: None,
             found: mpsc::channel(),
@@ -866,6 +891,9 @@ impl Ui {
                 if self.unseen.remove(&old) {
                     self.unseen.insert(new.clone());
                 }
+                if self.waiting.remove(&old) {
+                    self.waiting.insert(new.clone());
+                }
                 if self.warned.remove(&old) {
                     self.warned.insert(new);
                 }
@@ -928,7 +956,7 @@ impl Ui {
         self.notes = TextEdit::new(self.meetings[i].notes.clone());
         self.subject = TextEdit::new(self.meetings[i].subject.clone());
         self.view = default_view(&self.meetings[i]);
-        if self.summarizing.as_deref() == Some(self.meetings[i].file.as_path()) {
+        if self.summarizing.as_deref() == Some(self.meetings[i].file.as_path()) || self.waiting.contains(&self.meetings[i].file) {
             self.view = View::Summary;
         }
         self.reset_review();
@@ -1049,10 +1077,11 @@ impl Ui {
 
     fn summarize(&mut self) {
         let Some(i) = self.selected else { return };
-        if self.summarizing.is_some() {
+        if self.summarizing.is_some() || !self.may_send(Then::Summarize) {
             return;
         }
         let m = &self.meetings[i];
+        self.waiting.remove(&m.file);
         let (file, notes, lines) = (m.file.clone(), self.notes.text.clone(), m.lines.clone());
         let llm = Llm::from_config(&self.config).with_mode(m.mode);
         let by = llm.by();
@@ -1094,6 +1123,10 @@ impl Ui {
         if self.asking.is_some() || question.is_empty() || (m.summary.trim().is_empty() && m.lines.is_empty()) {
             return;
         }
+        if !self.may_send(Then::Ask) {
+            return; // the question stays in the box
+        }
+        let m = &self.meetings[i];
         let llm = Llm::from_config(&self.config).with_mode(m.mode);
         let history = m.questions.clone();
         let budget = llm.ask_budget(&history, &question);
@@ -1151,6 +1184,10 @@ impl Ui {
         if self.reviewing.is_some() || m.mode != Mode::Class || (m.summary.trim().is_empty() && m.lines.is_empty()) {
             return;
         }
+        if !self.may_send(Then::Review) {
+            return;
+        }
+        let m = &self.meetings[i];
         let (file, summary, notes, lines) = (m.file.clone(), m.summary.clone(), self.notes.text.clone(), m.lines.clone());
         let llm = Llm::from_config(&self.config).with_mode(m.mode);
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
@@ -1280,18 +1317,67 @@ impl Ui {
         }
     }
 
-    /// Local → Claude → Codex → OpenCode, skipping the CLIs that aren't installed.
-    fn cycle_summaries(&mut self) {
-        let all = Summaries::ALL;
-        let at = all.iter().position(|p| *p == self.config.summaries).unwrap_or(0);
-        let next = (1..=all.len()).map(|k| all[(at + k) % all.len()]).find(|p| self.demo || p.installed()).unwrap_or(Summaries::Local);
-        self.config.summaries = next;
+    /// Where the text goes with the settings as they are.
+    fn destination(&self) -> Destination {
+        Destination::of(self.config.summaries, &self.config)
+    }
+
+    fn accepted(&self) -> bool {
+        self.destination().accepted(&self.config.accepted_destinations)
+    }
+
+    /// Whether the text can be sent now. If it goes somewhere the person hasn't accepted, asks,
+    /// and a yes goes on with `then`. `Llm` checks it again before it sends anything.
+    fn may_send(&mut self, then: Then) -> bool {
+        let accepted = self.accepted();
+        if !accepted {
+            self.question = Some(Question { provider: self.config.summaries, to: self.destination(), then });
+        }
+        accepted
+    }
+
+    /// Whether the Summary view shows the question, because the summary waits for its answer.
+    fn asks_in_summary(&self) -> bool {
+        let waits = self.selected.is_some_and(|i| self.waiting.contains(&self.meetings[i].file));
+        self.view == View::Summary && waits && !self.accepted() && !self.summaries_need_setup()
+    }
+
+    /// A row of the menu. Nothing changes until its destination is accepted.
+    fn pick_summaries(&mut self, provider: Summaries) {
+        self.menu = None;
+        let to = Destination::of(provider, &self.config);
+        if !to.accepted(&self.config.accepted_destinations) {
+            self.question = Some(Question { provider, to, then: Then::Switch });
+        } else if provider != self.config.summaries {
+            self.use_summaries(provider);
+        }
+    }
+
+    fn use_summaries(&mut self, provider: Summaries) {
+        self.config.summaries = provider;
         let saved = self.save_config();
-        if next == Summaries::Local {
+        if provider == Summaries::Local {
             self.check_llm();
         }
         if saved {
-            self.status = Some((format!("Summaries · {}: {}", next.label(), next.note()), false));
+            self.status = Some((format!("{}. {}", summaries_label(self), self.destination().sentence()), false));
+        }
+    }
+
+    /// "Allow", or anything else, which leaves all as it was.
+    fn answer_question(&mut self, yes: bool) {
+        let Some(q) = self.question.take().filter(|_| yes) else { return };
+        q.to.accept(&mut self.config.accepted_destinations);
+        if q.provider == self.config.summaries {
+            self.save_config();
+        } else {
+            self.use_summaries(q.provider);
+        }
+        match q.then {
+            Then::Switch => {}
+            Then::Summarize => self.summarize(),
+            Then::Ask => self.ask(),
+            Then::Review => self.generate_review(),
         }
     }
 
@@ -1403,7 +1489,13 @@ impl Ui {
                         self.save(i);
                         let m = &self.meetings[i];
                         if self.closing.is_none() && self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
-                            self.summarize();
+                            if self.accepted() {
+                                self.summarize();
+                            } else {
+                                // The question waits on the Summary view, without interrupting.
+                                self.waiting.insert(m.file.clone());
+                                self.view = View::Summary;
+                            }
                         }
                     }
                     // Moves postponed while recording can happen now (not if the summary just started).
@@ -1889,6 +1981,8 @@ fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
         .fill(P::window())
         .child(sidebar(s))
         .child(main_panel(s))
+        .children(s.menu.map(|at| summaries_menu(s, at)))
+        .children(s.question.as_ref().map(send_question))
 }
 
 fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl Fn(&mut Ui) + 'static) -> El {
@@ -2514,10 +2608,7 @@ fn composer(s: &Ui, m: &Meeting) -> El {
             chip_button("language", language_label(&s.config.language), true, |s: &mut Ui| s.cycle_language())
                 .help(format!("Transcribed on this machine with {}.", s.speech_artifact().name)),
         )
-        .child(
-            chip_button("summaries", summaries_label(s), true, |s: &mut Ui| s.cycle_summaries())
-                .help(s.config.summaries.note().to_string()),
-        )
+        .child(summaries_chip(s))
         .child(el().grow(1.0))
         .child(action);
     col()
@@ -2618,12 +2709,16 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
     let mut c = col().w_full().gap(12.0).pt(6.0).pb(28.0);
     if m.summary.trim().is_empty() && !running {
         let how = match s.config.summaries {
-            Summaries::Local => format!(
-                "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this machine.",
+            Summaries::Local if s.destination().is_here() => format!(
+                "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this computer.",
                 s.config.llm_model, s.config.llm_url
             ),
-            p => format!("Hushnote writes it with {} when the session ends. {}", p.label(), p.note()),
+            Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
+            p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
         };
+        if s.asks_in_summary() {
+            return column("summary", c.child(waiting_question(s, m)), false);
+        }
         c = c
             .child(text("No summary yet").font(sans(17.0, 600.0)).color(P::text()))
             .child(text(how).font(sans(15.0, 400.0)).color(P::secondary()).wrap());
@@ -2720,8 +2815,8 @@ fn review_note(s: &Ui) -> Option<El> {
             .w_full()
             .gap(2.0)
             .center_y()
-            .child(text("For quality review questions, use Claude or Codex:").font(sans(13.0, 400.0)).color(P::dim()).shrink().min_w(0.0))
-            .child(chip_button("summaries", summaries_label(s), true, |s: &mut Ui| s.cycle_summaries()).help(s.config.summaries.note().to_string()))
+            .child(text("Claude and Codex write better questions. They send your text online:").font(sans(13.0, 400.0)).color(P::dim()).wrap().shrink().min_w(0.0))
+            .child(summaries_chip(s))
     })
 }
 
@@ -2730,7 +2825,7 @@ fn review_note(s: &Ui) -> Option<El> {
 /// A tip when the local model answers: it sees less of a long class.
 fn ask_note(s: &Ui) -> Option<El> {
     (s.config.summaries == Summaries::Local).then(|| {
-        text("For better answers, pick Claude or Codex with the summary chip below.").font(sans(13.0, 400.0)).color(P::dim()).wrap()
+        text("For better answers, pick Claude or Codex with the summary chip below. They send your text online.").font(sans(13.0, 400.0)).color(P::dim()).wrap()
     })
 }
 
@@ -2812,7 +2907,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     } else {
         bar = bar.child(text(format!("This {thing}")).font(sans(14.0, 400.0)).color(P::secondary()).px(8.0));
     }
-    bar = bar.child(chip_button("summaries", summaries_label(s), true, |s: &mut Ui| s.cycle_summaries()).help(s.config.summaries.note().to_string()));
+    bar = bar.child(summaries_chip(s));
     if !m.questions.is_empty() && !busy {
         bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Delete the questions and answers saved in this session."));
     }
@@ -2939,7 +3034,12 @@ fn home_view(s: &Ui) -> El {
         .center_y()
         .child(action_button("home-new", "New session", dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.new_meeting()))
         .child(chip_button("home-mode", format!("Mode · {}", s.new_mode.label()), true, |s: &mut Ui| s.new_mode = s.new_mode.next()));
-    let intro = text("Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.")
+    let intro = if s.destination().is_here() {
+        "Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.".to_string()
+    } else {
+        format!("Meeting notes saved as Markdown, transcribed live on this computer with Parakeet. {}", sending(s))
+    };
+    let intro = text(intro)
         .font(sans(15.0, 400.0))
         .color(P::secondary())
         .wrap()
@@ -3466,35 +3566,251 @@ fn speech_row(s: &Ui) -> El {
     setup_row("setup-speech-row", format!("Transcription · {}", a.name), format!("{}. Runs on this machine.", a.note), right)
 }
 
-/// "Local", "Claude"… for the composer's summary picker.
+/// What writes the summary, by name. "Local" is only this computer.
+fn summaries_name(provider: Summaries, to: &Destination) -> &'static str {
+    match provider {
+        Summaries::Local if to.is_other_computer() => "Another computer",
+        Summaries::Local if !to.is_here() => "Ollama cloud",
+        p => p.label(),
+    }
+}
+
 fn summaries_label(s: &Ui) -> String {
-    format!("Summary · {}", s.config.summaries.label())
+    format!("Summary · {}", summaries_name(s.config.summaries, &s.destination()))
+}
+
+/// What the service in the settings needs.
+fn summaries_note(s: &Ui) -> String {
+    let model = s.config.summary_cli_model.trim();
+    if s.config.summaries == Summaries::OpenCode && !model.is_empty() {
+        format!("Uses {model} through OpenCode.")
+    } else {
+        s.config.summaries.note().to_string()
+    }
+}
+
+/// What the settings send, in a sentence.
+fn sending(s: &Ui) -> String {
+    let to = s.destination();
+    if s.accepted() {
+        to.sentence()
+    } else {
+        format!("Summaries need your transcript and notes to be sent to {}. Hushnote asks you before the first time.", to.name())
+    }
+}
+
+/// A button that Tab reaches and Enter presses too (Rune presses a focused button with Space).
+fn with_keys(button: El, on: impl Fn(&mut Ui) + Clone + 'static) -> El {
+    let press = on.clone();
+    button
+        .focusable(true)
+        .focus_ring(2.0, 1.0, P::accent())
+        .on_press_tx(move |s: &mut Ui, tx: &mut Tx| answering(s, tx, &press))
+        .on_key(move |s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let enter = matches!(ev.key, rune::Key::Enter);
+            if enter {
+                answering(s, tx, &on);
+            }
+            enter
+        })
+}
+
+/// Runs `on`, and drops the focus if that took the question off the Summary view. Rune would hand
+/// it to the subject field, where what is typed next moves the session to another notebook.
+fn answering(s: &mut Ui, tx: &mut Tx, on: impl Fn(&mut Ui)) {
+    let asked = s.asks_in_summary();
+    on(s);
+    if asked && !s.asks_in_summary() {
+        tx.blur();
+    }
+}
+
+/// A chip that opens the menu of places that write the summary.
+fn menu_chip(s: &Ui, key: &'static str, label: String) -> El {
+    let open = move |s: &mut Ui| s.menu = Some(key);
+    with_keys(chip_button(key, label, true, open), open).expanded(s.menu == Some(key))
+}
+
+fn summaries_chip(s: &Ui) -> El {
+    menu_chip(s, "summaries", summaries_label(s)).help(format!("{} {}", summaries_note(s), sending(s)).trim().to_string())
+}
+
+/// Each place that can write the summary, and where the text goes with it. `at` is the button
+/// that opened it.
+fn summaries_menu(s: &Ui, at: &'static str) -> El {
+    let usable = |p: Summaries| s.demo || p.installed();
+    let options: Vec<Summaries> = Summaries::ALL.into_iter().filter(|p| usable(*p)).collect();
+    let mut menu = col()
+        .key("summaries-menu")
+        .role("menu")
+        .label("Who writes the summary")
+        .focus_group()
+        .modal(true, |s: &mut Ui| s.menu = None)
+        .w(290.0)
+        .px(5.0)
+        .py(5.0)
+        .gap(1.0)
+        .radius(12.0)
+        .fill(P::raised())
+        .border(1.0, P::line());
+    for p in Summaries::ALL {
+        let to = Destination::of(p, &s.config);
+        let (name, current, on) = (summaries_name(p, &to), p == s.config.summaries, usable(p));
+        let detail = if on { to.label() } else { "Not installed".into() };
+        let mark = el().size(16.0, 16.0).children(current.then(|| icon(&CHECK, 16.0).color(P::accent())));
+        let mut item = row()
+            .key(format!("summaries-{}", p.label().to_lowercase()))
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .role("menuitemradio")
+            .label(format!("{name}, {detail}"))
+            .checked(current)
+            .child(mark)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(text(name).font(sans(14.0, 500.0)).color(P::text()))
+                    .child(text(detail).font(sans(12.5, 400.0)).color(P::secondary()).wrap().min_w(0.0).w_full()),
+            );
+        item = if let Some(n) = options.iter().position(|o| *o == p) {
+            let near = |by: usize| format!("summaries-{}", options[(n + by) % options.len()].label().to_lowercase());
+            let (next, before) = (near(1), near(options.len() - 1));
+            item.focusable(true)
+                .focus_selected(current)
+                .focus_highlight(P::line())
+                .on_press(move |s: &mut Ui| s.pick_summaries(p))
+                .on_key(move |_: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
+                    let tab = matches!(ev.key, rune::Key::Tab);
+                    if tab {
+                        tx.focus(if ev.mods.shift { before.clone() } else { next.clone() }, true);
+                    }
+                    tab
+                })
+        } else {
+            item.disabled(true).opacity(0.45)
+        };
+        menu = menu.child(item);
+    }
+    menu.anchored(at, Side::Top, Align::Start, 6.0)
+}
+
+/// What is sent, to whom and when, for the question.
+fn question_text(to: &Destination) -> El {
+    let line = |t: String| text(t).font(sans(14.0, 400.0).lh(21.0)).color(P::secondary()).wrap().w_full();
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(text(format!("Send your notes to {}?", to.name())).font(sans(17.0, 600.0)).color(P::text()).wrap().w_full())
+        .child(line(format!(
+            "To write summaries, review questions and answers, Hushnote sends the transcript, your notes, the summaries and what you ask to {}. The audio stays on this computer.",
+            to.name()
+        )))
+        .child(line("If you allow it, Hushnote won't ask again. It also sends them by itself when a recording ends, to write the summary.".into()))
+}
+
+/// The question before the first time something is sent, over the window.
+fn send_question(q: &Question) -> El {
+    let (yes, no) = (|s: &mut Ui| s.answer_question(true), |s: &mut Ui| s.answer_question(false));
+    let buttons = row()
+        .w_full()
+        .pt(6.0)
+        .gap(10.0)
+        .child(el().grow(1.0))
+        .child(with_keys(plain_button("send-no", "Not now", no), no).autofocus())
+        .child(with_keys(plain_button("send-yes", "Allow", yes), yes));
+    let panel = col()
+        .key("send-question")
+        .role("dialog")
+        .label(format!("Send your notes to {}?", q.to.name()))
+        .modal(true, no)
+        .w(460.0)
+        .px(22.0)
+        .py(22.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(P::raised())
+        .border(1.0, P::line())
+        .child(question_text(&q.to))
+        .child(buttons);
+    el().key("send-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
+}
+
+/// The same question on the Summary view, when the recording ended and the summary waits for it.
+fn waiting_question(s: &Ui, m: &Meeting) -> El {
+    let (provider, to) = (s.config.summaries, s.destination());
+    let yes = {
+        let to = to.clone();
+        move |s: &mut Ui| {
+            s.question = Some(Question { provider, to: to.clone(), then: Then::Summarize });
+            s.answer_question(true);
+        }
+    };
+    let no = {
+        let file = m.file.clone();
+        move |s: &mut Ui| {
+            s.waiting.remove(&file);
+        }
+    };
+    col()
+        .key("waiting-question")
+        .w_full()
+        .gap(10.0)
+        .child(text("The transcript is saved. The summary is waiting for your answer.").font(sans(14.0, 400.0)).color(P::secondary()).wrap())
+        .child(question_text(&to))
+        .child(
+            row()
+                .pt(6.0)
+                .gap(10.0)
+                .center_y()
+                .child(with_keys(plain_button("waiting-yes", "Allow and write summary", yes.clone()), yes))
+                .child(with_keys(plain_button("waiting-no", "Not now", no.clone()), no))
+                .child(summaries_chip(s)),
+        )
 }
 
 fn llm_row(s: &Ui) -> El {
-    let switch = chip_button("setup-llm-switch", "Switch".into(), true, |s: &mut Ui| s.cycle_summaries());
+    let switch = menu_chip(s, "setup-llm-switch", "Switch".into());
     let provider = s.config.summaries;
     if provider != Summaries::Local {
         let (detail, right) = if s.summaries_ready() {
-            (provider.note().to_string(), ready())
+            (format!("{} {}", summaries_note(s), sending(s)), ready())
         } else {
             (provider.install_hint().to_string(), chip_button("setup-llm-check", "Check again".into(), false, |_: &mut Ui| {}))
         };
         return setup_row("setup-llm-row", format!("Summaries · {}", provider.label()), detail, row().gap(6.0).center_y().child(right).child(switch));
     }
     let model = s.config.llm_model.clone();
+    let to = s.destination();
     let size = if model == ollama::DEFAULT_MODEL { " · 2.5 GB" } else { "" };
     let (detail, right) = match (&s.llm_state, &s.download) {
         (_, Some(d)) if d.what == Fetch::Llm => ("Downloading through Ollama.".to_string(), download_progress(d, 140.0)),
-        (Some(ollama::State::Ready), _) => ("Writes the summary on this machine.".to_string(), ready()),
+        (Some(ollama::State::Ready), _) if to.is_here() => ("Writes the summary on this computer.".to_string(), ready()),
+        (Some(ollama::State::Ready), _) => (sending(s), ready()),
         (Some(ollama::State::Missing), _) => (
-            "Writes the summary on this machine, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string(),
+            if to.is_here() {
+                "Writes the summary on this computer, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+            } else if to.is_other_computer() {
+                format!("{} doesn't have this model yet. {}", to.name(), sending(s))
+            } else {
+                sending(s)
+            },
             action_button("setup-llm", &format!("Download{size}"), el(), |s: &mut Ui| s.download_llm()),
         ),
         (Some(ollama::State::NotRunning), _) => (
-            "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string(),
+            if to.is_other_computer() {
+                format!("{} doesn't answer. Its address is llm_url in the settings file. Or switch to Claude, Codex or OpenCode.", to.name())
+            } else {
+                "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+            },
             chip_button("setup-llm-check", "Check again".into(), false, |s: &mut Ui| s.check_llm()),
         ),
+        (None, _) if to.is_other_computer() => (format!("Checking {}…", to.name()), el()),
         (None, _) => ("Checking Ollama…".to_string(), el()),
     };
     setup_row("setup-llm-row", format!("Summaries · {}", ollama_name(&model)), detail, row().gap(6.0).center_y().child(right).child(switch))
@@ -3880,6 +4196,83 @@ fn scene_update_manual(s: &mut Ui) {
     s.updates.note = Some(("You're up to date.".into(), false));
 }
 
+/// A server on another computer, with a long name.
+const DEMO_HOST: &str = "http://meeting-notes-gpu-server.engineering.example.com:11434/v1";
+
+/// The menu of places that write the summary, over the transcript.
+fn scene_summaries_menu(s: &mut Ui) {
+    scene_transcript(s);
+    s.menu = Some("summaries");
+}
+
+fn scene_summaries_menu_host(s: &mut Ui) {
+    scene_summaries_menu(s);
+    s.config.llm_url = DEMO_HOST.into();
+}
+
+/// Claude was picked in the menu and nothing has been sent there yet.
+fn scene_send_question(s: &mut Ui) {
+    scene_transcript(s);
+    s.pick_summaries(Summaries::Claude);
+}
+
+/// The model of OpenCode belongs to another provider.
+fn scene_send_question_provider(s: &mut Ui) {
+    scene_transcript(s);
+    s.config.summary_cli_model = "anthropic/some-model".into();
+    s.pick_summaries(Summaries::OpenCode);
+}
+
+fn scene_send_question_host(s: &mut Ui) {
+    scene_demo(s);
+    s.config.llm_url = DEMO_HOST.into();
+    s.summarize();
+}
+
+/// The recording ended with a service that isn't accepted yet: the summary waits.
+fn scene_summary_waiting(s: &mut Ui) {
+    scene_demo(s);
+    s.config.summaries = Summaries::Claude;
+    s.meetings[0].summary.clear();
+    s.waiting.insert(s.meetings[0].file.clone());
+}
+
+fn scene_summary_waiting_host(s: &mut Ui) {
+    scene_summary_waiting(s);
+    s.config.summaries = Summaries::Local;
+    s.config.llm_url = DEMO_HOST.into();
+}
+
+/// No summary yet, with each kind of destination.
+fn scene_no_summary(s: &mut Ui) {
+    scene_demo(s);
+    s.meetings[0].summary.clear();
+}
+
+fn scene_no_summary_cloud(s: &mut Ui) {
+    scene_no_summary(s);
+    s.config.summaries = Summaries::Claude;
+    s.config.accepted_destinations = vec!["claude".into()];
+}
+
+fn scene_no_summary_host(s: &mut Ui) {
+    scene_no_summary(s);
+    s.config.llm_url = DEMO_HOST.into();
+}
+
+fn scene_home_cloud(s: &mut Ui) {
+    scene_home(s);
+    s.config.summaries = Summaries::Claude;
+    s.config.accepted_destinations = vec!["claude".into()];
+}
+
+/// Nothing accepted yet, and the other computer doesn't answer.
+fn scene_home_host(s: &mut Ui) {
+    scene_home(s);
+    s.config.llm_url = DEMO_HOST.into();
+    s.llm_state = Some(ollama::State::NotRunning);
+}
+
 fn scene_empty(s: &mut Ui) {
     s.demo = true;
     s.config = Config::default();
@@ -3918,6 +4311,18 @@ pub fn run(args: Vec<String>) {
             ("search", scene_search),
             ("setup", scene_setup),
             ("damaged-config", scene_damaged_config),
+            ("summaries-menu", scene_summaries_menu),
+            ("summaries-menu-host", scene_summaries_menu_host),
+            ("send-question", scene_send_question),
+            ("send-question-provider", scene_send_question_provider),
+            ("send-question-host", scene_send_question_host),
+            ("summary-waiting", scene_summary_waiting),
+            ("summary-waiting-host", scene_summary_waiting_host),
+            ("no-summary", scene_no_summary),
+            ("no-summary-cloud", scene_no_summary_cloud),
+            ("no-summary-host", scene_no_summary_host),
+            ("home-cloud", scene_home_cloud),
+            ("home-host", scene_home_host),
             ("update", scene_update),
             ("updating", scene_updating),
             ("updated", scene_updated),
@@ -4135,6 +4540,165 @@ mod tests {
             assert_eq!(saved.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["said before", "the last words"]);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Runs itself again as a child whose `claude`, `codex` and `opencode` only write down that
+    /// they were called: PATH and the settings file belong to the whole process.
+    #[test]
+    fn nothing_is_sent_before_its_destination_is_accepted() {
+        use std::os::unix::fs::PermissionsExt;
+        const DIR: &str = "HUSHNOTE_TEST_SENDING_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("hushnote-test-sending-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            for name in ["claude", "codex", "opencode"] {
+                // OpenCode is asked for its version first, and answers in events.
+                let answer = if name == "opencode" {
+                    r#"{"type":"text","part":{"text":"- from opencode"}} {"type":"step_finish","part":{"reason":"stop"}}"#.replace("}} {", "}}\n{")
+                } else {
+                    format!("- from {name}")
+                };
+                let script = format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] && echo 'opencode v2.5.1' && exit\necho {name} >> '{}'\ncat > /dev/null\necho '{answer}'\n",
+                    dir.join("calls").display()
+                );
+                std::fs::write(dir.join("bin").join(name), script).unwrap();
+                std::fs::set_permissions(dir.join("bin").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["ui::tests::nothing_is_sent_before_its_destination_is_accepted", "--exact"])
+                .env(DIR, &dir)
+                .env("HUSHNOTE_TEST_CONFIG", dir.join("config.json"))
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let calls = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().map(str::to_string).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        let work = |ui: &mut Ui| {
+            let started = Instant::now();
+            while ui.summarizing.is_some() || ui.asking.is_some() || ui.reviewing.is_some() {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                ui.drain();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let session = || {
+            let (mut ui, notes) = ui_with_session("sending");
+            ui.config.llm_url = "http://127.0.0.1:9/v1".into();
+            ui.meetings[0].mode = Mode::Class;
+            ui.meetings[0].summary.clear();
+            ui.meetings[0].lines = vec![Line { speaker: Speaker::Me, t_ms: 0, text: "said out loud".into() }];
+            ui.save(0);
+            (ui, notes)
+        };
+        let mut called: Vec<String> = Vec::new();
+        for (provider, name) in [(Summaries::Claude, "claude"), (Summaries::Codex, "codex"), (Summaries::OpenCode, "opencode")] {
+            // Picking it asks, and a no leaves what there was.
+            let (mut ui, notes) = session();
+            ui.config.summaries = Summaries::Local;
+            ui.pick_summaries(provider);
+            assert!(ui.question.is_some(), "{name}: accepting another service is not accepting this one");
+            assert_eq!(ui.config.summaries, Summaries::Local);
+            ui.answer_question(false);
+            assert!(ui.question.is_none() && ui.config.summaries == Summaries::Local && !Destination::of(provider, &ui.config).accepted(&ui.config.accepted_destinations));
+
+            // Somebody who had it chosen before the question existed. Each way of sending asks.
+            ui.config.summaries = provider;
+            for send in [Ui::summarize, Ui::ask, Ui::generate_review] {
+                ui.ask_input = TextEdit::new("what was said?");
+                send(&mut ui);
+                assert!(ui.question.is_some(), "{name}");
+                ui.answer_question(false);
+                work(&mut ui);
+                assert_eq!(ui.ask_input.text, "what was said?", "the question stays in the box");
+            }
+            // The recording ends: all is saved and the summary waits, also after looking elsewhere.
+            let file = ui.meetings[0].file.clone();
+            ui.view = View::Transcript;
+            ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+            ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+            ui.events.0.send(Event::Finished).unwrap();
+            ui.drain();
+            work(&mut ui);
+            assert_eq!(Meeting::load(&file).unwrap().lines.last().unwrap().text, "the last words");
+            assert!(ui.waiting.contains(&file) && ui.question.is_none() && ui.view == View::Summary);
+            ui.go_home();
+            ui.select(0);
+            assert!(ui.view == View::Summary);
+            // Nor does whoever forgets to ask get past `Llm`.
+            let error = Llm::from_config(&ui.config).summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(error.contains("Nothing was sent"), "{error}");
+            assert_eq!(calls(), called, "{name}: nothing accepted, nothing called");
+
+            // Yes: it goes on with what was asked for, and is remembered.
+            ui.summarize();
+            ui.answer_question(true);
+            work(&mut ui);
+            called.push(name.into());
+            assert_eq!(calls(), called);
+            if provider != Summaries::Codex {
+                assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().summary, format!("- from {name}"));
+            }
+            assert!(ui.waiting.is_empty());
+            let reopened = Ui::new(None);
+            assert!(reopened.config.summaries == provider && reopened.accepted(), "{name}: asked once, also after a restart");
+            // And the next recording is summarized by itself.
+            ui.meetings[0].summary.clear();
+            ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: ui.meetings[0].file.clone() };
+            ui.events.0.send(Event::Finished).unwrap();
+            ui.drain();
+            assert!(ui.summarizing.is_some() && ui.question.is_none());
+            work(&mut ui);
+            let _ = std::fs::remove_dir_all(&notes);
+        }
+        // The provider that OpenCode's model names is another destination, and so is the next one.
+        let (mut ui, notes) = session();
+        assert!(ui.config.summaries == Summaries::OpenCode && ui.accepted());
+        for model in ["anthropic/some-model", "openai/some-model"] {
+            ui.config.summary_cli_model = model.into();
+            let before = std::fs::read(dir.join("calls")).unwrap();
+            ui.summarize();
+            assert!(ui.question.is_some() && ui.summarizing.is_none(), "{model}");
+            assert!(Llm::from_config(&ui.config).summarize("notes", &[], |_| {}).unwrap_err().contains("Nothing was sent"));
+            assert_eq!(std::fs::read(dir.join("calls")).unwrap(), before);
+            ui.answer_question(true);
+            work(&mut ui);
+            assert!(ui.accepted() && std::fs::read(dir.join("calls")).unwrap().len() > before.len());
+        }
+        let _ = std::fs::remove_dir_all(&notes);
+        // Another computer is asked about like a service, once for each.
+        let (mut ui, notes) = session();
+        ui.config.summaries = Summaries::Local;
+        assert!(ui.may_send(Then::Summarize), "this computer");
+        for host in ["a.invalid", "b.invalid"] {
+            ui.config.llm_url = format!("http://{host}/v1");
+            assert!(!ui.may_send(Then::Switch), "{host}");
+            ui.answer_question(true);
+            assert!(ui.may_send(Then::Switch), "{host}");
+        }
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    #[test]
+    fn the_texts_say_where_the_notes_go() {
+        let (mut ui, dir) = ui_with_session("texts");
+        assert_eq!((summaries_label(&ui).as_str(), sending(&ui).as_str()), ("Summary · Local", "Nothing leaves this computer."));
+        ui.config.llm_url = "http://gpu-box.lan:11434/v1".into();
+        assert_eq!(summaries_label(&ui), "Summary · Another computer");
+        assert!(sending(&ui).contains("gpu-box.lan") && sending(&ui).contains("asks you"));
+        ui.config.summaries = Summaries::Claude;
+        ui.config.accepted_destinations = vec!["claude".into()];
+        assert_eq!(sending(&ui), "Your transcript and notes are sent to Anthropic.");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

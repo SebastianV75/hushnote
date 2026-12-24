@@ -20,6 +20,9 @@ case "$*" in
   *opencode/cut*)
     cat "$(dirname "$(readlink -f "$0")")/opencode-output/1-too-long.jsonl"
     exit 0 ;;
+  *opencode/failed-after*)
+    cat "$(dirname "$(readlink -f "$0")")/opencode-output/1-compacted-failed.jsonl"
+    exit 0 ;;
 esac
 cat <<'E'
 {"type":"step_start","part":{"type":"step-start"}}
