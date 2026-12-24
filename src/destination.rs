@@ -21,6 +21,7 @@ impl Destination {
 
     pub fn new(provider: Summaries, url: &str, model: &str, cli_model: &str) -> Destination {
         let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into() };
+        let model = model.trim().to_lowercase();
         match provider {
             Summaries::Claude => to("claude", "Anthropic"),
             Summaries::Codex => to("codex", "OpenAI"),
@@ -158,6 +159,10 @@ mod tests {
             }
         }
         assert!(local("http://localhost/v1").accepted(&[]));
+        // Ollama reads the name of a model without spaces around it and in any case.
+        for model in ["gpt-oss:120b-cloud", "gpt-oss:120b-CLOUD", "gpt-oss:120b-cloud ", "qwen3.5:Cloud\n"] {
+            assert_eq!(Destination::new(Summaries::Local, "http://localhost/v1", model, "").label(), "Sent to Ollama's servers", "{model:?}");
+        }
         assert_eq!(cli(Summaries::OpenCode, "opencode/big-pickle"), cli(Summaries::OpenCode, ""));
         assert_eq!(cli(Summaries::OpenCode, " anthropic/some-model").label(), "Sent to Anthropic, through OpenCode");
         assert_eq!(cli(Summaries::OpenCode, "openrouter/anthropic/some-model").label(), "Sent to openrouter, through OpenCode");

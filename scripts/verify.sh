@@ -192,11 +192,11 @@ hushnote() {
     XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
-# drive NAME SECONDS [SCRIPT] : plays the script (JSON) and saves NAME.png and NAME.json.
+# drive NAME SECONDS [SCRIPT [ARGS...]] : plays the script (JSON) and saves NAME.png and NAME.json.
 drive() {
   local out="$EVIDENCE/app/$1"
   printf '%s\n' "${3:-[]}" >"$out.script.json"
-  hushnote --script "$out.script.json" --at "$2" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
+  hushnote "${@:4}" --script "$out.script.json" --at "$2" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
     die "the app failed, see $out.log"
   [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $1, see $out.log"
 }
@@ -251,6 +251,13 @@ app_flow() {
   # Open it again: what was saved is what comes back.
   drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
   shows reopen notes-input "Ask about the invoice today"
+
+  # Answering the question that waits on the Summary view leaves no field focused: what is typed
+  # next must not move the session to another notebook.
+  drive answered 2 '[{"t":0.5,"type":"click","key":"waiting-no"},{"t":1,"type":"type","text":"xy"},{"t":1.3,"type":"key","name":"Enter"}]' --scene summary-waiting
+  shows answered summarize "Write summary"
+  ! grep -q '"xy"' "$EVIDENCE/app/answered.json" || die "after the answer, the text went to a field"
+  printf 'ok: answered: what is typed next goes nowhere\n'
 
   printf '{broken\n' >"$PERSON/.config/hushnote/config.json"
   drive damaged-config 1

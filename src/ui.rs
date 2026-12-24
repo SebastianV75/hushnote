@@ -1336,6 +1336,12 @@ impl Ui {
         accepted
     }
 
+    /// Whether the Summary view shows the question, because the summary waits for its answer.
+    fn asks_in_summary(&self) -> bool {
+        let waits = self.selected.is_some_and(|i| self.waiting.contains(&self.meetings[i].file));
+        self.view == View::Summary && waits && !self.accepted() && !self.summaries_need_setup()
+    }
+
     /// A row of the menu. Nothing changes until its destination is accepted.
     fn pick_summaries(&mut self, provider: Summaries) {
         self.menu = None;
@@ -2710,7 +2716,7 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
             Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
             p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
         };
-        if s.waiting.contains(&m.file) && !s.accepted() && !s.summaries_need_setup() {
+        if s.asks_in_summary() {
             return column("summary", c.child(waiting_question(s, m)), false);
         }
         c = c
@@ -3594,14 +3600,29 @@ fn sending(s: &Ui) -> String {
 }
 
 /// A button that Tab reaches and Enter presses too (Rune presses a focused button with Space).
-fn with_keys(button: El, on: impl Fn(&mut Ui) + 'static) -> El {
-    button.focusable(true).focus_ring(2.0, 1.0, P::accent()).on_key(move |s: &mut Ui, ev: &rune::KeyEvent, _: &mut Tx| {
-        let enter = matches!(ev.key, rune::Key::Enter);
-        if enter {
-            on(s);
-        }
-        enter
-    })
+fn with_keys(button: El, on: impl Fn(&mut Ui) + Clone + 'static) -> El {
+    let press = on.clone();
+    button
+        .focusable(true)
+        .focus_ring(2.0, 1.0, P::accent())
+        .on_press_tx(move |s: &mut Ui, tx: &mut Tx| answering(s, tx, &press))
+        .on_key(move |s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let enter = matches!(ev.key, rune::Key::Enter);
+            if enter {
+                answering(s, tx, &on);
+            }
+            enter
+        })
+}
+
+/// Runs `on`, and drops the focus if that took the question off the Summary view. Rune would hand
+/// it to the subject field, where what is typed next moves the session to another notebook.
+fn answering(s: &mut Ui, tx: &mut Tx, on: impl Fn(&mut Ui)) {
+    let asked = s.asks_in_summary();
+    on(s);
+    if asked && !s.asks_in_summary() {
+        tx.blur();
+    }
 }
 
 /// A chip that opens the menu of places that write the summary.
