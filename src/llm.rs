@@ -9,8 +9,9 @@
 use crate::config::Summaries;
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -565,6 +566,29 @@ fn read_stream(reader: impl BufRead, mut on_delta: impl FnMut(&str)) -> Result<A
     Ok(Answer { text: text.trim().to_string(), whole: end != "length" })
 }
 
+/// The folder of one call to a CLI: a summary and a question can run at the same time, and must
+/// not read each other's answer. Only this user can open it, and it goes when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn create(binary: &str) -> std::io::Result<Folder> {
+        let name = std::env::temp_dir().join(format!("hushnote-{binary}-XXXXXX"));
+        let name = CString::new(name.into_os_string().into_vec())?.into_raw();
+        // SAFETY: mkdtemp writes over the six X of a string that ends in NUL, and keeps its length.
+        let (made, name) = unsafe { (!libc::mkdtemp(name).is_null(), CString::from_raw(name)) };
+        if !made {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Folder(OsString::from_vec(name.into_bytes()).into()))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Llm {
     /// An answer with something in it, even if it ran out of room.
     fn chat(&self, system: &str, user: &str, on_delta: impl FnMut(&str)) -> Result<String, String> {
@@ -593,11 +617,11 @@ impl Llm {
     fn run_exe(&self, exe: &Path, system: &str, user: &str) -> Result<String, String> {
         let name = self.provider.label();
         let binary = self.provider.binary().unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!("hushnote-{binary}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let folder = Folder::create(binary).map_err(|e| format!("Couldn't create a temporary folder: {e}"))?;
+        let dir = &folder.0;
         let answer_file = dir.join("answer.md");
         let mut cmd = Command::new(exe);
-        cmd.current_dir(&dir);
+        cmd.current_dir(dir);
         let model = self.cli_model.trim();
         let stdin = match self.provider {
             Summaries::Claude => {
@@ -621,14 +645,11 @@ impl Llm {
             }
             Summaries::OpenCode => {
                 // From the same folder as the summary: mise can choose another version in each.
-                let version = Command::new(exe).arg("--version").current_dir(&dir).stdin(Stdio::null()).output();
+                let version = Command::new(exe).arg("--version").current_dir(dir).stdin(Stdio::null()).output();
                 let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
-                if let Err(why) = opencode_command(&mut cmd, &version, model, &config_dir) {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(why);
-                }
+                opencode_command(&mut cmd, &version, model, &config_dir)?;
                 format!("{system}\n\n{user}")
             }
             Summaries::Local => unreachable!(),
@@ -653,7 +674,6 @@ impl Llm {
             }),
             _ => stdout.clone(),
         };
-        let _ = std::fs::remove_dir_all(&dir);
         let answer = answer.trim().to_string();
         if !out.status.success() || answer.is_empty() {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -1241,7 +1261,7 @@ mod tests {
         (answer, seen)
     }
 
-    // One test, because every call from this process shares a temporary folder.
+    // One test, because every call shares the folder of the fake one.
     #[test]
     fn opencode_answers_without_the_persons_setup() {
         for version in ["opencode v2.5.1", "1.19.6"] {
