@@ -31,6 +31,8 @@ pub struct Config {
     /// The model for Claude Code, Codex or OpenCode (e.g. "sonnet", "opencode/big-pickle");
     /// empty = the tool's own default.
     pub summary_cli_model: String,
+    /// Where the person agreed to send the text (see `destination`).
+    pub accepted_destinations: Vec<String>,
     /// Folder where meetings are saved as Markdown.
     pub notes_dir: PathBuf,
     /// Also capture the system audio (what the other people say).
@@ -48,6 +50,7 @@ impl Default for Config {
             llm_model: crate::ollama::DEFAULT_MODEL.into(),
             summaries: Summaries::Local,
             summary_cli_model: String::new(),
+            accepted_destinations: Vec::new(),
             notes_dir: default_notes_dir(),
             system_audio: true,
             check_updates: true,
@@ -258,6 +261,23 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(Config::load_from(&path).1, None, "the first run");
         assert_eq!(names(&dir), ["config.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_from_before_destinations_were_accepted_keeps_its_settings() {
+        let old = r#"{ "speech_model": "/m/a.gguf", "language": "en", "llm_url": "http://gpu.lan:11434/v1", "llm_model": "qwen3:8b",
+            "summaries": "claude", "summary_cli_model": "sonnet", "notes_dir": "/home/me/notes", "system_audio": false, "check_updates": false }"#;
+        let dir = scratch("old", old.as_bytes());
+        let path = dir.join("config.json");
+        let (mut config, problem) = Config::load_from(&path);
+        assert_eq!(problem, None);
+        assert!(config.accepted_destinations.is_empty(), "a service chosen before is asked about too");
+        config.accepted_destinations.push("claude".into());
+        assert_eq!(config.save_to(&path, false), Ok(None));
+        let mut want: serde_json::Value = serde_json::from_str(old).unwrap();
+        want["accepted_destinations"] = serde_json::json!(["claude"]);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

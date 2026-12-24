@@ -1,4 +1,5 @@
-//! Hushnote: meeting notes with transcription and summaries that stay 100% on your machine.
+//! Hushnote: meeting notes with transcription and summaries, on your machine unless you pick a
+//! service to write them.
 //!
 //! - `hushnote` opens the app (Rune). It takes Rune's flags for checking the UI without a
 //!   display: `hushnote --snap ui.png --scene demo`, `--tree`, `--script`…
@@ -7,6 +8,7 @@
 
 mod audio;
 mod config;
+mod destination;
 mod export;
 mod inhibit;
 mod llm;
@@ -28,13 +30,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 
-const HELP: &str = "Hushnote: meeting notes that stay on your machine.
+const HELP: &str = "Hushnote: meeting notes, transcribed on your machine.
 
 Usage:
   hushnote                                  open the app
   hushnote transcribe <file.wav> [--summarize]
                                             transcribe a WAV file and, if asked, summarize it
-                                            with the local LLM
+                                            with what is picked in the app
   hushnote --help                           show this help
 
 Settings: ~/.config/hushnote/config.json";

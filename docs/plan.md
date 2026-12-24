@@ -65,10 +65,16 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
     subscription, `claude -p` with no tools, no settings and no saved session), **Codex**
     (`codex exec` read-only, ephemeral, ignoring the user's config) or **OpenCode** (`opencode run
     --pure --format json`; its free models need no account). These send the transcript to that
-    service, and the UI says so. Each runs in an empty temp folder. Only installed CLIs are
+    service: the menu names it, and the app asks once before the first time. Each runs in an empty temp folder. Only installed CLIs are
     offered. `summary_cli_model` picks their model (empty = their default). Tested here: the
     same Spanish meeting summarized correctly by all three (Claude ~6 s, Codex and OpenCode
     ~18 s).
+  - **Asking before sending:** one click used to switch every session to Claude, and the next one was
+    sent when it ended. Now each destination is accepted once (`accepted_destinations`): a service,
+    the provider OpenCode's model names, the host in `llm_url`, or Ollama's servers for its `cloud`
+    models. `src/destination.rs` decides which one it is and `Llm::answer`, which everything sent
+    goes through, refuses the ones not accepted, so a new button can't skip the question. A service
+    chosen before this existed is asked about too. Text for this computer ignores `HTTP_PROXY`.
   Prompts are in English; the summary is written in the language picked in the composer, with
   four sections whose headings the app gives already translated (a 4B model left some in
   English): Key points, Decisions, Action items (`- [ ] Owner does the task · due`) and Open

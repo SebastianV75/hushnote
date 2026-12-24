@@ -10,7 +10,7 @@ Someone uses Hushnote while paying attention to something else, a class or a mee
 
 - **While recording, the window asks for nothing.** The time, the last phrase and Stop are in sight. Nothing opens, moves or takes the focus by itself.
 - **Afterwards, the content comes first.** The transcript, the summary or the question is the largest thing in the panel. Controls sit around it, in grey.
-- **It says what stays on this machine.** Wherever text could go to a service, the control that sends it says so.
+- **It says what stays on this machine.** Wherever text could go to a service, the control that sends it says so, and names who gets it. The first time, the app asks before sending.
 
 ## What is Hushnote's own
 
@@ -66,6 +66,7 @@ Smaller text exists only on the sheets, as a preview.
 - The footer holds the notes folder or the last message on the left, and facts about what is open on the right. Don't put actions there.
 - Radius: 12 the panel, bubbles and composer; 13–14 folders and flashcards; 9 rows and buttons; 5–7 small controls. What is inside has a smaller radius than what holds it.
 - Surfaces go up by color. Only sheets of paper have a shadow.
+- A menu opens next to its button, and a question over a darkened window with the answer that changes nothing focused. Both are `raised` with a `line` border and close with Escape. When nobody asked for anything, as when a recording ends, the question goes in the view instead, so it doesn't interrupt.
 - Almost nothing moves: hover and the sound levels. Motion has to explain where something went.
 
 It has to work at 860x560, the smallest window. When space runs out, first drop dates and durations, then shorten labels. The title of the session and the main action stay.
@@ -76,7 +77,7 @@ Short sentences in English, in plain words. An empty view says what will appear 
 
 ## Before adding a piece
 
-Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `plain_button` (without one), `chip_button`, `setup_row`, `task_row`, `flashcard`, `folder_card`, `session_sheet`, `column`. Every control has a `role` and a `label`.
+Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `plain_button` (without one), `chip_button`, `menu_chip` (opens a menu), `with_keys` (Tab reaches it, Enter presses it), `setup_row`, `task_row`, `flashcard`, `folder_card`, `session_sheet`, `column`. Every control has a `role` and a `label`.
 
 ## Avoid
 
