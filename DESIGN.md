@@ -19,7 +19,7 @@ Keep these. A screen that loses them could belong to any app.
 - **Sheets and folders.** A session is a sheet: date, title and real lines from its notes. A notebook is a folder with its newest sheets sticking out, the ones behind slightly tilted. Never replace the lines with an icon or a grey placeholder, and never use paper for settings, notices or empty boxes.
 - **The block wordmark**, "hush" in grey and "note" in white. Only on Home.
 - **The transcript as a conversation.** You on the right in a bubble, Them on the left without one, with the time in the margin.
-- **The capsule.** While recording, a small bar at the top of the screen with a red dot, the time and the last phrase. It takes no clicks.
+- **The capsule.** While recording, a small bar at the top of the screen with a red dot, the time and the last phrase. It takes no clicks. When a track has no audio it says so instead of the phrase; a muted microphone is said in yellow before it, because the others can still be heard.
 
 A new screen starts by deciding what the main thing on it is, and whether it is paper (something the person made) or desk (a tool to work with it).
 
