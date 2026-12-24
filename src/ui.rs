@@ -9,7 +9,7 @@
 //! While recording, a capsule overlay at the top centre of the screen shows a red dot, the time
 //! and the last phrase (on Wayland it is a layer-shell surface and takes no clicks).
 
-use crate::audio::Speaker;
+use crate::audio::{Signal, Speaker};
 use crate::config::{Config, Summaries};
 use crate::export;
 use crate::inhibit::Awake;
@@ -351,6 +351,8 @@ pub struct Ui {
     rec: Rec,
     /// The tracks that stopped delivering audio during this recording.
     lost: Vec<Speaker>,
+    /// The microphone delivers only exact silence.
+    muted: bool,
     /// Keeps the screen awake while `rec` is live (released by `stop_recording`, `Finished` and `relaunch`).
     awake: Awake,
     /// The app clock, in seconds, as of the last poll.
@@ -399,7 +401,7 @@ pub struct Ui {
     /// Scenes for screenshots fill in sample meetings that must never be written to disk.
     demo: bool,
     capsule: Option<OverlayHandle<Capsule>>,
-    capsule_shown: (String, String),
+    capsule_shown: Capsule,
     download: Option<Download>,
     dl: (Sender<DlMsg>, Receiver<DlMsg>),
     /// Whether the summary model is there (`None` while it is being checked).
@@ -437,6 +439,7 @@ impl Ui {
             view: View::Transcript,
             rec: Rec::Idle,
             lost: Vec::new(),
+            muted: false,
             awake: Awake::system(),
             now: 0.0,
             events: mpsc::channel(),
@@ -1006,6 +1009,7 @@ impl Ui {
         ) {
             Ok(handle) => {
                 self.lost.clear();
+                self.muted = false;
                 self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
@@ -1357,10 +1361,15 @@ impl Ui {
                     }
                 }
                 Event::Status(s) => self.inform(s),
-                Event::Capture { speaker, live } => {
+                Event::Capture { speaker, signal } => {
                     self.lost.retain(|s| *s != speaker);
-                    if !live {
+                    if signal == Signal::Lost {
                         self.lost.push(speaker);
+                    }
+                    if speaker == Speaker::Me {
+                        self.muted = signal == Signal::Muted;
+                    }
+                    if signal != Signal::Live {
                         // An older warning has been read by now. Not being able to save has not passed,
                         // and once stopped the warning says why.
                         if matches!(self.rec, Rec::Live { .. }) && self.unsaved.is_empty() && self.status.as_ref().is_some_and(|s| s.1) {
@@ -1558,7 +1567,8 @@ impl Ui {
         changed
     }
 
-    /// What to say while a track of the live recording delivers no audio.
+    /// What to say while a track of the live recording delivers no audio, or the microphone only
+    /// silence.
     fn lost_message(&self) -> Option<&'static str> {
         if !matches!(self.rec, Rec::Live { .. }) {
             return None;
@@ -1566,22 +1576,38 @@ impl Ui {
         match (self.lost.contains(&Speaker::Me), self.lost.contains(&Speaker::Them)) {
             (true, true) => Some("Nothing is being recorded: no microphone or system audio."),
             (true, false) => Some("No microphone: your voice isn't being recorded."),
+            (false, true) if self.muted => Some("Nothing is being recorded: your microphone seems muted and there is no system audio."),
             (false, true) => Some("No system audio: the other side isn't being recorded."),
+            (false, false) if self.muted => Some("Your microphone seems muted: your voice isn't being recorded."),
             (false, false) => None,
         }
     }
 
     /// What the footer says, and whether it is a warning. A track with no audio matters more than
     /// the rest for as long as it lasts, unless the session can't be saved either. A meeting in
-    /// person may have no system audio all along: that alone doesn't cover up another warning, except
-    /// the one about a conflict copy, which is still there after stopping.
+    /// person may have no system audio all along, and people mute themselves on purpose: one of those
+    /// alone doesn't cover up another warning, except the one about a conflict copy, which is still
+    /// there after stopping.
     fn footer_message(&self) -> Option<(String, bool)> {
         let warning = self.status.as_ref().is_some_and(|s| s.1);
         let conflict = self.status.as_ref().is_some_and(|s| s.0.contains(BOTH_KEPT));
         let unsaved = self.rec_file().is_some_and(|f| self.unsaved.contains(f));
+        let no_voice = self.lost.contains(&Speaker::Me) || (self.muted && self.lost.contains(&Speaker::Them));
         match self.lost_message() {
-            Some(m) if !(warning && (unsaved || !(conflict || self.lost.contains(&Speaker::Me)))) => Some((m.to_string(), true)),
+            Some(m) if !(warning && (unsaved || !(conflict || no_voice))) => Some((m.to_string(), true)),
             _ => self.status.clone(),
+        }
+    }
+
+    /// Whether the capsule says the microphone seems muted next to the last phrase, and the phrase or
+    /// what goes in its place. The others can still be heard with the microphone muted.
+    fn capsule_text(&self) -> (bool, String) {
+        let last = self.rec_file().and_then(|f| self.index_of(f)).and_then(|i| self.meetings[i].lines.last());
+        match (self.lost_message(), last) {
+            (Some(_), Some(l)) if self.muted && self.lost.is_empty() => (true, l.text.clone()),
+            (Some(m), _) => (false, m.into()),
+            (None, Some(l)) => (false, l.text.clone()),
+            (None, None) => (false, "Listening…".into()),
         }
     }
 
@@ -1591,19 +1617,11 @@ impl Ui {
             return;
         }
         let time = clock(self.elapsed_ms());
-        let last = self
-            .rec_file()
-            .and_then(|f| self.index_of(f))
-            .and_then(|i| self.meetings[i].lines.last())
-            .map(|l| l.text.clone())
-            .unwrap_or_else(|| "Listening…".into());
-        let last = self.lost_message().map(str::to_string).unwrap_or(last);
-        if self.capsule_shown != (time.clone(), last.clone()) {
-            self.capsule_shown = (time.clone(), last.clone());
-            c.update(move |cap, _| {
-                cap.time = time;
-                cap.last = last;
-            });
+        let (muted, last) = self.capsule_text();
+        let now = Capsule { time, muted, last };
+        if self.capsule_shown != now {
+            self.capsule_shown = now.clone();
+            c.update(move |cap, _| *cap = now);
         }
     }
 
@@ -2356,7 +2374,9 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
     if m.lines.is_empty() {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
-        let hint = if s.is_live(m) && s.lost.contains(&Speaker::Me) {
+        let hint = if s.is_live(m) && s.muted {
+            "Your microphone seems muted: only silence comes from it. Unmute it on the microphone or in your sound settings, and recording picks up your voice by itself."
+        } else if s.is_live(m) && s.lost.contains(&Speaker::Me) {
             "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
         } else if s.is_live(m) {
             "Listening. Phrases show up here a moment after they are spoken."
@@ -3522,14 +3542,18 @@ fn footer(s: &Ui, m: Option<&Meeting>) -> El {
 
 // ---- Recording capsule (overlay) --------------------------------------------------------------
 
+#[derive(Clone, Default, PartialEq)]
 pub struct Capsule {
     time: String,
+    /// The microphone seems muted, said before the last phrase.
+    muted: bool,
     last: String,
 }
 
 const CAPSULE_SIZE: (f32, f32) = (400.0, 52.0);
 
 fn capsule_view(c: &Capsule, _: &mut Cx<Capsule>) -> El {
+    let line = || el().w(1.0).h(14.0).fill(P::line());
     el().w_full().h_full().center().child(
         row()
             .key("capsule")
@@ -3543,7 +3567,9 @@ fn capsule_view(c: &Capsule, _: &mut Cx<Capsule>) -> El {
             .border(1.0, P::line())
             .child(dot(P::rec()).size(9.0, 9.0).radius(4.5))
             .child(text(c.time.clone()).font(mono(13.5)).color(P::text()))
-            .child(el().w(1.0).h(14.0).fill(P::line()))
+            .child(line())
+            .children(c.muted.then(|| text("Mic seems muted").font(sans(13.5, 400.0)).color(P::warn())))
+            .children(c.muted.then(line))
             .child(text(c.last.clone()).font(sans(13.5, 400.0)).color(P::secondary()).truncate().shrink().min_w(0.0)),
     )
 }
@@ -3562,12 +3588,14 @@ fn capsule_spec() -> OverlaySpec<Capsule> {
 }
 
 fn capsule_demo() -> Capsule {
-    Capsule { time: "12:41".into(), last: "Yes, I'll send a draft on Wednesday".into() }
+    Capsule { time: "12:41".into(), muted: false, last: "Yes, I'll send a draft on Wednesday".into() }
 }
 
-/// Draws the capsule alone (for `--snap`; the real one is an overlay of the main app).
+/// Draws the capsule alone (for `--snap`; the real one is an overlay of the main app). With
+/// `--scene muted`, as it is while the microphone seems muted.
 pub fn run_capsule(args: Vec<String>) {
-    let spec = AppSpec { fonts: FONTS, families: FAMILIES, ..AppSpec::new("Hushnote capsule", CAPSULE_SIZE, capsule_demo, capsule_view) };
+    let scenes: &[(&str, fn(&mut Capsule))] = &[("muted", |c| c.muted = true)];
+    let spec = AppSpec { fonts: FONTS, families: FAMILIES, scenes, ..AppSpec::new("Hushnote capsule", CAPSULE_SIZE, capsule_demo, capsule_view) };
     App::new(spec).args(args).run();
 }
 
@@ -3733,6 +3761,19 @@ fn scene_recording(s: &mut Ui) {
     set_meter(&s.meters.them, 0.85);
 }
 
+fn scene_recording_muted(s: &mut Ui) {
+    scene_recording(s);
+    s.muted = true;
+    set_meter(&s.meters.me, 0.0);
+}
+
+/// Muted since the start: nobody has said anything yet.
+fn scene_recording_muted_empty(s: &mut Ui) {
+    scene_recording_muted(s);
+    s.meetings[0].lines.clear();
+    set_meter(&s.meters.them, 0.0);
+}
+
 /// The first Calculus I class of the demo data, open on its summary.
 fn scene_class(s: &mut Ui) {
     scene_demo(s);
@@ -3861,6 +3902,8 @@ pub fn run(args: Vec<String>) {
             ("summary", scene_demo),
             ("transcript", scene_transcript),
             ("recording", scene_recording),
+            ("recording-muted", scene_recording_muted),
+            ("recording-muted-empty", scene_recording_muted_empty),
             ("home", scene_home),
             ("class", scene_class),
             ("review", scene_review),
@@ -4597,13 +4640,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn signal(ui: &mut Ui, speaker: Speaker, signal: Signal) {
+        ui.events.0.send(Event::Capture { speaker, signal }).unwrap();
+        ui.drain();
+    }
+
+    #[test]
+    fn a_muted_microphone_is_said_until_sound_is_back() {
+        let (mut ui, dir) = recording_ui("muted");
+        let footer = |ui: &Ui| ui.footer_message().map(|(m, warn)| (m.split(':').next().unwrap().to_string(), warn));
+        let muted = Some(("Your microphone seems muted".to_string(), true));
+        ui.meetings[0].lines.clear();
+        assert_eq!(ui.capsule_text(), (false, "Listening…".into()));
+        signal(&mut ui, Speaker::Me, Signal::Muted);
+        assert!(matches!(ui.rec, Rec::Live { .. }), "it goes on recording");
+        assert_eq!(footer(&ui), muted);
+        assert!(ui.capsule_text().1.starts_with("Your microphone seems muted"));
+        hear(&mut ui, "the other side");
+        ui.drain();
+        assert_eq!(ui.capsule_text(), (true, "the other side".into()), "their last phrase stays in sight");
+        ui.warn("Could not export");
+        assert_eq!(footer(&ui), Some(("Could not export".into(), true)), "it may be on purpose: other warnings go first");
+        ui.clear_status();
+        signal(&mut ui, Speaker::Me, Signal::Live);
+        assert_eq!(footer(&ui), None);
+        assert_eq!(ui.capsule_text(), (false, "the other side".into()));
+        signal(&mut ui, Speaker::Me, Signal::Muted);
+        ui.stop_recording();
+        assert_eq!(ui.lost_message(), None, "nothing is expected once stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_track_is_said_over_a_muted_microphone() {
+        let (mut ui, dir) = recording_ui("muted-lost");
+        signal(&mut ui, Speaker::Me, Signal::Muted);
+        signal(&mut ui, Speaker::Them, Signal::Lost);
+        let both = "Nothing is being recorded: your microphone seems muted";
+        assert!(ui.lost_message().unwrap().starts_with(both));
+        ui.warn("Could not export");
+        assert!(ui.footer_message().unwrap().0.starts_with(both), "nothing is recorded: that goes first");
+        signal(&mut ui, Speaker::Them, Signal::Live);
+        signal(&mut ui, Speaker::Me, Signal::Lost);
+        assert!(ui.lost_message().unwrap().starts_with("No microphone"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_track_without_audio_is_said_until_it_is_back() {
         let (mut ui, dir) = recording_ui("lost");
-        let capture = |ui: &mut Ui, speaker, live| {
-            ui.events.0.send(Event::Capture { speaker, live }).unwrap();
-            ui.drain();
-        };
+        let capture = |ui: &mut Ui, speaker, live| signal(ui, speaker, if live { Signal::Live } else { Signal::Lost });
         assert_eq!(ui.lost_message(), None);
         capture(&mut ui, Speaker::Me, false);
         assert!(ui.lost_message().unwrap().starts_with("No microphone"));
@@ -4657,7 +4743,7 @@ mod tests {
     #[test]
     fn the_reason_it_stopped_outlives_a_track_reported_late() {
         let (mut ui, dir) = recording_ui("failed-lost");
-        for event in [Event::Failed("Could not load the speech model".into()), Event::Capture { speaker: Speaker::Me, live: false }, Event::Finished] {
+        for event in [Event::Failed("Could not load the speech model".into()), Event::Capture { speaker: Speaker::Me, signal: Signal::Lost }, Event::Finished] {
             ui.events.0.send(event).unwrap();
         }
         ui.drain();
