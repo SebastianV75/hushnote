@@ -1,9 +1,11 @@
 //! Study exports of a session: a clean Markdown document and an Anki-ready CSV of its review
-//! cards. They go to an `exports/` folder inside the notes folder; `store::list` only reads
-//! the notes folder itself, so exports never show up as sessions.
+//! cards. They go to an `exports/` folder inside the notes folder, which `store::list` skips, so
+//! exports never show up as sessions. A session's export repeats its subject folder there
+//! (`exports/Calculus/Intro.md`), and a file that belongs to something else is never replaced:
+//! see [`own_path`].
 
 use crate::llm::clock;
-use crate::store::{Card, Meeting, lower_headings, sanitize_name};
+use crate::store::{Card, Meeting, lower_headings, sanitize_name, subject_dir, subject_key};
 use std::path::{Path, PathBuf};
 
 /// The folder the exports are written to.
@@ -15,14 +17,54 @@ fn stem(m: &Meeting) -> String {
     m.file.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "session".into())
 }
 
-/// `<notes_dir>/exports/<stem>.md`
-pub fn markdown_path(notes_dir: &Path, m: &Meeting) -> PathBuf {
-    export_dir(notes_dir).join(format!("{}.md", stem(m)))
+/// The folder in `exports/` for a session: the same one it has in the notes folder.
+fn session_dir(notes_dir: &Path, m: &Meeting) -> PathBuf {
+    let subject = subject_dir(notes_dir, &m.subject);
+    let folder = m.file.parent().and_then(|p| p.strip_prefix(notes_dir).ok()).or_else(|| subject.strip_prefix(notes_dir).ok());
+    export_dir(notes_dir).join(folder.unwrap_or(Path::new("")))
 }
 
-/// `<notes_dir>/exports/<stem>-anki.csv`
+/// `<dir>/<name>.<ext>`, or `<name> (2).<ext>`, `(3)`… while there is a file with that name that
+/// isn't `ours`, told by its content. Up to 0.3.1 every session's export went straight in
+/// `exports/`, so one there may belong to a session of any subject.
+fn own_path(dir: &Path, name: &str, ext: &str, ours: impl Fn(&str) -> bool) -> PathBuf {
+    let usable = |p: &PathBuf| match std::fs::read(p) {
+        Ok(bytes) => ours(&String::from_utf8_lossy(&bytes)),
+        Err(_) => !p.exists(),
+    };
+    let first = dir.join(format!("{name}.{ext}"));
+    if usable(&first) {
+        return first;
+    }
+    (2..).map(|n| dir.join(format!("{name} ({n}).{ext}"))).find(usable).unwrap()
+}
+
+/// `<notes_dir>/exports/<subject folder>/<stem>.md`
+pub fn markdown_path(notes_dir: &Path, m: &Meeting) -> PathBuf {
+    let own = session_of(&export_markdown(m));
+    own_path(&session_dir(notes_dir, m), &stem(m), "md", |md| session_of(md) == own)
+}
+
+/// The subject and the date at the top of a session's Markdown export: whose it is. `None` when
+/// it is something else.
+fn session_of(md: &str) -> Option<(String, String)> {
+    let mut lines = md.lines().skip(2);
+    let mut line = lines.next()?;
+    let mut subject = String::new();
+    if let Some(s) = line.strip_prefix("**Subject:** ") {
+        subject = subject_key(s);
+        line = lines.next()?;
+    }
+    line.strip_prefix("**Date:** ").map(|date| (subject, date.trim().to_string()))
+}
+
+/// `<notes_dir>/exports/<subject folder>/<stem>-anki.csv`
 pub fn anki_path(notes_dir: &Path, m: &Meeting) -> PathBuf {
-    export_dir(notes_dir).join(format!("{}-anki.csv", stem(m)))
+    own_path(&session_dir(notes_dir, m), &format!("{}-anki", stem(m)), "csv", |csv| {
+        // Without the mark it is from 0.3.1 or before, and ours if it has one of our cards.
+        let mut lines = csv.lines();
+        lines.clone().any(|l| l == SESSION_CSV) || lines.any(|l| m.review.iter().any(|c| l == row(c)))
+    })
 }
 
 /// A study document: title, subject, date, duration, the summary and the review questions.
@@ -66,16 +108,24 @@ fn answer_block(answer: &str) -> String {
 
 /// The cards as a CSV that Anki imports directly (File > Import): `Front,Back`.
 ///
-/// Three header lines (`#separator:comma`, `#html:true`, `#columns:Front,Back`), then one row
-/// per card with both fields in double quotes (inner quotes doubled). Since the file declares
+/// Three header lines (`#separator:comma`, `#html:true`, `#columns:Front,Back`) and
+/// [`SESSION_CSV`], then one row per card with both fields in double quotes (inner quotes doubled). Since the file declares
 /// HTML, `&`, `<` and `>` are escaped and line breaks inside a field become `<br>`, so every
 /// card is exactly one line of the file.
 pub fn export_anki_csv(cards: &[Card]) -> String {
-    let mut csv = String::from("#separator:comma\n#html:true\n#columns:Front,Back\n");
+    let mut csv = format!("#separator:comma\n#html:true\n#columns:Front,Back\n{SESSION_CSV}\n");
     for c in cards {
-        csv.push_str(&format!("{},{}\n", field(&c.question), field(&c.answer)));
+        csv.push_str(&row(c));
+        csv.push('\n');
     }
     csv
+}
+
+/// Marks a CSV written where only its own session writes. Anki skips `#` lines it doesn't know.
+const SESSION_CSV: &str = "#hushnote:session";
+
+fn row(c: &Card) -> String {
+    format!("{},{}", field(&c.question), field(&c.answer))
 }
 
 fn field(text: &str) -> String {
@@ -93,13 +143,23 @@ fn field(text: &str) -> String {
 
 /// `<notes_dir>/exports/<notebook>.md`
 pub fn notebook_markdown_path(notes_dir: &Path, title: &str) -> PathBuf {
-    export_dir(notes_dir).join(format!("{}.md", notebook_stem(title)))
+    own_path(&export_dir(notes_dir), &notebook_stem(title), "md", |md| {
+        let mut lines = md.lines();
+        let same = lines.next().and_then(|l| l.strip_prefix("# ")).is_some_and(|t| subject_key(t) == subject_key(title));
+        let count = lines.nth(1).and_then(|l| l.strip_suffix(" sessions").or(l.strip_suffix(" session")));
+        same && count.is_some_and(|n| n.parse::<usize>().is_ok())
+    })
 }
 
-/// `<notes_dir>/exports/<notebook>-anki.csv`
+/// `<notes_dir>/exports/<notebook>-anki.csv`, next to the notebook's Markdown and with its name.
+/// Write the Markdown first: it is what says which notebook the name belongs to.
 pub fn notebook_anki_path(notes_dir: &Path, title: &str) -> PathBuf {
-    export_dir(notes_dir).join(format!("{}-anki.csv", notebook_stem(title)))
+    let md = notebook_markdown_path(notes_dir, title);
+    let name = md.file_stem().unwrap_or_default().to_string_lossy();
+    own_path(&export_dir(notes_dir), &format!("{name}-anki"), "csv", |csv| csv.lines().any(|l| l == NOTEBOOK_COLUMNS))
 }
+
+const NOTEBOOK_COLUMNS: &str = "#columns:Front,Back,Tags";
 
 fn notebook_stem(title: &str) -> String {
     let s = sanitize_name(title, 60);
@@ -162,7 +222,7 @@ fn tag(name: &str) -> String {
 /// header declares the tags column (`#tags column:3`). Same quoting and HTML escaping as
 /// [`export_anki_csv`].
 pub fn export_notebook_anki_csv(sessions: &[&Meeting]) -> String {
-    let mut csv = String::from("#separator:comma\n#html:true\n#columns:Front,Back,Tags\n#tags column:3\n");
+    let mut csv = format!("#separator:comma\n#html:true\n{NOTEBOOK_COLUMNS}\n#tags column:3\n");
     for m in sessions {
         let t = tag(&m.title);
         for c in &m.review {
@@ -257,12 +317,12 @@ mod tests {
         let csv = export_anki_csv(&cards);
         assert_eq!(
             csv,
-            "#separator:comma\n#html:true\n#columns:Front,Back\n\
+            "#separator:comma\n#html:true\n#columns:Front,Back\n#hushnote:session\n\
              \"Say \"\"hi\"\", then &lt;b&gt; &amp; more\",\"line one<br>line two<br>line three\"\n\
              \"Plain\",\"Answer\"\n"
         );
-        assert_eq!(csv.lines().count(), 3 + cards.len());
-        assert_eq!(export_anki_csv(&[]), "#separator:comma\n#html:true\n#columns:Front,Back\n");
+        assert_eq!(csv.lines().count(), 4 + cards.len());
+        assert_eq!(export_anki_csv(&[]), "#separator:comma\n#html:true\n#columns:Front,Back\n#hushnote:session\n");
     }
 
     #[test]
@@ -330,5 +390,181 @@ mod tests {
         let named = notebook_markdown_path(Path::new("/notes"), "Calculus I");
         assert_eq!(named, Path::new("/notes/exports/Calculus I.md"));
         assert_eq!(notebook_anki_path(Path::new("/notes"), "A/B"), Path::new("/notes/exports/AB-anki.csv"));
+    }
+
+    // ---- What ends up on disk -------------------------------------------------------------------
+
+    struct Notes(PathBuf);
+
+    impl Notes {
+        fn new(tag: &str) -> Notes {
+            let dir = std::env::temp_dir().join(format!("hushnote-export-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Notes(dir)
+        }
+
+        /// A saved session at `file` (relative to the notes folder), with one card.
+        fn session(&self, file: &str, subject: &str, date: &str) -> Meeting {
+            let words = format!("{subject} {date}");
+            let mut m = Meeting {
+                file: self.0.join(file),
+                title: "Intro".into(),
+                subject: subject.into(),
+                date: date.into(),
+                summary: format!("Summary of {words}"),
+                review: vec![Card { question: format!("Question of {words}"), answer: "a".into() }],
+                ..Default::default()
+            };
+            m.save().unwrap();
+            m
+        }
+
+        /// Exports as the window does; the paths are relative to `exports/`.
+        fn export(&self, m: &Meeting) -> [String; 2] {
+            let md = markdown_path(&self.0, m);
+            write_atomic(&md, &export_markdown(m)).unwrap();
+            let csv = anki_path(&self.0, m);
+            write_atomic(&csv, &export_anki_csv(&m.review)).unwrap();
+            [self.relative(&md), self.relative(&csv)]
+        }
+
+        fn export_notebook(&self, title: &str, sessions: &[&Meeting]) -> [String; 2] {
+            let md = notebook_markdown_path(&self.0, title);
+            write_atomic(&md, &export_notebook_markdown(title, sessions)).unwrap();
+            let csv = notebook_anki_path(&self.0, title);
+            write_atomic(&csv, &export_notebook_anki_csv(sessions)).unwrap();
+            [self.relative(&md), self.relative(&csv)]
+        }
+
+        fn relative(&self, path: &Path) -> String {
+            path.strip_prefix(export_dir(&self.0)).unwrap().to_string_lossy().into_owned()
+        }
+
+        fn put(&self, name: &str, content: &str) {
+            write_atomic(&export_dir(&self.0).join(name), content).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(export_dir(&self.0).join(name)).unwrap()
+        }
+
+        /// How many files there are under `exports/`.
+        fn count(&self) -> usize {
+            fn files(dir: &Path) -> usize {
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).map(|p| if p.is_dir() { files(&p) } else { 1 }).sum()
+            }
+            files(&export_dir(&self.0))
+        }
+    }
+
+    impl Drop for Notes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The session's cards as 0.3.1 and before wrote them.
+    fn old_csv(m: &Meeting) -> String {
+        format!("#separator:comma\n#html:true\n#columns:Front,Back\n\"{}\",\"a\"\n", m.review[0].question)
+    }
+
+    #[test]
+    fn sessions_with_the_same_name_in_two_subjects_keep_their_own_exports() {
+        let notes = Notes::new("subjects");
+        let calculus = notes.session("Calculus/Intro.md", "Calculus", "2026-11-17 10:30");
+        let physics = notes.session("Physics/Intro.md", "Physics", "2026-11-17 12:00");
+        let (a, b) = (notes.export(&calculus), notes.export(&physics));
+        for (m, [md, csv]) in [(&calculus, &a), (&physics, &b)] {
+            assert_eq!(notes.read(md), export_markdown(m));
+            assert_eq!(notes.read(csv), export_anki_csv(&m.review));
+        }
+        assert_eq!(a, ["Calculus/Intro.md", "Calculus/Intro-anki.csv"]);
+        assert_eq!(b, ["Physics/Intro.md", "Physics/Intro-anki.csv"]);
+        assert_eq!(crate::store::list(&notes.0).len(), 2, "the exports are not sessions");
+    }
+
+    #[test]
+    fn exporting_again_updates_the_same_files() {
+        let notes = Notes::new("again");
+        for (file, subject) in [("Calculus/Intro.md", "Calculus"), ("Intro.md", "")] {
+            let mut m = notes.session(file, subject, "2026-11-17 10:30");
+            let first = notes.export(&m);
+            let count = notes.count();
+            m.summary = "A new summary".into();
+            m.review = vec![Card { question: "All new".into(), answer: "cards".into() }];
+            assert_eq!(notes.export(&m), first);
+            assert_eq!(notes.count(), count);
+            assert!(notes.read(&first[0]).contains("A new summary") && notes.read(&first[1]).contains("All new"));
+        }
+        assert!(export_dir(&notes.0).join("Intro.md").is_file(), "no subject: in exports/ itself");
+    }
+
+    #[test]
+    fn an_older_export_is_only_replaced_by_its_own_session() {
+        let notes = Notes::new("older");
+        let calculus = notes.session("Calculus/Intro.md", "Calculus", "2026-11-17 10:30");
+        let plain = notes.session("Intro.md", "", "2026-11-18 09:00");
+        // 0.3.1 wrote every session's export straight in exports/.
+        notes.put("Intro.md", &export_markdown(&calculus));
+        notes.put("Intro-anki.csv", &old_csv(&calculus));
+        notes.export(&calculus);
+        for _ in 0..2 {
+            assert_eq!(notes.export(&plain), ["Intro (2).md", "Intro-anki (2).csv"]);
+        }
+        assert_eq!(notes.read("Intro.md"), export_markdown(&calculus));
+        assert_eq!(notes.read("Intro-anki.csv"), old_csv(&calculus));
+        assert_eq!(notes.count(), 6);
+        // One of its own is updated.
+        let other = notes.session("Sync.md", "", "2026-11-19 09:00");
+        notes.put("Sync.md", &export_markdown(&other));
+        notes.put("Sync-anki.csv", &old_csv(&other));
+        assert_eq!(notes.export(&other), ["Sync.md", "Sync-anki.csv"]);
+        // A session really called "Intro (2)" doesn't take the numbered ones.
+        let second = notes.session("Intro (2).md", "", "2026-11-20 09:00");
+        assert_eq!(notes.export(&second), ["Intro (2) (2).md", "Intro (2)-anki.csv"]);
+        assert_eq!(notes.read("Intro (2).md"), export_markdown(&plain));
+    }
+
+    #[test]
+    fn a_notebook_and_a_session_with_its_name_keep_their_own_exports() {
+        let notes = Notes::new("notebook");
+        let class = notes.session("Calculus/Intro.md", "Calculus", "2026-11-17 10:30");
+        let plain = notes.session("Calculus.md", "", "2026-11-18 09:00");
+        for _ in 0..2 {
+            assert_eq!(notes.export_notebook("Calculus", &[&class]), ["Calculus.md", "Calculus-anki.csv"]);
+            assert_eq!(notes.export(&plain), ["Calculus (2).md", "Calculus-anki (2).csv"]);
+        }
+        assert_eq!(notes.read("Calculus.md"), export_notebook_markdown("Calculus", &[&class]));
+        assert_eq!(notes.read("Calculus-anki.csv"), export_notebook_anki_csv(&[&class]));
+        assert_eq!(notes.count(), 4);
+        // The other way around, with only the session's cards exported.
+        let physics = notes.session("Physics.md", "", "2026-11-19 09:00");
+        notes.put("Physics-anki.csv", &export_anki_csv(&physics.review));
+        assert_eq!(notes.export_notebook("Physics", &[&class]), ["Physics.md", "Physics-anki (2).csv"]);
+        assert_eq!(notes.read("Physics-anki.csv"), export_anki_csv(&physics.review));
+    }
+
+    #[test]
+    fn notebooks_whose_names_make_the_same_file_name_keep_their_own_exports() {
+        let notes = Notes::new("notebooks");
+        let a = notes.session("AB/Intro.md", "A/B", "2026-11-17 10:30");
+        let b = notes.session("AB/Limits.md", "AB", "2026-11-18 10:30");
+        for _ in 0..2 {
+            assert_eq!(notes.export_notebook("A/B", &[&a]), ["AB.md", "AB-anki.csv"]);
+            assert_eq!(notes.export_notebook("AB", &[&b]), ["AB (2).md", "AB (2)-anki.csv"]);
+        }
+        assert_eq!(notes.read("AB.md"), export_notebook_markdown("A/B", &[&a]));
+        assert_eq!(notes.read("AB-anki.csv"), export_notebook_anki_csv(&[&a]));
+        assert_eq!(notes.count(), 4);
+    }
+
+    #[test]
+    fn a_folder_that_can_not_be_read_is_an_error_not_a_hang() {
+        let notes = Notes::new("blocked");
+        let m = notes.session("Intro.md", "", "2026-11-17 10:30");
+        std::fs::write(export_dir(&notes.0), "a file").unwrap();
+        assert!(write_atomic(&markdown_path(&notes.0, &m), "x").is_err());
+        assert_eq!(std::fs::read_to_string(export_dir(&notes.0)).unwrap(), "a file");
     }
 }
