@@ -1,6 +1,7 @@
 //! scripts/install.sh, run for real in a throwaway home: from the source, on a tiny stand-in
 //! project that Cargo builds in a moment, and from the release tarball.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -36,19 +37,65 @@ impl Sandbox {
         self.write("clone/src/main.rs", code);
     }
 
+    /// A release folder with a program that prints `says`, and a `cargo` that tells if it was called.
+    fn package(&self, says: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        self.write("package/install.sh", include_str!("../scripts/install.sh"));
+        // As big as it takes for `install_cut_short` to stop halfway.
+        self.write("package/hushnote", &format!("#!/bin/sh\necho {says}\nexit\n{}", "#".repeat(100_000)));
+        self.write("package/hushnote.png", "logo");
+        // Stands in front of any real Cargo.
+        self.write("no cargo/cargo", "#!/bin/sh\ntouch \"$0-was-called\"\nexit 1\n");
+        for file in ["package/hushnote", "no cargo/cargo"] {
+            fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn install_package(&self) -> Output {
+        self.install("package/install.sh", &self.0.join("no cargo"), None)
+    }
+
+    /// Installs the package with no file allowed to pass `kib`: past that, writing fails as it does
+    /// on a full disk.
+    fn install_cut_short(&self, kib: u32) -> Output {
+        let mut command = self.bash(&self.0.join("no cargo"));
+        let limited = format!("trap '' XFSZ; ulimit -f {kib}; exec bash package/install.sh");
+        command.args(["-c", &limited]).output().unwrap()
+    }
+
+    /// Every file in the home, with what it holds.
+    fn home(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let (mut files, mut folders) = (BTreeMap::new(), vec![self.0.join("home")]);
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap().flatten() {
+                match entry.file_type().unwrap().is_dir() {
+                    true => folders.push(entry.path()),
+                    false => drop(files.insert(entry.path(), fs::read(entry.path()).unwrap())),
+                }
+            }
+        }
+        files
+    }
+
     fn install(&self, script: &str, cargo_dir: &Path, target_env: Option<&str>) -> Output {
+        let mut command = self.bash(cargo_dir);
+        command.arg(self.0.join(script));
+        if let Some(dir) = target_env {
+            command.env("CARGO_TARGET_DIR", self.0.join(dir));
+        }
+        command.output().unwrap()
+    }
+
+    /// Bash in the sandbox, with nothing from the environment of whoever runs the tests.
+    fn bash(&self, cargo_dir: &Path) -> Command {
         let mut command = Command::new("bash");
         command
-            .arg(self.0.join(script))
             .current_dir(&self.0)
             .env_clear()
             .env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", cargo_dir.display()))
             .env("HOME", self.0.join("home"))
             .env("CARGO_HOME", self.0.join("cargo home"));
-        if let Some(dir) = target_env {
-            command.env("CARGO_TARGET_DIR", self.0.join(dir));
-        }
-        command.output().unwrap()
+        command
     }
 
     fn install_clone(&self, target_env: Option<&str>) -> Output {
@@ -134,19 +181,58 @@ fn a_failed_build_installs_nothing() {
 
 #[test]
 fn the_release_tarball_installs_without_cargo() {
-    use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new("tarball");
-    sandbox.write("package/install.sh", include_str!("../scripts/install.sh"));
-    sandbox.write("package/hushnote", "#!/bin/sh\necho released\n");
-    sandbox.write("package/hushnote.png", "logo");
-    // Stands in front of any real Cargo and tells if it was called.
-    sandbox.write("no cargo/cargo", "#!/bin/sh\ntouch \"$0-was-called\"\nexit 1\n");
-    for file in ["package/hushnote", "no cargo/cargo"] {
-        fs::set_permissions(sandbox.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    ok(sandbox.install("package/install.sh", &sandbox.0.join("no cargo"), None));
+    sandbox.package("released");
+    ok(sandbox.install_package());
     assert_eq!(sandbox.installed(), "released");
     assert!(!sandbox.0.join("no cargo/cargo-was-called").exists());
     let icon = "home/.local/share/icons/hicolor/256x256/apps/hushnote.png";
     assert_eq!(fs::read_to_string(sandbox.0.join(icon)).unwrap(), "logo");
+    let home = sandbox.home();
+    assert!(!home.keys().any(|f| f.to_string_lossy().contains(".hushnote-update-")), "{:?}", home.keys());
+}
+
+/// 50 KiB stops the program; 0, a disk with no room at all.
+#[test]
+fn a_copy_cut_short_keeps_the_app_that_was_installed() {
+    let sandbox = Sandbox::new("cut short");
+    sandbox.package("old");
+    ok(sandbox.install_package());
+    let before = sandbox.home();
+
+    sandbox.package("new");
+    for kib in [50, 0] {
+        let output = sandbox.install_cut_short(kib);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("nothing was installed"));
+        assert!(sandbox.home() == before, "with {kib} KiB, the home changed: {:?}", sandbox.home().keys());
+    }
+    assert_eq!(sandbox.installed(), "old");
+
+    ok(sandbox.install_package());
+    assert_eq!(sandbox.installed(), "new");
+}
+
+/// The program fits and the icon, bigger here, doesn't: the program must not change on its own.
+#[test]
+fn an_icon_cut_short_installs_nothing() {
+    let sandbox = Sandbox::new("icon cut short");
+    sandbox.package("old");
+    ok(sandbox.install_package());
+    let before = sandbox.home();
+
+    sandbox.package("new");
+    sandbox.write("package/hushnote.png", &"#".repeat(300_000));
+    assert!(!sandbox.install_cut_short(200).status.success());
+    assert!(sandbox.home() == before, "the home changed: {:?}", sandbox.home().keys());
+}
+
+/// With CDPATH, `cd` prints the folder it went to.
+#[test]
+fn installs_with_cdpath_set() {
+    let sandbox = Sandbox::new("cdpath");
+    sandbox.package("released");
+    let mut command = sandbox.bash(&sandbox.0.join("no cargo"));
+    ok(command.env("CDPATH", &sandbox.0).arg("package/install.sh").output().unwrap());
+    assert_eq!(sandbox.installed(), "released");
 }
