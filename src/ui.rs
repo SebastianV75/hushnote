@@ -1326,9 +1326,17 @@ impl Ui {
         self.destination().accepted(&self.config.accepted_destinations)
     }
 
+    /// Takes in what the person took out of `accepted_destinations` by hand with the app open.
+    fn drop_revoked(&mut self) {
+        if !self.demo && self.config_problem.is_none() {
+            self.config.drop_revoked();
+        }
+    }
+
     /// Whether the text can be sent now. If it goes somewhere the person hasn't accepted, asks,
     /// and a yes goes on with `then`. `Llm` checks it again before it sends anything.
     fn may_send(&mut self, then: Then) -> bool {
+        self.drop_revoked();
         let accepted = self.accepted();
         if !accepted {
             self.question = Some(Question { provider: self.config.summaries, to: self.destination(), then });
@@ -1345,6 +1353,7 @@ impl Ui {
     /// A row of the menu. Nothing changes until its destination is accepted.
     fn pick_summaries(&mut self, provider: Summaries) {
         self.menu = None;
+        self.drop_revoked();
         let to = Destination::of(provider, &self.config);
         if !to.accepted(&self.config.accepted_destinations) {
             self.question = Some(Question { provider, to, then: Then::Switch });
@@ -1387,11 +1396,7 @@ impl Ui {
             return true; // the notice in the sidebar says that nothing is being saved
         }
         match self.config.save() {
-            Ok(None) => true,
-            Ok(Some(copy)) => {
-                self.warn(damaged_copy(&copy));
-                false
-            }
+            Ok(()) => true,
             Err(e) => {
                 self.warn(format!("Could not save the settings: {e}"));
                 false
@@ -1487,6 +1492,7 @@ impl Ui {
                     }
                     if let Some(i) = target {
                         self.save(i);
+                        self.drop_revoked();
                         let m = &self.meetings[i];
                         if self.closing.is_none() && self.selected == Some(i) && !m.lines.is_empty() && m.summary.is_empty() {
                             if self.accepted() {
@@ -4658,6 +4664,47 @@ mod tests {
             ui.drain();
             assert!(ui.summarizing.is_some() && ui.question.is_none());
             work(&mut ui);
+
+            // Taken out of the settings file by hand with the app open: each way of sending asks
+            // again, and changing another setting doesn't put it back.
+            let path = dir.join("config.json");
+            let in_file = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["accepted_destinations"].clone();
+            let all = in_file();
+            let mut edited: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            edited["accepted_destinations"].as_array_mut().unwrap().retain(|d| d != name);
+            let without = edited["accepted_destinations"].clone();
+            let before = std::fs::read(dir.join("calls")).unwrap();
+            for send in [Ui::summarize, Ui::ask, Ui::generate_review, |ui: &mut Ui| ui.pick_summaries(ui.config.summaries)] {
+                let mut open = Ui::new(None);
+                assert!(open.accepted());
+                (open.meetings, open.selected) = (ui.meetings.clone(), Some(0));
+                open.ask_input = TextEdit::new("what was said?");
+                std::fs::write(&path, edited.to_string()).unwrap();
+                send(&mut open);
+                assert!(open.question.is_some() && open.summarizing.is_none() && open.asking.is_none() && open.reviewing.is_none(), "{name}");
+                open.answer_question(false);
+                open.config.check_updates = !open.config.check_updates;
+                assert!(open.save_config());
+                assert_eq!(in_file(), without, "{name}");
+                std::fs::write(&path, serde_json::json!({ "summaries": provider, "accepted_destinations": all }).to_string()).unwrap();
+            }
+            // Also at the end of a recording, where the summary waits.
+            let file = ui.meetings[0].file.clone();
+            let mut open = Ui::new(None);
+            (open.meetings, open.selected) = (ui.meetings.clone(), Some(0));
+            open.meetings[0].summary.clear();
+            std::fs::write(&path, edited.to_string()).unwrap();
+            open.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+            open.events.0.send(Event::Finished).unwrap();
+            open.drain();
+            assert!(open.waiting.contains(&file) && open.question.is_none() && open.summarizing.is_none(), "{name}");
+            assert_eq!(std::fs::read(dir.join("calls")).unwrap(), before, "{name}: nothing was sent");
+            // Accepting it again is remembered.
+            open.summarize();
+            open.answer_question(true);
+            work(&mut open);
+            assert_ne!(std::fs::read(dir.join("calls")).unwrap(), before);
+            assert!(Ui::new(None).accepted(), "{name}");
             let _ = std::fs::remove_dir_all(&notes);
         }
         // The provider that OpenCode's model names is another destination, and so is the next one.

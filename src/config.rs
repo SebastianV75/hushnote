@@ -1,6 +1,7 @@
 //! Settings in `~/.config/hushnote/config.json`, created with defaults on first run.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,7 +17,7 @@ pub enum Summaries {
     OpenCode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// GGUF speech model for transcribe.cpp (Parakeet v3 by default, the same one Hex uses).
@@ -39,6 +40,12 @@ pub struct Config {
     pub system_audio: bool,
     /// Look for a newer release on GitHub once a day.
     pub check_updates: bool,
+    /// What the file has that this version doesn't know. Written back as it was.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+    /// These settings as they were last read or written: what differs is what the app changed.
+    #[serde(skip)]
+    pub saved: Option<Box<Config>>,
 }
 
 impl Default for Config {
@@ -54,6 +61,8 @@ impl Default for Config {
             notes_dir: default_notes_dir(),
             system_audio: true,
             check_updates: true,
+            other: Map::new(),
+            saved: None,
         }
     }
 }
@@ -95,7 +104,7 @@ impl Config {
             Ok(Some(config)) => config,
             Ok(None) => {
                 let config = Config::default();
-                let _ = config.save_to(path, false);
+                let _ = config.write_to(path);
                 config
             }
             Err(e) => {
@@ -111,39 +120,105 @@ impl Config {
         if config.language.trim().is_empty() {
             config.language = "es".into();
         }
+        config.saved = Some(Box::new(config.clone()));
         (config, None)
     }
 
-    /// Writes the settings. A file that can't be read is kept in a copy first; returns the copy.
-    pub fn save(&self) -> Result<Option<PathBuf>, String> {
-        self.save_to(&config_path(), false)
+    /// Writes what the app changed over what the file says now: the person may have edited it.
+    /// A file that can't be read is left alone.
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_to(&config_path())
+    }
+
+    fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        let merged = match read(path) {
+            Ok(file) => self.over(file)?,
+            Err(e) => return Err(format!("config.json can't be read ({e})")),
+        };
+        merged.write_to(path)?;
+        self.accepted_destinations = merged.accepted_destinations;
+        self.remember();
+        Ok(())
+    }
+
+    fn remember(&mut self) {
+        self.saved = None;
+        self.saved = Some(Box::new(self.clone()));
+    }
+
+    /// The settings in the file with the app's changes on top. Without a file, all of them.
+    fn over(&self, file: Option<Config>) -> Result<Config, String> {
+        let Some(saved) = &self.saved else { return Ok(self.clone()) };
+        // Only what was accepted here is added: one taken out of the file by hand stays out.
+        let mut accepted = file.as_ref().map(|f| f.accepted_destinations.clone()).unwrap_or_default();
+        for new in self.accepted_destinations.iter().filter(|d| !saved.accepted_destinations.contains(d)) {
+            if !accepted.contains(new) {
+                accepted.push(new.clone());
+            }
+        }
+        let Some(file) = file else { return Ok(Config { accepted_destinations: accepted, ..self.clone() }) };
+        // The app only changes it to follow the language: a model chosen by hand stays.
+        let own_model = file.speech_model != saved.speech_model;
+        let fields = |c: &Config| serde_json::to_value(c).map_err(|e| e.to_string());
+        let (now, before, mut out) = (fields(self)?, fields(saved)?, fields(&file)?);
+        for (key, value) in now.as_object().into_iter().flatten() {
+            if before.get(key) != Some(value) && !(key == "speech_model" && own_model) {
+                out[key] = value.clone();
+            }
+        }
+        let merged: Config = serde_json::from_value(out).map_err(|e| e.to_string())?;
+        Ok(Config { accepted_destinations: accepted, ..merged })
+    }
+
+    /// Forgets the destinations taken out of the file by hand since it was read, so that they are
+    /// asked about right away and not only after opening the app again.
+    pub fn drop_revoked(&mut self) {
+        self.drop_revoked_in(&config_path())
+    }
+
+    fn drop_revoked_in(&mut self, path: &Path) {
+        let (Some(saved), Ok(file)) = (&mut self.saved, read(path)) else { return };
+        let file = file.map(|f| f.accepted_destinations).unwrap_or_default();
+        self.accepted_destinations.retain(|d| !saved.accepted_destinations.contains(d) || file.contains(d));
+        // So that accepting it again counts as new.
+        saved.accepted_destinations.retain(|d| file.contains(d));
     }
 
     /// Writes the settings over a file that could not be read when the app opened. It is kept in
     /// a copy even if it can be read by now: these settings did not come from it.
-    pub fn start_over(&self) -> Result<Option<PathBuf>, String> {
-        self.save_to(&config_path(), true)
+    pub fn start_over(&mut self) -> Result<Option<PathBuf>, String> {
+        self.start_over_in(&config_path())
     }
 
-    fn save_to(&self, path: &Path, keep: bool) -> Result<Option<PathBuf>, String> {
+    fn start_over_in(&mut self, path: &Path) -> Result<Option<PathBuf>, String> {
+        let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let copy = if read(path).is_err() || path.exists() { Some(keep_copy(path)?) } else { None };
+        if let Err(e) = self.write_to(path) {
+            // The old file is still there: another copy of it is not needed.
+            if let Some(copy) = &copy {
+                let _ = std::fs::remove_file(copy);
+            }
+            return Err(e);
+        }
+        self.remember();
+        Ok(copy)
+    }
+
+    fn write_to(&self, path: &Path) -> Result<(), String> {
         // Through a link (settings kept in a dotfiles folder), to the file it leads to.
         let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let copy = if read(path).is_err() || (keep && path.exists()) { Some(keep_copy(path)?) } else { None };
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         // Written apart and moved into place: a crash or a full disk leaves the old file whole.
         let tmp = tmp_name(path);
         if let Err(e) = write_synced(&tmp, json.as_bytes(), path).and_then(|()| std::fs::rename(&tmp, path)) {
-            // The old file is still there: neither the draft nor another copy of it is needed.
-            for left in [Some(&tmp), copy.as_ref()].into_iter().flatten() {
-                let _ = std::fs::remove_file(left);
-            }
+            let _ = std::fs::remove_file(&tmp);
             return Err(format!("{}: {e}", path.display()));
         }
         sync_folder(path);
-        Ok(copy)
+        Ok(())
     }
 
     pub fn language(&self) -> Option<String> {
@@ -229,15 +304,15 @@ mod tests {
         for (tag, text) in [("typo", &typo[..]), ("empty", b""), ("cut", b"{ \"notes_dir\": \"/ho"), ("type", b"{ \"notes_dir\": 5 }"), ("bytes", b"{ \"language\": \"\xff\" }")] {
             let dir = scratch(tag, text);
             let path = dir.join("config.json");
-            let (config, problem) = Config::load_from(&path);
+            let (mut config, problem) = Config::load_from(&path);
             assert!(problem.is_some(), "{tag}");
             assert_eq!(std::fs::read(&path).unwrap(), text, "{tag}: opening leaves it alone");
-            let copy = config.save_to(&path, false).unwrap().expect("a copy");
+            let copy = config.start_over_in(&path).unwrap().expect("a copy");
             assert_eq!(std::fs::read(&copy).unwrap(), text, "{tag}");
             assert_eq!(Config::load_from(&path).1, None, "{tag}: the new file is good");
             // Damaged again: the first copy stays.
             std::fs::write(&path, "{").unwrap();
-            assert_ne!(config.save_to(&path, false).unwrap(), Some(copy.clone()), "{tag}");
+            assert_ne!(config.start_over_in(&path).unwrap(), Some(copy.clone()), "{tag}");
             assert_eq!(std::fs::read(&copy).unwrap(), text, "{tag}");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -250,12 +325,12 @@ mod tests {
         let (mut config, problem) = Config::load_from(&path);
         assert_eq!((config.notes_dir.to_str(), config.check_updates, problem), (Some("/home/me/notes"), false, None));
         config.language = "en".into();
-        assert_eq!(config.save_to(&path, false), Ok(None));
+        assert_eq!(config.save_to(&path), Ok(()));
         let back = Config::load_from(&path).0;
         assert_eq!((back.notes_dir.to_str(), back.language.as_str()), (Some("/home/me/notes"), "en"));
         assert_eq!(names(&dir), ["config.json"]);
         // Starting over after the file was fixed by hand: what was fixed is not lost.
-        let copy = Config::default().save_to(&path, true).unwrap().expect("a copy");
+        let copy = Config::default().start_over_in(&path).unwrap().expect("a copy");
         assert_eq!(Config::load_from(&copy).0.notes_dir.to_str(), Some("/home/me/notes"));
         std::fs::remove_file(&copy).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -274,7 +349,7 @@ mod tests {
         assert_eq!(problem, None);
         assert!(config.accepted_destinations.is_empty(), "a service chosen before is asked about too");
         config.accepted_destinations.push("claude".into());
-        assert_eq!(config.save_to(&path, false), Ok(None));
+        assert_eq!(config.save_to(&path), Ok(()));
         let mut want: serde_json::Value = serde_json::from_str(old).unwrap();
         want["accepted_destinations"] = serde_json::json!(["claude"]);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(), want);
@@ -289,7 +364,7 @@ mod tests {
             let path = dir.join("config.json");
             let allow = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
             allow(0o555); // neither the new version nor a copy can be written
-            let result = Config::default().save_to(&path, false);
+            let result = Config::default().save_to(&path);
             allow(0o755);
             assert!(result.is_err());
             assert_eq!(std::fs::read(&path).unwrap(), text);
@@ -305,18 +380,16 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(dir.join("unmounted/config.json"), &path).unwrap();
         assert!(Config::load_from(&path).1.is_some());
-        for keep in [false, true] {
-            assert!(Config::default().save_to(&path, keep).is_err());
-        }
+        assert!(Config::default().save_to(&path).is_err());
+        assert!(Config::default().start_over_in(&path).is_err());
         assert!(path.is_symlink());
         assert_eq!(names(&dir), ["config.json"]);
         // The same when the link is the folder.
         let folder = dir.join("hushnote");
         std::os::unix::fs::symlink(dir.join("unmounted"), &folder).unwrap();
         assert!(Config::load_from(&folder.join("config.json")).1.is_some());
-        for keep in [false, true] {
-            assert!(Config::default().save_to(&folder.join("config.json"), keep).is_err());
-        }
+        assert!(Config::default().save_to(&folder.join("config.json")).is_err());
+        assert!(Config::default().start_over_in(&folder.join("config.json")).is_err());
         assert!(folder.is_symlink());
         assert_eq!(names(&dir), ["config.json", "hushnote"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -330,10 +403,107 @@ mod tests {
         std::fs::rename(dir.join("config.json"), &real).unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&real, dir.join("config.json")).unwrap();
-        Config { language: "en".into(), ..Config::default() }.save_to(&dir.join("config.json"), false).unwrap();
+        Config { language: "en".into(), ..Config::default() }.save_to(&dir.join("config.json")).unwrap();
         assert!(dir.join("config.json").is_symlink());
         assert_eq!(Config::load_from(&real).0.language, "en");
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn edit(path: &Path, change: impl Fn(&mut Value)) {
+        let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(path, v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_edit_by_hand_survives_a_change_in_the_app() {
+        let dir = scratch("edit", b"{ \"notes_dir\": \"/old\", \"future\": { \"a\": [1] } }");
+        let path = dir.join("config.json");
+        let (mut c, _) = Config::load_from(&path);
+        edit(&path, |v| {
+            v["notes_dir"] = "/new".into();
+            v["mine"] = 7.into();
+        });
+        for on in [false, true] {
+            c.check_updates = on;
+            c.save_to(&path).unwrap();
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!((&v["notes_dir"], &v["mine"], &v["future"]["a"][0], &v["check_updates"]), (&"/new".into(), &7.into(), &1.into(), &on.into()));
+        }
+        assert_eq!(c.notes_dir.to_str(), Some("/old"), "in use until it is opened again");
+        // Both changed the same one: the app's click is the last word.
+        edit(&path, |v| v["summaries"] = "codex".into());
+        c.summaries = Summaries::Claude;
+        c.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).0.summaries, Summaries::Claude);
+        // But not for the model, which the app only sets to follow the language.
+        edit(&path, |v| v["speech_model"] = "/mine.gguf".into());
+        for lang in ["en", "es"] {
+            c.language = lang.into();
+            c.speech_model = format!("/{lang}.gguf").into();
+            c.save_to(&path).unwrap();
+            let f = Config::load_from(&path).0;
+            assert_eq!((f.language.as_str(), f.speech_model.to_str()), (lang, Some("/mine.gguf")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_damaged_while_open_is_left_alone_and_the_change_waits() {
+        let dir = scratch("while-open", b"{ \"notes_dir\": \"/old\" }");
+        let path = dir.join("config.json");
+        let (mut c, _) = Config::load_from(&path);
+        std::fs::write(&path, "{ \"notes_dir\": \"/new\", }").unwrap();
+        c.check_updates = false;
+        assert_eq!(c.save_to(&path).unwrap_err(), "config.json can't be read (trailing comma at line 1 column 24)");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ \"notes_dir\": \"/new\", }");
+        std::fs::write(&path, "{ \"notes_dir\": \"/new\" }").unwrap();
+        c.language = "en".into();
+        c.save_to(&path).unwrap();
+        let f = Config::load_from(&path).0;
+        assert_eq!((f.notes_dir.to_str(), f.language.as_str(), f.check_updates), (Some("/new"), "en", false));
+        std::fs::write(&path, "{\n \"notes_dir\": 5 }").unwrap();
+        assert!(c.save_to(&path).unwrap_err().contains("at line 2"), "where to look");
+        assert_eq!(names(&dir), ["config.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every mix of what was accepted when it opened, what the file says now, and what is
+    /// accepted in the app.
+    #[test]
+    fn no_mix_accepts_what_the_person_did_not_or_brings_back_what_they_took_out() {
+        let all = ["claude", "codex", "host:gpu.lan"];
+        let pick = |bits: usize| -> Vec<String> { all.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, d)| d.to_string()).collect() };
+        let dir = scratch("accepted", b"{}");
+        let path = dir.join("config.json");
+        for (at_open, by_hand, in_app) in (0..512).map(|n| (n & 7, n >> 3 & 7, n >> 6)) {
+            for missing in [false, true] {
+                std::fs::write(&path, serde_json::json!({ "accepted_destinations": pick(at_open) }).to_string()).unwrap();
+                let (mut c, _) = Config::load_from(&path);
+                if missing {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    edit(&path, |v| v["accepted_destinations"] = pick(by_hand).into());
+                }
+                let file = if missing { 0 } else { by_hand };
+                c.drop_revoked_in(&path);
+                let mut kept = c.accepted_destinations.clone();
+                kept.sort();
+                assert_eq!(kept, pick(at_open & file), "what can be sent without asking");
+                for d in pick(in_app) {
+                    if !c.accepted_destinations.contains(&d) {
+                        c.accepted_destinations.push(d);
+                    }
+                }
+                c.save_to(&path).unwrap();
+                let mut got = Config::load_from(&path).0.accepted_destinations;
+                got.sort();
+                let mut want = pick(file | in_app);
+                want.sort();
+                assert_eq!(got, want, "{at_open:b} {by_hand:b} {in_app:b} {missing}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

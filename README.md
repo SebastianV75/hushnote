@@ -140,7 +140,8 @@ together with the history.
 
 **Before the first time something goes to a service or to another computer, Hushnote asks you**
 and says who gets it. If you don't allow it, nothing is sent. The answer is remembered for each one
-(`accepted_destinations` in the settings file; take one out to be asked again).
+(`accepted_destinations` in the settings file; take one out to be asked again, also with Hushnote
+open).
 
 **The summary starts by itself when you stop recording**, with what the **Summary ·** button under
 your notes shows. Press it to see where the text goes with each option, and to change it. If you

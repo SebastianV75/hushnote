@@ -124,7 +124,12 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
 - **Settings:** `~/.config/hushnote/config.json` (created on first run; the app saves the model
   and language picked in the composer). If it can't be read, the window says why and it is left
-  alone; it is only replaced after keeping a copy, `config (damaged).json`.
+  alone; only "Start over" replaces it, after keeping a copy, `config (damaged).json`. The file can
+  also be edited by hand with the app open: a save writes only what changed in the app over what the
+  file says then. Edits are used the next time the app opens, except a destination taken out of
+  `accepted_destinations`, which is asked about right away: sending can't be undone. If both changed
+  the same setting the app's change stays, but not for `speech_model`, which the app changes by
+  itself to follow the language.
 
 ## Status
 
