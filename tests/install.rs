@@ -99,6 +99,24 @@ fn from_source_finds_the_build_in_another_target_folder() {
     assert!(!sandbox.0.join("clone/target").exists());
 }
 
+/// Cargo tells two clones apart only by the dates of their files: the build of one passes for the
+/// other's when they share a target folder and its files are older.
+#[test]
+fn from_source_does_not_install_the_build_of_another_clone() {
+    let sandbox = Sandbox::new("two clones");
+    sandbox.clone("mine", "../shared");
+    fs::rename(sandbox.0.join("clone"), sandbox.0.join("mine")).unwrap();
+    sandbox.clone("other", "../shared");
+    ok(sandbox.install_clone(None));
+    assert_eq!(sandbox.installed(), "other");
+
+    let cargo_dir = Path::new(env!("CARGO")).parent().unwrap();
+    ok(sandbox.install("mine/scripts/install.sh", cargo_dir, None));
+    assert_eq!(sandbox.installed(), "mine");
+    ok(sandbox.install_clone(None));
+    assert_eq!(sandbox.installed(), "other");
+}
+
 #[test]
 fn a_failed_build_installs_nothing() {
     let sandbox = Sandbox::new("broken");

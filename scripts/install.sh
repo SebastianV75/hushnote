@@ -102,9 +102,11 @@ if [[ -x "$here/hushnote" ]]; then
 else
     root="$(cd "$here/.." && pwd)"
     # Always through Cargo, which does nothing when the last build is up to date: a binary that is
-    # already there may be from before a `git pull`.
+    # already there may be from before a `git pull`. The folder goes into the build's identity
+    # because clones can share a target folder, and Cargo would take another one's build for this.
     echo "Building Hushnote (the first time takes several minutes)…"
-    if ! build=$(cd "$root" && cargo build --release --locked --bin hushnote --message-format=json-render-diagnostics); then
+    if ! build=$(cd "$root" && cargo rustc --release --locked --bin hushnote \
+        --message-format=json-render-diagnostics -- -C "metadata=$root"); then
         echo "The build failed: nothing was installed." >&2
         exit 1
     fi

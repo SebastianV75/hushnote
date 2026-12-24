@@ -15,9 +15,10 @@ Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`
 download the speech model from Home › Set up.
 
 From a clone of the repository, `scripts/install.sh` does the same with the code in the folder. It
-always runs `cargo build --release --locked` first, which takes several minutes the first time and
-little when nothing changed. It installs the binary from wherever Cargo leaves it, so
-`build.target-dir` and `CARGO_TARGET_DIR` work. If the build fails, nothing is installed.
+always builds with Cargo first (a release build, with the versions in `Cargo.lock`), which takes
+several minutes the first time and little when nothing changed. It installs the binary from wherever
+Cargo leaves it, so `build.target-dir` and `CARGO_TARGET_DIR` work. If the build fails, nothing is
+installed.
 
 ## Update
 
