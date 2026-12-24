@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stands in for OpenCode in the tests of src/llm.rs: it takes the flags of the version named in the
+# `version` file next to it, refuses the other version's, and writes what it was given to `seen`.
+here=$(dirname "$0")
+version=$(cat "$here/version")
+[ "$1" = --version ] && { echo "$version"; exit 0; }
+case "$version" in
+  1.*) unknown=--standalone ;;
+  *) unknown=--pure ;;
+esac
+for arg in "$@"; do
+  [ "$arg" = "$unknown" ] && { echo "Unrecognized flag: $arg in command opencode run" >&2; exit 1; }
+done
+{ env; echo "$@"; cat; } >"$here/seen"
+case "$*" in
+  *none-left*)
+    echo '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached."}}'
+    exit 1 ;;
+esac
+cat <<'E'
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"## Decisions\n- Ship it"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}
+E

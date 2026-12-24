@@ -114,7 +114,7 @@ Hushnote has no server and no analytics. These are the connections it makes:
 | You open the app | The local LLM: Ollama on your own computer | A question: which models are there? |
 | You download the summary model (2.5 GB) | Ollama's library, through Ollama | Nothing of yours |
 | Summary, Review or Ask with **Local** (the default) | The local LLM: Ollama on your own computer | The text listed below |
-| Summary, Review or Ask with **Claude**, **Codex** or **OpenCode** | Anthropic, OpenAI, or the provider your OpenCode uses, through that tool, which can make connections of its own | **The text listed below** |
+| Summary, Review or Ask with **Claude**, **Codex** or **OpenCode** | Anthropic, OpenAI or OpenCode, through that tool, which can make connections of its own | **The text listed below** |
 
 As with any connection, those sites see your IP address. **Your audio is never sent anywhere.**
 
@@ -126,6 +126,12 @@ What the LLM gets, local or not:
 - **Ask:** your question, your latest questions and their answers, and everything in that session.
   If you ask about all the classes in a notebook, then instead of the whole session: the
   notebook's name and each class's title, date and summary (or your notes if it has no summary).
+
+With **OpenCode**, Hushnote uses its free models, and OpenCode says some of them
+[use what they receive to improve](https://opencode.ai/v2/docs/console/models/#free-models). Your
+OpenCode settings, plugins and accounts are not used, and the text is not saved in its history. If
+you set another model in `summary_cli_model`, in `~/.config/hushnote/config.json`, the text goes to
+that model's provider instead.
 
 **The summary starts by itself when you stop recording**, with the service shown in the
 **Summary ·** button under your notes. That choice is remembered. If a conversation must stay in

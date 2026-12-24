@@ -29,7 +29,7 @@ pub struct Config {
     /// Who writes the summary: the local LLM (default) or a CLI the user is signed in to.
     pub summaries: Summaries,
     /// The model for Claude Code, Codex or OpenCode (e.g. "sonnet", "opencode/big-pickle");
-    /// empty = the tool's own default.
+    /// empty = the tool's own default, and for OpenCode one of its free models.
     pub summary_cli_model: String,
     /// Folder where meetings are saved as Markdown.
     pub notes_dir: PathBuf,

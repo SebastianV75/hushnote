@@ -10,6 +10,7 @@ use crate::config::Summaries;
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -255,7 +256,7 @@ impl Summaries {
             Summaries::Local => "",
             Summaries::Claude => "Install Claude Code and sign in: npm i -g @anthropic-ai/claude-code, then run claude once.",
             Summaries::Codex => "Install Codex and sign in: npm i -g @openai/codex, then codex login.",
-            Summaries::OpenCode => "Install OpenCode: npm i -g opencode-ai (or curl -fsSL https://opencode.ai/install | bash).",
+            Summaries::OpenCode => "Install OpenCode: npm i -g @opencode/cli (or curl -fsSL https://opencode.ai/v2/install | bash).",
         }
     }
 }
@@ -287,6 +288,65 @@ fn parts(text: &str, size: usize) -> Vec<String> {
         last.push('\n');
     }
     out
+}
+
+/// How to call OpenCode so that a summary loads none of the person's configuration, plugins or
+/// instructions, reads none of their files and stays out of their session history.
+///
+/// Version 2 dropped `--pure`, and answers through the person's background service if it is
+/// running; `--standalone` starts a private one. Version 1, still what `opencode-ai` installs
+/// from npm, rejects that flag and only leaves the configuration aside by its folder.
+fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &Path) {
+    let old = version.trim_start_matches(|c: char| !c.is_ascii_digit()).starts_with("1.");
+    // Without a model it is OpenCode's own, as the app says, whatever else is set up.
+    let provider = model.split('/').next().filter(|p| !p.is_empty()).unwrap_or("opencode");
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("OPENCODE_") && (model.is_empty() || name != "OPENCODE_API_KEY") {
+            cmd.env_remove(&*name);
+        }
+    }
+    cmd.arg("run");
+    if old {
+        cmd.env("XDG_CONFIG_HOME", config_dir);
+        cmd.env("OPENCODE_PURE", "1").env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1");
+        if model.is_empty() {
+            // Signed out, only the free models are left.
+            cmd.env("OPENCODE_AUTH_CONTENT", "{}");
+        }
+    } else {
+        cmd.arg("--standalone").env("OPENCODE_CONFIG_DIR", config_dir);
+    }
+    // The database holds the sessions, and in version 2 the accounts too: those can't be used
+    // without also saving the transcript there.
+    cmd.env("OPENCODE_DB", ":memory:");
+    for off in ["OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_AUTOUPDATE"] {
+        cmd.env(off, "1");
+    }
+    // `run` turns down whatever would "ask". The free models refuse a request that doesn't offer
+    // these two tools, so they are offered and never allowed (anomalyco/opencode#51241).
+    let config = serde_json::json!({
+        "permission": {"*": "deny", "bash": "ask", "read": "ask"},
+        "enabled_providers": [provider],
+        "share": "disabled",
+        "snapshot": false,
+        "autoupdate": false,
+    });
+    cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+    // With a title of its own, OpenCode doesn't send the text again to ask for one.
+    cmd.args(["--title", "Hushnote", "--format", "json"]);
+    if !model.is_empty() {
+        cmd.args(["-m", model]);
+    }
+    cmd.arg("Follow the instructions below. Answer with the text only; don't use tools.");
+}
+
+/// Why `opencode run --format json` failed, from its last `error` event.
+fn opencode_error(stdout: &str) -> Option<String> {
+    let events = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    let event = events.filter(|j| j["type"] == "error").last()?;
+    let error = &event["error"];
+    error["message"].as_str().or(error["data"]["message"].as_str()).map(str::to_string)
 }
 
 /// The answer in `opencode run --format json`: the text of its `text` events.
@@ -438,6 +498,12 @@ impl Llm {
         let name = self.provider.label();
         let binary = self.provider.binary().unwrap_or_default();
         let exe = find_binary(binary).ok_or_else(|| format!("{name} isn't installed. {}", self.provider.install_hint()))?;
+        self.run_exe(&exe, system, user)
+    }
+
+    fn run_exe(&self, exe: &Path, system: &str, user: &str) -> Result<String, String> {
+        let name = self.provider.label();
+        let binary = self.provider.binary().unwrap_or_default();
         let dir = std::env::temp_dir().join(format!("hushnote-{binary}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let answer_file = dir.join("answer.md");
@@ -465,11 +531,11 @@ impl Llm {
                 format!("{system}\n\n{user}")
             }
             Summaries::OpenCode => {
-                cmd.args(["run", "--pure", "--format", "json"]);
-                if !model.is_empty() {
-                    cmd.args(["-m", model]);
-                }
-                cmd.arg("Follow the instructions below. Answer with the text only; don't use tools.");
+                let version = Command::new(exe).arg("--version").stdin(Stdio::null()).output();
+                let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                let config_dir = dir.join("config");
+                std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
+                opencode_command(&mut cmd, &version, model, &config_dir);
                 format!("{system}\n\n{user}")
             }
             Summaries::Local => unreachable!(),
@@ -494,6 +560,9 @@ impl Llm {
         let answer = answer.trim().to_string();
         if !out.status.success() || answer.is_empty() {
             let err = String::from_utf8_lossy(&out.stderr);
+            if let Some(told) = opencode_error(&stdout).filter(|_| self.provider == Summaries::OpenCode) {
+                return Err(format!("{name} couldn't write the summary: {told}"));
+            }
             let last = err.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
             return Err(format!("{name} couldn't write the summary: {last}"));
         }
@@ -1028,6 +1097,56 @@ mod tests {
         let text = serde_json::json!({"type": "text", "part": {"type": "text", "text": "## Decisions\n- Ship it"}});
         let out = format!("{{\"type\":\"step_start\",\"part\":{{}}}}\n{text}\n{{\"type\":\"step_finish\"}}");
         assert_eq!(opencode_text(&out), "## Decisions\n- Ship it");
+    }
+
+    /// Runs `src/testdata/opencode`, which takes the flags of each version, and returns the
+    /// answer and what it was given: its variables, its arguments and its input.
+    fn fake_opencode(version: &str, model: &str) -> (Result<String, String>, String) {
+        let home = std::env::temp_dir().join(format!("hushnote-test-opencode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let exe = home.join("opencode");
+        std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/opencode"), &exe).unwrap();
+        std::fs::write(home.join("version"), version).unwrap();
+        let llm = Llm { provider: Summaries::OpenCode, cli_model: model.into(), ..local(String::new()) };
+        let answer = llm.run_exe(&exe, "SYSTEM", "You: we ship it");
+        let seen = std::fs::read_to_string(home.join("seen")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&home);
+        (answer, seen)
+    }
+
+    // One test, because every call from this process shares a temporary folder.
+    #[test]
+    fn opencode_answers_without_the_persons_setup() {
+        for version in ["opencode v2.5.1", "1.19.6"] {
+            let (answer, seen) = fake_opencode(version, "");
+            assert_eq!(answer.as_deref(), Ok("## Decisions\n- Ship it"), "{version}");
+            assert!(seen.contains("SYSTEM\n\nYou: we ship it"), "{seen}");
+            // Nothing in their history, and none of their configuration.
+            assert!(seen.contains("OPENCODE_DB=:memory:\n"), "{seen}");
+            let old = version.starts_with('1');
+            let folder = if old { "XDG_CONFIG_HOME=" } else { "OPENCODE_CONFIG_DIR=" };
+            assert!(seen.contains(&format!("{folder}{}", std::env::temp_dir().join("hushnote-opencode-").display())), "{seen}");
+            assert_eq!(seen.contains("OPENCODE_PURE=1\n"), old, "{seen}");
+            // Only OpenCode's own models, and no tool allowed.
+            assert!(seen.contains(r#""enabled_providers":["opencode"]"#), "{seen}");
+            assert!(seen.contains(r#""permission":{"*":"deny","bash":"ask","read":"ask"}"#), "{seen}");
+            assert!(!seen.contains(" --auto"), "{seen}");
+
+            let (_, seen) = fake_opencode(version, "anthropic/some-model");
+            assert!(seen.contains(r#""enabled_providers":["anthropic"]"#) && seen.contains("-m anthropic/some-model"), "{seen}");
+        }
+        let (answer, _) = fake_opencode("opencode v2.5.1", "opencode/none-left");
+        assert_eq!(answer, Err("OpenCode couldn't write the summary: Free usage limit reached.".into()));
+    }
+
+    #[test]
+    fn opencode_errors_are_read_in_both_versions() {
+        let two = r#"{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: a/b"}}"#;
+        let one = r#"{"type":"error","error":{"name":"UnknownError","data":{"message":"Unexpected server error."}}}"#;
+        assert_eq!(opencode_error(two).as_deref(), Some("Model unavailable: a/b"));
+        assert_eq!(opencode_error(one).as_deref(), Some("Unexpected server error."));
+        assert_eq!(opencode_error("not json"), None);
     }
 
     /// Writes a real summary through each installed CLI (`HUSHNOTE_CLI=claude,codex,opencode`).
