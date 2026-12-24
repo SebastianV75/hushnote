@@ -174,6 +174,9 @@ cd hushnote
 scripts/install.sh
 ```
 
+To update it, run `git pull` and then `scripts/install.sh` again: it always builds and installs the
+version in the folder.
+
 <br>
 
 ## Roadmap

@@ -3,7 +3,7 @@
 # (Walker on Omarchy, or any launcher that reads ~/.local/share/applications).
 #
 # From the release tarball:   ./install.sh
-# From the repository:        scripts/install.sh   (builds it first if needed)
+# From the repository:        scripts/install.sh   (builds what is in the folder first)
 # Remove the app:             ./install.sh --uninstall
 # Remove everything:          ./install.sh --uninstall --purge   (see docs/install.md)
 #
@@ -101,11 +101,22 @@ if [[ -x "$here/hushnote" ]]; then
     logo="$here/hushnote.png"
 else
     root="$(cd "$here/.." && pwd)"
-    if [[ ! -x "$root/target/release/hushnote" ]]; then
-        echo "Building Hushnote (first time takes a few minutes)…"
-        (cd "$root" && cargo build --release)
+    # Always through Cargo, which does nothing when the last build is up to date: a binary that is
+    # already there may be from before a `git pull`. The folder goes into the build's identity
+    # because clones can share a target folder, and Cargo would take another one's build for this.
+    echo "Building Hushnote (the first time takes several minutes)…"
+    if ! build=$(cd "$root" && cargo rustc --release --locked --bin hushnote \
+        --message-format=json-render-diagnostics -- -C "metadata=$root"); then
+        echo "The build failed: nothing was installed." >&2
+        exit 1
     fi
-    binary="$root/target/release/hushnote"
+    # Cargo says where it left the binary, which depends on the person's Cargo settings. The path
+    # comes as a JSON string, with \" and \\ for quotes and backslashes.
+    binary=$(sed -nE 's/.*"executable":"(([^"\\]|\\.)*)".*/\1/p' <<< "$build" | tail -n 1 | sed -E 's/\\(["\\])/\1/g')
+    if [[ ! -x "$binary" ]]; then
+        echo "Cargo finished but didn't say where the binary is: nothing was installed." >&2
+        exit 1
+    fi
     logo="$root/assets/logo.png"
 fi
 
