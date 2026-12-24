@@ -1342,30 +1342,37 @@ mod tests {
     }
 
     #[test]
-    fn two_calls_at_once_keep_their_own_answers() {
-        let home = std::env::temp_dir().join(format!("hushnote-test-codex-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let exe = home.join("codex");
-        std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/codex"), &exe).unwrap();
-        let llm = Llm { provider: Summaries::Codex, ..local(String::new()) };
-        let ask = |what: &str| llm.run_exe(&exe, "SYSTEM", what);
+    fn two_calls_at_once_do_not_share_a_folder() {
+        for (provider, binary) in [(Summaries::Codex, "codex"), (Summaries::OpenCode, "opencode")] {
+            let home = std::env::temp_dir().join(format!("hushnote-test-two-{binary}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let exe = home.join(binary);
+            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/two-calls"), &exe).unwrap();
+            let llm = Llm { provider, ..local(String::new()) };
+            let ask = |what: &str| llm.run_exe(&exe, "SYSTEM", what);
 
-        let (summary, question) = std::thread::scope(|s| {
-            let summary = s.spawn(|| ask("summary, together"));
-            let question = ask("question, together");
-            (summary.join().unwrap(), question)
-        });
-        assert_eq!(summary.as_deref(), Ok("answer to: summary, together"));
-        assert_eq!(question.as_deref(), Ok("answer to: question, together"));
-        assert_eq!(ask("fail"), Err("Codex couldn't write the summary: not signed in".into()));
+            // The question starts and ends while the summary already answered but is still open.
+            let (summary, question) = std::thread::scope(|s| {
+                let summary = s.spawn(|| ask("summary"));
+                while !home.join("answered").exists() && !summary.is_finished() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let question = ask("question");
+                std::fs::write(home.join("asked"), "").unwrap();
+                (summary.join().unwrap(), question)
+            });
+            assert_eq!(question.as_deref(), Ok("answer to question"), "{binary}");
+            assert_eq!(summary.as_deref(), Ok("answer to summary"), "{binary}");
+            assert!(ask("fail").is_err_and(|e| e.ends_with("not signed in")), "{binary}");
 
-        // Each had a private folder, and none is left.
-        let folders = std::fs::read_to_string(home.join("folders")).unwrap();
-        let folders: Vec<&str> = folders.lines().map(|l| l.strip_prefix("700 ").unwrap_or_else(|| panic!("not private: {l}"))).collect();
-        assert_eq!(folders.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{folders:?}");
-        assert!(!folders.iter().any(|f| Path::new(f).exists()), "{folders:?}");
-        let _ = std::fs::remove_dir_all(&home);
+            // Each had a private folder, and none is left.
+            let folders = std::fs::read_to_string(home.join("folders")).unwrap();
+            let folders: Vec<&str> = folders.lines().map(|l| l.strip_prefix("700 ").unwrap_or_else(|| panic!("not private: {l}"))).collect();
+            assert_eq!(folders.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{folders:?}");
+            assert!(!folders.iter().any(|f| Path::new(f).exists()), "{folders:?}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     #[test]
