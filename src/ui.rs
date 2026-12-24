@@ -1075,6 +1075,14 @@ impl Ui {
         }
     }
 
+    fn llm_for(&self, mode: Mode) -> Llm {
+        let mut config = self.config.clone();
+        if self.demo {
+            config.saved = None; // so that it doesn't look at the person's file
+        }
+        Llm::from_config(&config).with_mode(mode)
+    }
+
     fn summarize(&mut self) {
         let Some(i) = self.selected else { return };
         if self.summarizing.is_some() || !self.may_send(Then::Summarize) {
@@ -1083,7 +1091,7 @@ impl Ui {
         let m = &self.meetings[i];
         self.waiting.remove(&m.file);
         let (file, notes, lines) = (m.file.clone(), self.notes.text.clone(), m.lines.clone());
-        let llm = Llm::from_config(&self.config).with_mode(m.mode);
+        let llm = self.llm_for(m.mode);
         let by = llm.by();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.summary_draft.clear();
@@ -1127,7 +1135,7 @@ impl Ui {
             return; // the question stays in the box
         }
         let m = &self.meetings[i];
-        let llm = Llm::from_config(&self.config).with_mode(m.mode);
+        let llm = self.llm_for(m.mode);
         let history = m.questions.clone();
         let budget = llm.ask_budget(&history, &question);
         let (scope, context) = match self.ask_subject().filter(|_| self.ask_all) {
@@ -1189,7 +1197,7 @@ impl Ui {
         }
         let m = &self.meetings[i];
         let (file, summary, notes, lines) = (m.file.clone(), m.summary.clone(), self.notes.text.clone(), m.lines.clone());
-        let llm = Llm::from_config(&self.config).with_mode(m.mode);
+        let llm = self.llm_for(m.mode);
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.reviewing = Some(file.clone());
         self.reset_review();
@@ -4546,6 +4554,137 @@ mod tests {
             assert_eq!(saved.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["said before", "the last words"]);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Taken out of the settings file while something is being written: the next request is not
+    /// sent. A child, because PATH and the settings file belong to the whole process.
+    fn stopping(test: &str, body: impl Fn(&Path)) {
+        use std::os::unix::fs::PermissionsExt;
+        const DIR: &str = "HUSHNOTE_TEST_STOPPING_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("hushnote-test-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            // Each call leaves the file as `next.json` says, if there is one.
+            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\necho '- from claude'\n";
+            std::fs::write(dir.join("bin/claude"), script).unwrap();
+            std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&format!("ui::tests::{test}"), "--exact"])
+                .env(DIR, &dir)
+                .env("HUSHNOTE_TEST_CONFIG", dir.join("config.json"))
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        body(&dir);
+    }
+
+    fn calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().count()
+    }
+
+    fn claude_and(accepted: &[&str]) -> String {
+        serde_json::json!({ "summaries": "claude", "accepted_destinations": accepted }).to_string()
+    }
+
+    fn long_session(tag: &str) -> (Ui, PathBuf) {
+        let (mut ui, notes) = ui_with_session(tag);
+        ui.meetings[0].summary = "- the old one".into();
+        ui.meetings[0].lines = vec![Line { speaker: Speaker::Me, t_ms: 0, text: "word ".repeat(1_000) }; 6];
+        ui.save(0);
+        (ui, notes)
+    }
+
+    /// Writes the summary and its title.
+    fn write_summary(ui: &mut Ui) {
+        ui.summarize();
+        assert!(ui.summarizing.is_some() && ui.question.is_none(), "it was accepted when it started");
+        let started = Instant::now();
+        // The thread drops its `wake` when it is done with the title too.
+        while Arc::strong_count(&ui.wake) > 1 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ui.drain();
+    }
+
+    #[test]
+    fn a_permission_taken_out_stops_a_summary_in_parts() {
+        stopping("a_permission_taken_out_stops_a_summary_in_parts", |dir| {
+            let path = dir.join("config.json");
+            let cloud = |url: &str, accepted: &[&str]| serde_json::json!({ "llm_url": url, "llm_model": "x:cloud", "accepted_destinations": accepted }).to_string();
+            let got = Arc::new(AtomicU64::new(0));
+            let (seen, file, without) = (got.clone(), path.clone(), cloud("http://127.0.0.1:9/v1", &[]));
+            let answer = llm::tests::stream("data: {\"choices\":[{\"delta\":{\"content\":\"- new\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+            let url = llm::tests::serve_and(vec![answer; 20], move |n| {
+                seen.store(n as u64, Ordering::SeqCst);
+                std::fs::write(&file, &without).unwrap();
+            });
+            std::fs::write(&path, cloud(&url, &["ollama-cloud"])).unwrap();
+            let (mut ui, notes) = long_session("stop-parts");
+            write_summary(&mut ui);
+            assert_eq!(got.load(Ordering::SeqCst), 1, "parts sent");
+            assert_eq!(ui.status, Some(("Stopped. You no longer allow sending your text to Ollama's servers.".into(), true)));
+            let saved = Meeting::load(&ui.meetings[0].file).unwrap();
+            assert_eq!((saved.summary.as_str(), saved.lines.len()), ("- the old one", 6), "what was there stays");
+            ui.summarize();
+            assert!(ui.question.is_some(), "the next time it asks");
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn a_permission_taken_out_stops_the_title() {
+        stopping("a_permission_taken_out_stops_the_title", |dir| {
+            std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
+            let (mut ui, notes) = long_session("stop-title");
+            std::fs::write(dir.join("next.json"), claude_and(&[])).unwrap();
+            write_summary(&mut ui);
+            assert_eq!(calls(dir), 1, "no title was asked for");
+            assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().summary, "- from claude", "the summary was whole");
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    /// `hushnote transcribe --summarize` reads the settings before it transcribes.
+    #[test]
+    fn a_permission_taken_out_stops_the_command_line() {
+        stopping("a_permission_taken_out_stops_the_command_line", |dir| {
+            std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
+            let config = Config::load().0;
+            std::fs::write(dir.join("config.json"), claude_and(&[])).unwrap();
+            let result = Llm::from_config(&config).summarize("notes", &[], |_| {});
+            assert_eq!((result, calls(dir)), (Err("Stopped. You no longer allow sending your text to Anthropic.".into()), 0));
+        });
+    }
+
+    /// The file is damaged, so what is accepted in the app can't be saved: it still counts, also
+    /// once the file is good again. When it gets to the file, it can be taken out like the rest.
+    #[test]
+    fn a_permission_that_could_not_be_saved_still_counts() {
+        stopping("a_permission_that_could_not_be_saved_still_counts", |dir| {
+            let path = dir.join("config.json");
+            std::fs::write(&path, claude_and(&[])).unwrap();
+            let (mut ui, notes) = long_session("stop-unsaved");
+            std::fs::write(&path, "{").unwrap();
+            ui.summarize();
+            ui.question.take().unwrap().to.accept(&mut ui.config.accepted_destinations);
+            assert!(!ui.save_config());
+            write_summary(&mut ui);
+            assert_eq!(calls(dir), 2, "the summary and its title");
+            std::fs::write(&path, claude_and(&[])).unwrap();
+            write_summary(&mut ui);
+            assert_eq!(calls(dir), 4);
+            assert!(ui.save_config());
+            std::fs::write(dir.join("next.json"), claude_and(&[])).unwrap();
+            write_summary(&mut ui);
+            assert_eq!(calls(dir), 5);
+            let _ = std::fs::remove_dir_all(&notes);
+        });
     }
 
     /// Runs itself again as a child whose `claude`, `codex` and `opencode` only write down that

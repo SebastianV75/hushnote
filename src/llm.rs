@@ -7,10 +7,11 @@
 //! Ollama uses a short context by default, so with it a long meeting is summarized in parts and
 //! the partial summaries are then merged. The hosted models take a whole meeting at once.
 
-use crate::config::Summaries;
+use crate::config::{Config, Summaries};
 use crate::destination::Destination;
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -175,12 +176,13 @@ pub struct Llm {
     pub language: String,
     /// Whether the notes are for a meeting or a class.
     pub mode: Mode,
-    /// Where the person agreed to send the text.
-    pub accepted: Vec<String>,
+    /// The settings it started with, for the accepted destinations: the person can take one out of
+    /// the file while this works, so they are looked up again before each request.
+    pub config: RefCell<Config>,
 }
 
 impl Llm {
-    pub fn from_config(c: &crate::config::Config) -> Llm {
+    pub fn from_config(c: &Config) -> Llm {
         Llm {
             provider: c.summaries,
             url: c.llm_url.clone(),
@@ -188,7 +190,7 @@ impl Llm {
             cli_model: c.summary_cli_model.clone(),
             language: c.language.clone(),
             mode: Mode::Meeting,
-            accepted: c.accepted_destinations.clone(),
+            config: RefCell::new(c.clone()),
         }
     }
 
@@ -589,7 +591,16 @@ impl Llm {
     /// Everything that is sent goes through here, so this is where it is checked.
     fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
         let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
-        if !to.accepted(&self.accepted) {
+        let (before, now) = {
+            let mut config = self.config.borrow_mut();
+            let before = to.accepted(&config.accepted_destinations);
+            config.drop_revoked();
+            (before, to.accepted(&config.accepted_destinations))
+        };
+        if before && !now {
+            return Err(format!("Stopped. You no longer allow sending your text to {}.", to.name()));
+        }
+        if !now {
             return Err(format!("Nothing was sent: you haven't accepted sending your text to {}. Hushnote asks when you write a summary in the app.", to.name()));
         }
         if self.provider != Summaries::Local {
@@ -1108,7 +1119,7 @@ pub fn parse_review(text: &str) -> Vec<Card> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn delta(text: &str) -> String {
@@ -1135,15 +1146,20 @@ mod tests {
     }
 
     fn local(url: String) -> Llm {
-        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, accepted: Vec::new() }
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default() }
     }
 
     /// A server that gives each of `responses` to one request.
     fn serve(responses: Vec<String>) -> String {
+        serve_and(responses, |_| {})
+    }
+
+    /// The same, running `got` with the number of each request before it is answered.
+    pub fn serve_and(responses: Vec<String>, got: impl Fn(usize) + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for response in responses {
+            for (n, response) in responses.into_iter().enumerate() {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = BufReader::new(socket.try_clone().unwrap());
                 let (mut line, mut length) = (String::new(), 0);
@@ -1154,13 +1170,14 @@ mod tests {
                     line.clear();
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
+                got(n + 1);
                 socket.write_all(response.as_bytes()).unwrap();
             }
         });
         url
     }
 
-    fn stream(body: String) -> String {
+    pub fn stream(body: String) -> String {
         format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
     }
 
@@ -1174,7 +1191,7 @@ mod tests {
         }
         assert!(llm.review("summary", "notes", &[]).is_err());
         // The server answers once: what was refused never got to it.
-        llm.accepted = vec!["ollama-cloud".into()];
+        llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
         assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
     }
 
@@ -1359,7 +1376,7 @@ mod tests {
         ];
         let wanted = std::env::var("HUSHNOTE_CLI").unwrap_or_else(|_| "claude,codex,opencode".into());
         for provider in Summaries::ALL.into_iter().filter(|p| wanted.contains(&p.label().to_lowercase())) {
-            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, accepted: ["claude", "codex", "opencode"].map(String::from).into() };
+            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }) };
             let start = std::time::Instant::now();
             let summary = llm.summarize("", &lines, |_| {}).unwrap_or_else(|e| panic!("{e}"));
             let title = llm.title(&summary).unwrap();
@@ -1534,7 +1551,7 @@ mod tests {
         let h = history_text(&turns);
         assert!(!h.contains("question 3") && h.contains("question 4") && h.contains("question 9"));
         assert!(used(&h) < HISTORY_TURNS * (HISTORY_ANSWER_CHARS + 60));
-        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, accepted: Vec::new() };
+        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default() };
         assert!(local.ask_budget(&turns, "q") < LOCAL_ASK_CHARS - used(&h));
         assert!(ask_system("es").contains("Spanish") || ask_system("es").contains("español") || ask_system("es").contains("wasn't"));
     }

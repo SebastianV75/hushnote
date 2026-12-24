@@ -127,7 +127,9 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   alone; only "Start over" replaces it, after keeping a copy, `config (damaged).json`. The file can
   also be edited by hand with the app open: a save writes only what changed in the app over what the
   file says then. Edits are used the next time the app opens, except a destination taken out of
-  `accepted_destinations`, which is asked about right away: sending can't be undone. If both changed
+  `accepted_destinations`, which stops counting right away: `Llm::answer` looks at the file before each
+  request, so a summary in parts, its title or `transcribe --summarize` stop there, and the next
+  time it asks. Sending can't be undone. If both changed
   the same setting the app's change stays, but not for `speech_model`, which the app changes by
   itself to follow the language.
 

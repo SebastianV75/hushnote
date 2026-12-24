@@ -180,8 +180,8 @@ impl Config {
         let (Some(saved), Ok(file)) = (&mut self.saved, read(path)) else { return };
         let file = file.map(|f| f.accepted_destinations).unwrap_or_default();
         self.accepted_destinations.retain(|d| !saved.accepted_destinations.contains(d) || file.contains(d));
-        // So that accepting it again counts as new.
-        saved.accepted_destinations.retain(|d| file.contains(d));
+        // So that accepting it again counts as new, and one that got to the file later can be taken out.
+        saved.accepted_destinations = self.accepted_destinations.iter().filter(|d| file.contains(d)).cloned().collect();
     }
 
     /// Writes the settings over a file that could not be read when the app opened. It is kept in
