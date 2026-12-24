@@ -1398,7 +1398,7 @@ impl Ui {
         match self.config.save() {
             Ok(()) => true,
             Err(e) => {
-                self.warn(format!("Could not save the settings: {e}"));
+                self.warn(format!("Settings not saved. {e}"));
                 false
             }
         }
@@ -1416,7 +1416,7 @@ impl Ui {
                     self.warn(damaged_copy(&copy));
                 }
             }
-            Err(e) => self.warn(format!("Could not save the settings: {e}")),
+            Err(e) => self.warn(format!("Settings not saved. {e}")),
         }
     }
 

@@ -133,7 +133,7 @@ impl Config {
     fn save_to(&mut self, path: &Path) -> Result<(), String> {
         let merged = match read(path) {
             Ok(file) => self.over(file)?,
-            Err(e) => return Err(format!("config.json can't be read ({e})")),
+            Err(e) => return Err(format!("config.json: {e}")),
         };
         merged.write_to(path)?;
         self.accepted_destinations = merged.accepted_destinations;
@@ -456,7 +456,7 @@ mod tests {
         let (mut c, _) = Config::load_from(&path);
         std::fs::write(&path, "{ \"notes_dir\": \"/new\", }").unwrap();
         c.check_updates = false;
-        assert_eq!(c.save_to(&path).unwrap_err(), "config.json can't be read (trailing comma at line 1 column 24)");
+        assert_eq!(c.save_to(&path).unwrap_err(), "config.json: trailing comma at line 1 column 24");
         assert_eq!(std::fs::read(&path).unwrap(), b"{ \"notes_dir\": \"/new\", }");
         std::fs::write(&path, "{ \"notes_dir\": \"/new\" }").unwrap();
         c.language = "en".into();
