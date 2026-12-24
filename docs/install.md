@@ -14,8 +14,10 @@ cd hushnote-0.3.1-linux-x86_64 && ./install.sh
 Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`. On first run,
 download the speech model from Home › Set up.
 
-From a clone of the repository, `scripts/install.sh` does the same and builds the app first if
-needed.
+From a clone of the repository, `scripts/install.sh` does the same with the code in the folder. It
+always runs `cargo build --release --locked` first, which takes several minutes the first time and
+little when nothing changed. It installs the binary from wherever Cargo leaves it, so
+`build.target-dir` and `CARGO_TARGET_DIR` work. If the build fails, nothing is installed.
 
 ## Update
 
@@ -24,7 +26,8 @@ Home › Updates). When
 there is one, the sidebar shows **Update**: it downloads the release, checks its sha256, and replaces `~/.local/bin/hushnote`; press **Restart** to run it. It
 waits while you record or a summary is being written. A copy that isn't installed (a build in
 `target/`, or a folder you can't write to) shows a link to the releases page instead. You can
-always update by hand by running the new release's `install.sh`.
+always update by hand by running the new release's `install.sh`, or, in a clone, `git pull` and then
+`scripts/install.sh`.
 
 ## What gets installed, and where
 
