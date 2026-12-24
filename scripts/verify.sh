@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Checks a change to Hushnote the way a person would use it, without touching their notes.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRATCH_ROOT="${HOME:?}/.cache/agent-scratch"
+# One evidence folder per task, so parallel checkouts don't overwrite or delete each other's.
+TASK="${VERIFY_TASK:-$(basename "$ROOT")}"
+EVIDENCE="${SCRATCH_ROOT}/hushnote-verify-${TASK}"
+PERSON="$EVIDENCE/home"
+SESSION="$PERSON/notes/2026-01-15 0900 Budget call.md"
+
+usage() {
+  cat <<'EOF'
+verify.sh - Verification helper for Hushnote
+
+Usage:
+  scripts/verify.sh <command> [options]
+
+Commands:
+  doctor                Check required tools and repo files
+  app                   Build, then search, edit and save a session in a throwaway home
+  scenes [NAME...]      Build, then take a picture of each scene (all of them by default)
+  run ARGS...           Run the binary that "app" or "scenes" built, in the throwaway home
+  clean [--dry-run]     Remove this task's evidence folder; --dry-run lists all of them
+
+The evidence goes to ~/.cache/agent-scratch/hushnote-verify-<task>/. <task> is VERIFY_TASK,
+or the name of this checkout's folder.
+EOF
+}
+
+die() {
+  printf 'status: failed: %s\n' "$1" >&2
+  exit 1
+}
+
+cmd_doctor() {
+  local ok=1 bin path
+  cd "$ROOT"
+  for bin in rustc cargo cmake python3; do
+    if command -v "$bin" >/dev/null 2>&1; then
+      printf 'ok: %s (%s)\n' "$bin" "$("$bin" --version 2>&1 | head -n1)"
+    else
+      printf 'missing: %s\n' "$bin" >&2
+      ok=0
+    fi
+  done
+  for path in Cargo.toml src/ui.rs scripts/ci.sh; do
+    if [[ -f "$path" ]]; then
+      printf 'ok: %s\n' "$path"
+    else
+      printf 'missing: %s\n' "$path" >&2
+      ok=0
+    fi
+  done
+  # Only needed for real audio and summaries, which no command here checks.
+  if compgen -G "${XDG_DATA_HOME:-$HOME/.local/share}/hushnote/models/*.gguf" >/dev/null; then
+    printf 'ok: speech model\n'
+  else
+    printf 'warning: no speech model; real transcription can not be checked here\n'
+  fi
+  command -v ollama >/dev/null 2>&1 || printf 'warning: no ollama; local summaries can not be checked here\n'
+  [[ "$ok" -eq 1 ]] || die "see above"
+  printf 'status: ok\n'
+}
+
+# Builds this checkout and keeps a copy of the binary in the evidence folder. Cargo's target
+# folder may be shared between checkouts (build.target-dir), so target/debug/hushnote may not
+# exist here, or may be another branch's by the time it runs.
+build() {
+  mkdir -p "$EVIDENCE/bin"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${SCRATCH_ROOT}/heavy-build.lock"
+    flock -n 9 || { printf 'waiting for another heavy build...\n'; flock 9; }
+  fi
+  # In a shared target folder, another checkout's newer build would pass for this one's.
+  touch "$ROOT/src/main.rs"
+  (cd "$ROOT" && cargo build --locked -j4 --message-format=json-render-diagnostics) >"$EVIDENCE/build.json" || die "cargo build failed"
+  local built
+  built=$(python3 - "$EVIDENCE/build.json" <<'PY'
+import json, sys
+for line in open(sys.argv[1]):
+    if line.startswith("{"):
+        m = json.loads(line)
+        if m["reason"] == "compiler-artifact" and m["target"]["name"] == "hushnote" and m.get("executable"):
+            print(m["executable"])
+PY
+  )
+  [[ -x "$built" ]] || die "cargo reported no hushnote binary"
+  cp -f "$built" "$EVIDENCE/bin/hushnote"
+  exec 9>&-
+  printf 'binary: %s (copy of %s)\n' "$EVIDENCE/bin/hushnote" "$built"
+}
+
+# A home with one session. No update check, and a summary server that isn't there.
+fresh_home() {
+  rm -rf -- "${EVIDENCE:?}/home"
+  mkdir -p "$PERSON/notes" "$PERSON/.config/hushnote"
+  printf '{"notes_dir":"%s","check_updates":false,"llm_url":"http://127.0.0.1:9/v1"}\n' "$PERSON/notes" \
+    >"$PERSON/.config/hushnote/config.json"
+  cat >"$SESSION" <<'EOF'
+---
+title: "Budget call"
+date: 2026-01-15 09:00
+duration: 05:00
+---
+
+# Budget call
+
+<!-- hushnote:notes -->
+## My notes
+
+Ask about the invoice
+
+<!-- hushnote:summary -->
+## Key points
+
+- The budget is approved
+
+## Action items
+
+- [ ] Ana sends the invoice · Friday
+
+<!-- hushnote:transcript -->
+## Transcript
+
+- **[00:05] You:** hello there
+- **[01:05] Them:** the zanahoria budget first
+EOF
+}
+
+# Runs the built binary as somebody else: none of the person's settings, notes or variables.
+hushnote() {
+  env -i PATH=/usr/bin:/bin HOME="$PERSON" XDG_CONFIG_HOME="$PERSON/.config" \
+    XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
+}
+
+# drive NAME SECONDS [SCRIPT] : plays the script (JSON) and saves NAME.png and NAME.json.
+drive() {
+  local out="$EVIDENCE/app/$1"
+  printf '%s\n' "${3:-[]}" >"$out.script.json"
+  hushnote --script "$out.script.json" --at "$2" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
+    die "the app failed, see $out.log"
+  [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $1, see $out.log"
+}
+
+# shows NAME KEY [TEXT] : the window has the element, and its text or label contains TEXT.
+shows() {
+  python3 - "$EVIDENCE/app/$1.json" "$2" "${3:-}" <<'PY' || die "$1: '$2' is missing or doesn't say '${3:-}'"
+import json, sys
+path, key, want = sys.argv[1:]
+found = [e for e in json.load(open(path))["elements"] if e.get("key") == key]
+sys.exit(not any(want in (e.get("label") or "") + (e.get("text") or "") for e in found))
+PY
+  printf 'ok: %s shows %s %s\n' "$1" "$2" "${3:-}"
+}
+
+saved() {
+  grep -qF -- "$1" "$SESSION" || die "the session file doesn't have: $1"
+  printf 'ok: saved "%s"\n' "$1"
+}
+
+# refuses CODE TEXT ARGS... : checks the exit code and that it says TEXT.
+refuses() {
+  local code=$1 text=$2 said got=0
+  shift 2
+  said=$(hushnote "$@" 2>&1) || got=$?
+  [[ "$got" -eq "$code" ]] || die "hushnote $* exited $got, expected $code"
+  [[ "$said" == *"$text"* ]] || die "hushnote $* did not say: $text"
+  printf 'ok: hushnote %s: exit %d, "%s"\n' "$1" "$got" "$text"
+}
+
+app_flow() {
+  local find='{"t":0.3,"type":"click","key":"nav-search"},{"t":0.6,"type":"type","text":"zanahoria"}'
+  rm -rf -- "${EVIDENCE:?}/app"
+  mkdir -p "$EVIDENCE/app"
+  fresh_home
+
+  drive search 3 "[$find]"
+  shows search hit-0 "Budget call"
+
+  # Open the result, add to the notes, and tick the task in the summary.
+  drive edit 7 "[$find,
+    {\"t\":2,\"type\":\"key\",\"name\":\"Enter\"},
+    {\"t\":3,\"type\":\"click\",\"key\":\"notes-input\"},
+    {\"t\":3.3,\"type\":\"key\",\"name\":\"End\",\"cmd\":true},
+    {\"t\":3.5,\"type\":\"type\",\"text\":\" today\"},
+    {\"t\":5,\"type\":\"click\",\"key\":\"view-summary\"},
+    {\"t\":5.5,\"type\":\"click\",\"key\":\"task-6\"}]"
+  saved "Ask about the invoice today"
+  saved "- [x] Ana sends the invoice · Friday"
+  saved "the zanahoria budget first"
+
+  # Open it again: what was saved is what comes back.
+  drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
+  shows reopen notes-input "Ask about the invoice today"
+
+  printf '{broken\n' >"$PERSON/.config/hushnote/config.json"
+  drive damaged-config 1
+  shows damaged-config config-notice
+  [[ "$(cat "$PERSON/.config/hushnote/config.json")" == "{broken" ]] || die "the damaged settings were replaced"
+  printf 'ok: the damaged settings were left alone\n'
+  fresh_home
+
+  python3 - "$EVIDENCE/app/silence.wav" <<'PY'
+import sys, wave
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\0\0" * 16000)
+PY
+  refuses 2 "Missing the file" transcribe
+  refuses 1 "Speech model not found" transcribe "$EVIDENCE/app/silence.wav"
+}
+
+cmd_app() {
+  local start=$SECONDS
+  build
+  (app_flow) 2>&1 | tee "$EVIDENCE/app.log" || die "see $EVIDENCE/app.log"
+  printf 'status: ok\nevidence: %s\nduration: %ds\n' "$EVIDENCE" "$((SECONDS - start))"
+}
+
+cmd_scenes() {
+  local start=$SECONDS name size known all out="$EVIDENCE/scenes"
+  build
+  fresh_home
+  known=$(hushnote --list-scenes 2>/dev/null)
+  if [[ $# -eq 0 ]]; then
+    mapfile -t all <<<"$known"
+    set -- "${all[@]}"
+  fi
+  rm -rf -- "${EVIDENCE:?}/scenes"
+  mkdir -p "$out"
+  for name in "$@"; do
+    grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
+    # 860x560 is the smallest window (`min_size` in src/ui.rs).
+    for size in 1280x840 860x560; do
+      hushnote --scene "$name" --snap "$out/$name-$size.png" --size "$size" --scale 1 >"$out/$name.log" 2>&1 ||
+        die "scene $name failed, see $out/$name.log"
+      [[ -s "$out/$name-$size.png" ]] || die "no picture of $name, see $out/$name.log"
+    done
+    printf 'ok: %s\n' "$name"
+  done
+  printf 'status: ok\nevidence: %s\nduration: %ds\n' "$out" "$((SECONDS - start))"
+}
+
+cmd_run() {
+  [[ -x "$EVIDENCE/bin/hushnote" ]] || die 'no binary yet; run "scripts/verify.sh app" first'
+  [[ -d "$PERSON" ]] || fresh_home
+  hushnote "$@"
+}
+
+cmd_clean() {
+  local dry_run=0 dir found=0
+  case "${1:-}" in
+    "") ;;
+    --dry-run) dry_run=1 ;;
+    *) die "unknown option '$1'; use scripts/verify.sh clean [--dry-run]" ;;
+  esac
+  if [[ "$dry_run" -eq 1 ]]; then
+    for dir in "${SCRATCH_ROOT}"/hushnote-verify-*; do
+      [[ -d "$dir" ]] || continue
+      found=1
+      if [[ "$dir" == "$EVIDENCE" ]]; then
+        printf 'would-remove: %s\n' "$dir"
+      else
+        printf 'kept (another task): %s\n' "$dir"
+      fi
+    done
+  elif [[ -d "$EVIDENCE" ]]; then
+    found=1
+    rm -rf -- "${SCRATCH_ROOT:?}/hushnote-verify-${TASK:?}"
+    printf 'removed: %s\n' "$EVIDENCE"
+  fi
+  [[ "$found" -eq 1 ]] || printf 'nothing to remove\n'
+  printf 'status: ok\ndry_run: %d\n' "$dry_run"
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  app | scenes | run | clean)
+    [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] ||
+      die "the task name '$TASK' may only have letters, digits, '.', '_' and '-'; set VERIFY_TASK"
+    ;;
+esac
+
+case "$cmd" in
+  -h | --help | help | "") usage ;;
+  doctor) cmd_doctor ;;
+  app) cmd_app ;;
+  scenes) cmd_scenes "$@" ;;
+  run) cmd_run "$@" ;;
+  clean) cmd_clean "$@" ;;
+  *) die "unknown command '$cmd'; run scripts/verify.sh --help" ;;
+esac
