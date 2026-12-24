@@ -111,9 +111,9 @@ Hushnote has no server and no analytics. These are the connections it makes:
 | You open the app, at most once a day (it tries again next time if it fails), or press **Check now** | `api.github.com` | A question: is there a new version? To turn it off: Home › Updates › **Check automatically** |
 | You press **Update** | `github.com` and its download servers | Nothing of yours |
 | You download a speech model, or press **New session** without one (740 MB) | `huggingface.co` and its download servers | Nothing of yours |
-| You open the app | The local LLM: Ollama on your own computer | A question: which models are there? |
+| You open the app | The local LLM: Ollama on your own computer, or the computer in `llm_url` if you changed it | A question: which models are there? It doesn't wait for your permission |
 | You download the summary model (2.5 GB) | Ollama's library, through Ollama | Nothing of yours |
-| Summary, Review or Ask with **Local** (the default) | The local LLM: Ollama on your own computer | The text listed below |
+| Summary, Review or Ask with **Local** (the default) | The local LLM: Ollama on your own computer. If you changed `llm_url`, the computer it names, once you allow it | The text listed below |
 | Summary, Review or Ask with **Claude**, **Codex** or **OpenCode** | Anthropic, OpenAI or OpenCode, through that tool, which can make connections of its own | **The text listed below** |
 
 As with any connection, those sites see your IP address. **Your audio is never sent anywhere.**
@@ -133,16 +133,24 @@ OpenCode settings and plugins are not used, and the text is not saved in its his
 OpenCode versions would save it, so before 1.3.4 Hushnote sends nothing and asks you to update.
 
 If you set another model in `summary_cli_model`, in `~/.config/hushnote/config.json`, the text goes
-to that model's provider instead. A paid model needs its key in an environment variable that
-Hushnote can see, such as `ANTHROPIC_API_KEY`. OpenCode 1 also uses the account you signed in to
-with it; OpenCode 2 can't, because it keeps the accounts together with the history.
+to that model's provider instead, and Hushnote asks you again for each provider. A paid model needs
+its key in an environment variable that Hushnote can see, such as `ANTHROPIC_API_KEY`. OpenCode 1
+also uses the account you signed in to with it; OpenCode 2 can't, because it keeps the accounts
+together with the history.
 
-**The summary starts by itself when you stop recording**, with the service shown in the
-**Summary ·** button under your notes. That choice is remembered. If a conversation must stay in
+**Before the first time something goes to a service or to another computer, Hushnote asks you**
+and says who gets it. If you don't allow it, nothing is sent. The answer is remembered for each one
+(`accepted_destinations` in the settings file; take one out to be asked again).
+
+**The summary starts by itself when you stop recording**, with what the **Summary ·** button under
+your notes shows. Press it to see where the text goes with each option, and to change it. If you
+haven't allowed that place yet, the summary waits for your answer. If a conversation must stay in
 the room, check that it says **Summary · Local** before you press Stop.
 
-"Local" means the address in `llm_url`, in `~/.config/hushnote/config.json`. It is your own
-computer unless you change it by hand.
+"Local" is only this computer: the address in `llm_url`, in `~/.config/hushnote/config.json`, is
+`localhost`, `127.x.x.x` or `::1`. If you change it to another one, the app names that computer
+instead, and asks you before it sends anything there. Models that Ollama runs on its own servers
+(their name ends in `cloud`) are asked about too.
 
 <br>
 
