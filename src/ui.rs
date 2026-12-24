@@ -2809,7 +2809,7 @@ fn review_note(s: &Ui) -> Option<El> {
             .w_full()
             .gap(2.0)
             .center_y()
-            .child(text("Claude and Codex write better questions. They send your text online:").font(sans(13.0, 400.0)).color(P::dim()).shrink().min_w(0.0))
+            .child(text("Claude and Codex write better questions. They send your text online:").font(sans(13.0, 400.0)).color(P::dim()).wrap().shrink().min_w(0.0))
             .child(summaries_chip(s))
     })
 }
@@ -3625,7 +3625,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         .label("Who writes the summary")
         .focus_group()
         .modal(true, |s: &mut Ui| s.menu = None)
-        .w(270.0)
+        .w(290.0)
         .px(5.0)
         .py(5.0)
         .gap(1.0)
@@ -3655,7 +3655,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
                     .min_w(0.0)
                     .gap(1.0)
                     .child(text(name).font(sans(14.0, 500.0)).color(P::text()))
-                    .child(text(detail).font(sans(12.5, 400.0)).color(P::secondary()).truncate().min_w(0.0).w_full()),
+                    .child(text(detail).font(sans(12.5, 400.0)).color(P::secondary()).wrap().min_w(0.0).w_full()),
             );
         item = if let Some(n) = options.iter().position(|o| *o == p) {
             let near = |by: usize| format!("summaries-{}", options[(n + by) % options.len()].label().to_lowercase());
