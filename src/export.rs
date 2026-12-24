@@ -109,9 +109,9 @@ fn answer_block(answer: &str) -> String {
 /// The cards as a CSV that Anki imports directly (File > Import): `Front,Back`.
 ///
 /// Three header lines (`#separator:comma`, `#html:true`, `#columns:Front,Back`) and
-/// [`SESSION_CSV`], then one row per card with both fields in double quotes (inner quotes doubled). Since the file declares
-/// HTML, `&`, `<` and `>` are escaped and line breaks inside a field become `<br>`, so every
-/// card is exactly one line of the file.
+/// [`SESSION_CSV`], then one row per card with both fields in double quotes (inner quotes
+/// doubled). Since the file declares HTML, `&`, `<` and `>` are escaped and line breaks inside
+/// a field become `<br>`, so every card is exactly one line of the file.
 pub fn export_anki_csv(cards: &[Card]) -> String {
     let mut csv = format!("#separator:comma\n#html:true\n#columns:Front,Back\n{SESSION_CSV}\n");
     for c in cards {
