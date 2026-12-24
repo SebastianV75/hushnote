@@ -1,7 +1,7 @@
 //! A recording in progress: capture → segmenter → speech model, each on its own thread.
 //! The UI receives [`Event`]s on a channel and a `waker` wakes it up.
 
-use crate::audio::{self, Block, Capture, RATE, Speaker};
+use crate::audio::{self, Block, Capture, RATE, Signal, Speaker};
 use crate::segmenter::Segmenter;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,8 +23,8 @@ pub enum Event {
     Error(String),
     /// Nothing can be transcribed (the speech model did not load): recording on is pointless.
     Failed(String),
-    /// A track stopped delivering audio (`live` is false), or it is back.
-    Capture { speaker: Speaker, live: bool },
+    /// What a track delivers changed: it was lost, it seems muted, or it is back.
+    Capture { speaker: Speaker, signal: Signal },
     /// All transcription is done (after stopping).
     Finished,
 }
@@ -232,8 +232,8 @@ impl Recording {
         let (btx, brx) = mpsc::channel();
         let notice = |speaker: Speaker| -> audio::Notice {
             let (events, wake) = (events.clone(), wake.clone());
-            Box::new(move |live| {
-                let _ = events.send(Event::Capture { speaker, live });
+            Box::new(move |signal| {
+                let _ = events.send(Event::Capture { speaker, signal });
                 wake();
             })
         };

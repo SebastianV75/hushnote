@@ -56,8 +56,24 @@ const STALL: Duration = Duration::from_secs(3);
 /// A shorter break is not worth a word, but the time it took still counts.
 const BREAK: Duration = Duration::from_millis(500);
 
-/// Told `false` when a track stops delivering audio, and `true` when it is back.
-pub type Notice = Box<dyn Fn(bool) + Send>;
+/// A muted microphone delivers blocks as usual, all of them exact zeros; the quietest room doesn't.
+/// This long of nothing else is worth a word: longer than the silence some devices start with, and
+/// early enough to unmute without losing the meeting.
+const MUTED: Duration = Duration::from_secs(10);
+
+/// What a track is delivering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Live,
+    /// The microphone has sent exact zeros for [`MUTED`]. Never said of the system audio, which is
+    /// zeros whenever nothing plays.
+    Muted,
+    /// No audio arrives at all.
+    Lost,
+}
+
+/// Told when what a track delivers changes; it starts out [`Signal::Live`].
+pub type Notice = Box<dyn Fn(Signal) + Send>;
 
 /// A running capture; dropping it stops it.
 pub struct Capture {
@@ -156,12 +172,12 @@ fn readable(out: &ChildStdout, timeout: Duration) -> bool {
 }
 
 /// Starts capturing one track; blocks (~100 ms) arrive on `tx`. A capture that ends or goes
-/// quiet is reported through `notice` and picked up again on its own.
+/// quiet is reported through `notice` and picked up again on its own. So is a muted microphone.
 pub fn start(speaker: Speaker, tx: Sender<Block>, notice: Notice) -> Result<Capture, String> {
-    capture(speaker, capture_command(speaker)?, tx, notice, RETRY, STALL)
+    capture(speaker, capture_command(speaker)?, tx, notice, RETRY, STALL, MUTED)
 }
 
-fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, notice: Notice, retry: Duration, stall: Duration) -> Result<Capture, String> {
+fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, notice: Notice, retry: Duration, stall: Duration, muted: Duration) -> Result<Capture, String> {
     let (first, mut out) = spawn(&command).map_err(|e| format!("could not start capturing {}: {e}", speaker.name()))?;
     let child = Arc::new(Mutex::new(Some(first)));
     let stop = Arc::new(AtomicBool::new(false));
@@ -169,7 +185,9 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
     let thread = std::thread::spawn(move || {
         let began = Instant::now();
         let mut sent = 0u64;
-        let mut live = true;
+        let mut signal = Signal::Live;
+        let mut zeros = 0; // samples in a row that were exactly zero, as they arrived
+        let muted = (muted.as_secs_f64() * RATE as f64) as usize;
         let mut broken = false; // there was a break: what comes next does not follow what was sent
         let mut heard = began;
         let send = |pcm: Vec<f32>| tx.send(Block { speaker, pcm }).is_ok();
@@ -179,9 +197,10 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
             while !flag.load(Ordering::Relaxed) {
                 if !readable(&out, BREAK.min(stall)) {
                     broken = true;
-                    if live && heard.elapsed() >= stall {
-                        live = false;
-                        notice(false);
+                    if signal != Signal::Lost && heard.elapsed() >= stall {
+                        signal = Signal::Lost;
+                        zeros = 0;
+                        notice(signal);
                     }
                     continue;
                 }
@@ -208,9 +227,11 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
                     }
                     broken = false;
                 }
-                if !live {
-                    live = true;
-                    notice(true);
+                zeros = if pcm.iter().all(|&s| s == 0.0) { zeros + pcm.len() } else { 0 };
+                let now = if speaker == Speaker::Me && zeros >= muted { Signal::Muted } else { Signal::Live };
+                if signal != now {
+                    signal = now;
+                    notice(signal);
                 }
                 sent += pcm.len() as u64;
                 if !send(pcm) {
@@ -220,8 +241,10 @@ fn capture(speaker: Speaker, command: Vec<&'static str>, tx: Sender<Block>, noti
             // It ended on its own (or was stopped): try again until it works or is stopped.
             end(&slot);
             broken = true;
-            if !flag.load(Ordering::Relaxed) && std::mem::take(&mut live) {
-                notice(false);
+            zeros = 0;
+            if !flag.load(Ordering::Relaxed) && signal != Signal::Lost {
+                signal = Signal::Lost;
+                notice(signal);
             }
             loop {
                 if flag.load(Ordering::Relaxed) {
@@ -353,11 +376,15 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(20);
 
     /// Runs `script` as a capture with short waits, and returns it with its blocks and notices.
-    fn fake(script: String, stall: Duration) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<bool>) {
+    fn fake(script: String, stall: Duration) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<Signal>) {
+        fake_track(Speaker::Me, script, stall, MUTED)
+    }
+
+    fn fake_track(speaker: Speaker, script: String, stall: Duration, muted: Duration) -> (Capture, std::sync::mpsc::Receiver<Block>, std::sync::mpsc::Receiver<Signal>) {
         let (tx, blocks) = std::sync::mpsc::channel();
         let (ntx, notices) = std::sync::mpsc::channel();
         let command = vec!["sh", "-c", &*script.leak()];
-        let c = capture(Speaker::Me, command, tx, Box::new(move |live| ntx.send(live).unwrap_or(())), SHORT, stall).unwrap();
+        let c = capture(speaker, command, tx, Box::new(move |signal| ntx.send(signal).unwrap_or(())), SHORT, stall, muted).unwrap();
         (c, blocks, notices)
     }
 
@@ -368,13 +395,13 @@ mod tests {
         let _ = std::fs::remove_file(&plugged);
         let began = Instant::now();
         let (c, blocks, notices) = fake(format!("[ -e '{}' ] || exit 1; exec tr '\\0' @ < /dev/zero", plugged.display()), SHORT);
-        assert_eq!(notices.recv_timeout(WAIT), Ok(false), "nothing is being recorded");
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost), "nothing is being recorded");
         std::thread::sleep(Duration::from_millis(700));
         assert!(notices.try_recv().is_err(), "said once, not on every try");
         assert!(blocks.try_recv().is_err());
         let missed = began.elapsed();
         std::fs::write(&plugged, "").unwrap();
-        assert_eq!(notices.recv_timeout(WAIT), Ok(true), "it is back");
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Live), "it is back");
         let back = began.elapsed();
         // The missed time arrives first, so the sound is at its real time in the meeting.
         let mut at = 0;
@@ -413,9 +440,9 @@ mod tests {
     fn a_capture_that_goes_quiet_is_reported() {
         // Like `pw-record` when its device is unplugged: it stays open and sends nothing.
         let (c, blocks, notices) = fake("head -c 6400 /dev/zero; sleep 1; head -c 6400 /dev/zero; exec sleep 60".into(), SHORT);
-        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
-        assert_eq!(notices.recv_timeout(WAIT), Ok(true));
-        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Live));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
         let before = Instant::now();
         c.stop();
         assert!(before.elapsed() < Duration::from_secs(5), "stopping does not wait for it");
@@ -426,8 +453,81 @@ mod tests {
     #[test]
     fn stopping_while_waiting_to_try_again_returns() {
         let (c, _blocks, notices) = fake("exit 1".into(), SHORT);
-        assert_eq!(notices.recv_timeout(WAIT), Ok(false));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
         c.stop();
+    }
+
+    /// Shell that writes `tenths` of a second of the same byte: `\0` is exact silence, `@` is loud.
+    fn play(tenths: usize, byte: &str) -> String {
+        format!("head -c {} /dev/zero | tr '\\0' '{byte}'", tenths * 3200)
+    }
+
+    /// One second of exact zeros counts as muted here.
+    const ZEROS: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_microphone_muted_from_the_start_is_reported_until_sound_is_back() {
+        let script = format!("{}; sleep 0.4; {}; exec sleep 60", play(12, "\\0"), play(2, "@"));
+        let (c, _blocks, notices) = fake_track(Speaker::Me, script, WAIT, ZEROS);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Muted));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Live));
+        c.stop();
+        assert!(notices.try_recv().is_err(), "each said once");
+    }
+
+    #[test]
+    fn a_microphone_muted_halfway_is_reported_after_enough_zeros_in_a_row() {
+        let (sound, short, long) = (play(2, "@"), play(8, "\\0"), play(12, "\\0"));
+        let (c, blocks, notices) = fake_track(Speaker::Me, format!("{sound}; {short}; {sound}; {short}; {sound}; {long}; exec sleep 60"), WAIT, ZEROS);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Muted));
+        c.stop();
+        let samples: usize = blocks.iter().map(|b| b.pcm.len()).sum();
+        assert!(samples >= RATE as usize * 32 / 10, "not in the shorter silences before: {samples}");
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_very_quiet_microphone_is_not_muted() {
+        // One sample in a hundred at the smallest value there is, the rest zeros.
+        let script = "{ printf 0; yes \"$(printf '%0199d')\"; } | head -c 200000 | tr '0\\n' '\\0\\001'; exec sleep 60";
+        let (c, blocks, notices) = fake_track(Speaker::Me, script.into(), WAIT, ZEROS);
+        let mut pcm = Vec::new();
+        while pcm.len() < 100_000 {
+            pcm.extend(blocks.recv_timeout(WAIT).unwrap().pcm);
+        }
+        c.stop();
+        assert_eq!(pcm.iter().filter(|s| **s != 0.0).count(), 999, "nearly all of it is zeros");
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[test]
+    fn silent_system_audio_is_not_muted() {
+        let (c, blocks, notices) = fake_track(Speaker::Them, format!("{}; exec sleep 60", play(30, "\\0")), WAIT, ZEROS);
+        let mut samples = 0;
+        while samples < RATE as usize * 3 {
+            samples += blocks.recv_timeout(WAIT).unwrap().pcm.len();
+        }
+        c.stop();
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_lost_microphone_is_not_taken_for_a_muted_one() {
+        // Zeros, a break long enough to be filled in with more than `ZEROS`, and zeros again.
+        let (c, blocks, notices) = fake_track(Speaker::Me, format!("{}; sleep 2; {0}; exec sleep 60", play(6, "\\0")), SHORT, ZEROS);
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Live), "back, and not muted because of the filling");
+        assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
+        c.stop();
+        assert!(blocks.iter().map(|b| b.pcm.len()).sum::<usize>() >= RATE as usize * 2);
+
+        // A muted microphone that is then unplugged is lost, whichever way its capture ends.
+        for end in ["exec sleep 60", "exit 1"] {
+            let (c, _blocks, notices) = fake_track(Speaker::Me, format!("{}; sleep 0.1; {end}", play(12, "\\0")), SHORT, ZEROS);
+            assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Muted));
+            assert_eq!(notices.recv_timeout(WAIT), Ok(Signal::Lost));
+            c.stop();
+        }
     }
 
     #[test]

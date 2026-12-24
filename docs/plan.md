@@ -47,6 +47,11 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   (`stream.capture.sink=true`) = "Them". `--raw` only with PipeWire ≥ 1.3.81 (detected through
   `--help`). Each capture runs in its own process group, and stopping kills the whole group, so
   a wrapper's children can't keep the pipe open and stall the transcript.
+- **Muted microphone:** PipeWire goes on delivering blocks from a muted source, a muted stream or a
+  volume of 0, all of them exact zeros. After 10 s of nothing else the window and the capsule say it
+  seems muted, until any other sample arrives. Only for the microphone: the system audio is zeros
+  whenever nothing plays. A microphone with noise suppression that cuts to exact zeros can set it
+  off while nobody speaks, so it says "seems", stops nothing and doesn't cover up other warnings.
 - **Screen awake while recording:** the Wayland `idle-inhibit` protocol (`src/inhibit.rs`), held
   from Record to Stop, so a class with no input is not locked or blanked. logind's `idle`
   inhibitors are not read by Hyprland. It dies with the process; closing the lid still suspends.
