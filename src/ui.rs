@@ -1578,7 +1578,7 @@ impl Ui {
             (true, false) => Some("No microphone: your voice isn't being recorded."),
             (false, true) if self.muted => Some("Nothing is being recorded: your microphone seems muted and there is no system audio."),
             (false, true) => Some("No system audio: the other side isn't being recorded."),
-            (false, false) if self.muted => Some("Your microphone seems muted: your voice isn't being recorded."),
+            (false, false) if self.muted => Some("Your microphone seems muted: only silence comes in."),
             (false, false) => None,
         }
     }
@@ -2385,7 +2385,8 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         } else {
             "No transcript yet. Press Record to start."
         };
-        lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(P::dim()).wrap().pl(84.0));
+        let color = if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
+        lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(color).wrap().pl(84.0));
     }
     for (i, l) in m.lines.iter().enumerate() {
         lines = lines.child(line_view(i, l));
