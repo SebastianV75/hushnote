@@ -297,13 +297,13 @@ fn parts(text: &str, size: usize) -> Vec<String> {
 /// running; `--standalone` starts a private one. Version 1, still what `opencode-ai` installs
 /// from npm, rejects that flag and only leaves the configuration aside by its folder.
 ///
-/// An error means nothing may be sent: before 1.3.4 the transcript stays on disk, because
-/// `OPENCODE_DB` is ignored or taken for the name of a file.
+/// An error means nothing may be sent: up to 1.3.2 the transcript stays on disk, because
+/// `OPENCODE_DB` is ignored or taken for the name of a file. 1.3.4 is the oldest one supported.
 fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &Path) -> Result<(), String> {
     let number = opencode_version(version).ok_or("Couldn't read OpenCode's version, so nothing was sent. Try: opencode upgrade")?;
     if number < [1, 3, 4] {
         let [a, b, c] = number;
-        return Err(format!("Update OpenCode (opencode upgrade): version {a}.{b}.{c} would keep a copy of the transcript."));
+        return Err(format!("Update OpenCode (opencode upgrade): version {a}.{b}.{c} may keep a copy of the transcript."));
     }
     let old = number[0] == 1;
     // Without a model it is OpenCode's own, as the app says, whatever else is set up.
@@ -1231,7 +1231,7 @@ mod tests {
         let (answer, _) = fake_opencode("1.19.6", "opencode/cut");
         assert_eq!(answer, Err("OpenCode couldn't write the summary: the model ran out of room before the end.".into()));
 
-        // These keep the transcript on disk, or can't be told apart from those: nothing is sent.
+        // Too old to trust with the transcript, or of an unknown age: nothing is sent.
         for (version, says) in [("0.15.31", "Update OpenCode"), ("1.2.27", "Update OpenCode"), ("1.3.3", "Update OpenCode"), ("local", "version"), ("", "version")] {
             let (answer, seen) = fake_opencode(version, "");
             assert!(answer.as_ref().is_err_and(|e| e.contains(says) && e.contains("opencode upgrade")), "{version}: {answer:?}");

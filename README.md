@@ -129,8 +129,8 @@ What the LLM gets, local or not:
 
 With **OpenCode**, Hushnote uses its free models, and OpenCode says some of them
 [use what they receive to improve](https://opencode.ai/v2/docs/console/models/#free-models). Your
-OpenCode settings and plugins are not used, and the text is not saved in its history. OpenCode
-versions before 1.3.4 would save it, so Hushnote sends them nothing and asks you to update.
+OpenCode settings and plugins are not used, and the text is not saved in its history. Old
+OpenCode versions would save it, so before 1.3.4 Hushnote sends nothing and asks you to update.
 
 If you set another model in `summary_cli_model`, in `~/.config/hushnote/config.json`, the text goes
 to that model's provider instead. A paid model needs its key in an environment variable that
