@@ -22,6 +22,8 @@ impl Destination {
     pub fn new(provider: Summaries, url: &str, model: &str, cli_model: &str) -> Destination {
         let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into() };
         let model = model.trim().to_lowercase();
+        // Ollama runs "gpt-oss:120b-cloud" on its own servers, through the one in `url`.
+        let in_the_cloud = model.ends_with("-cloud") || model.ends_with(":cloud");
         match provider {
             Summaries::Claude => to("claude", "Anthropic"),
             Summaries::Codex => to("codex", "OpenAI"),
@@ -39,11 +41,15 @@ impl Destination {
                 }
             },
             Summaries::Local => match host(url) {
+                // That computer's Ollama passes the text on, so accepting the computer alone is
+                // not enough.
+                Some(host) if !is_this_computer(&host) && in_the_cloud => {
+                    to(&format!("ollama-cloud:{host}"), &format!("{host} (which passes text to Ollama's servers)"))
+                }
                 Some(host) if !is_this_computer(&host) => to(&format!("host:{host}"), &host),
                 // Not an address that a request can go to; asking first is the safe side.
                 None => to(&format!("host:{url}"), url),
-                // Ollama runs "gpt-oss:120b-cloud" on its own servers, through the local one.
-                Some(_) if model.ends_with("-cloud") || model.ends_with(":cloud") => to("ollama-cloud", "Ollama's servers"),
+                Some(_) if in_the_cloud => to("ollama-cloud", "Ollama's servers"),
                 Some(_) => Destination { key: None, name: "this computer".into() },
             },
         }
@@ -55,7 +61,7 @@ impl Destination {
 
     /// Whether it is a computer named by `llm_url`, and not a service.
     pub fn is_other_computer(&self) -> bool {
-        self.key.as_ref().is_some_and(|key| key.starts_with("host:"))
+        self.key.as_ref().is_some_and(|key| key.starts_with("host:") || key.starts_with("ollama-cloud:"))
     }
 
     pub fn name(&self) -> &str {
@@ -88,6 +94,12 @@ impl Destination {
     }
 }
 
+/// The proxy for a request to `url`. Never one for this computer, whatever the model: the text would
+/// go through somebody the question doesn't name.
+pub fn proxy(url: &str) -> Option<ureq::Proxy> {
+    if host(url).is_some_and(|host| is_this_computer(&host)) { None } else { ureq::Proxy::try_from_env() }
+}
+
 /// The host in an address, read as the request will read it.
 fn host(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok()?;
@@ -105,6 +117,11 @@ fn is_this_computer(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::Llm;
+    use crate::ollama::{self, State};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
 
     fn local(url: &str) -> Destination {
         Destination::new(Summaries::Local, url, "qwen3:4b", "")
@@ -147,6 +164,8 @@ mod tests {
             local("http://a.lan/v1"),
             local("http://b.lan/v1"),
             Destination::new(Summaries::Local, "http://localhost/v1", "gpt-oss:120b-cloud", ""),
+            Destination::new(Summaries::Local, "http://a.lan/v1", "gpt-oss:120b-cloud", ""),
+            Destination::new(Summaries::Local, "http://b.lan/v1", "gpt-oss:120b-cloud", ""),
         ];
         for (i, to) in all.iter().enumerate() {
             assert!(!to.accepted(&[]), "{to:?}");
@@ -168,5 +187,90 @@ mod tests {
         assert_eq!(cli(Summaries::OpenCode, "openrouter/anthropic/some-model").label(), "Sent to openrouter, through OpenCode");
         // The same computer on another port.
         assert_eq!(local("http://a.lan:1/v1"), local("https://A.lan:2/v1"));
+    }
+
+    fn llm(url: &str, accepted: &[&str]) -> Llm {
+        let accepted = accepted.iter().map(|key| key.to_string()).collect();
+        Llm::from_config(&Config { llm_url: url.into(), llm_model: "gpt-oss:120b-cloud".into(), accepted_destinations: accepted, ..Config::default() })
+    }
+
+    #[test]
+    fn a_cloud_model_on_another_computer_names_both() {
+        let to = Destination::new(Summaries::Local, "http://GPU-box.lan:11434/v1", "gpt-oss:120b-cloud", "");
+        assert!(to.is_other_computer() && !to.is_here());
+        assert_eq!(to.sentence(), "Your transcript and notes are sent to gpu-box.lan (which passes text to Ollama's servers).");
+        // Accepted before, when the question only named the computer.
+        let error = llm("http://gpu-box.invalid/v1", &["host:gpu-box.invalid", "ollama-cloud"]).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.contains("Nothing was sent") && error.contains("gpu-box.invalid") && error.contains("Ollama's servers"), "{error}");
+    }
+
+    /// Answers every request like Ollama with one cloud model, and gives the first line of each.
+    fn fake_ollama() -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut request = BufReader::new(socket.try_clone().unwrap());
+                let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+                request.read_line(&mut first).unwrap();
+                while request.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                request.read_exact(&mut vec![0; length]).unwrap();
+                let body = match first.split(' ').nth(1).unwrap_or("") {
+                    "/api/tags" => r#"{"models":[{"name":"gpt-oss:120b-cloud"}]}"#,
+                    "/api/pull" => r#"{"status":"success"}"#,
+                    "/v1/chat/completions" => "data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    _ => "",
+                };
+                let _ = tx.send(first.trim().to_string());
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            }
+        });
+        (url, rx)
+    }
+
+    /// Runs itself again as a child: the proxy is in the environment, which is of the whole process.
+    #[test]
+    fn a_request_to_this_computer_never_goes_through_the_proxy() {
+        const CHILD: &str = "HUSHNOTE_TEST_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", proxy.local_addr().unwrap());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for socket in proxy.incoming() {
+                    let mut first = String::new();
+                    let _ = BufReader::new(socket.unwrap()).read_line(&mut first);
+                    let _ = tx.send(first);
+                }
+            });
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["destination::tests::a_request_to_this_computer_never_goes_through_the_proxy", "--exact"]).env(CHILD, "1");
+            for name in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "http_proxy"] {
+                child.env_remove(name);
+            }
+            let status = child.env("HTTP_PROXY", url).status().unwrap();
+            let seen: Vec<String> = rx.try_iter().collect();
+            assert!(seen.iter().all(|line| line.contains("gpu-box.invalid")), "the proxy got what was for this computer: {seen:?}");
+            assert!(status.success());
+            assert!(!seen.is_empty(), "the proxy was not in use, so this proves nothing");
+            return;
+        }
+        let (url, seen) = fake_ollama();
+        let url = format!("{url}/v1");
+        let model = "gpt-oss:120b-cloud";
+        // Another computer does go through it.
+        assert_eq!(ollama::check("http://gpu-box.invalid/v1", model), State::NotRunning);
+        let summary = llm(&url, &["ollama-cloud"]).summarize("notes", &[], |_| {});
+        let state = ollama::check(&url, model);
+        let pulled = ollama::pull(&url, model, |_, _| {});
+        assert_eq!((summary, state, pulled), (Ok("- done".into()), State::Ready, Ok(())));
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["POST /v1/chat/completions HTTP/1.1", "GET /api/tags HTTP/1.1", "POST /api/pull HTTP/1.1"]);
     }
 }
