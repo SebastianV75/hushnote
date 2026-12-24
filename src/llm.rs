@@ -296,8 +296,16 @@ fn parts(text: &str, size: usize) -> Vec<String> {
 /// Version 2 dropped `--pure`, and answers through the person's background service if it is
 /// running; `--standalone` starts a private one. Version 1, still what `opencode-ai` installs
 /// from npm, rejects that flag and only leaves the configuration aside by its folder.
-fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &Path) {
-    let old = version.trim_start_matches(|c: char| !c.is_ascii_digit()).starts_with("1.");
+///
+/// An error means nothing may be sent: before 1.3.4 the transcript stays on disk, because
+/// `OPENCODE_DB` is ignored or taken for the name of a file.
+fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &Path) -> Result<(), String> {
+    let number = opencode_version(version).ok_or("Couldn't read OpenCode's version, so nothing was sent. Try: opencode upgrade")?;
+    if number < [1, 3, 4] {
+        let [a, b, c] = number;
+        return Err(format!("Update OpenCode (opencode upgrade): version {a}.{b}.{c} would keep a copy of the transcript."));
+    }
+    let old = number[0] == 1;
     // Without a model it is OpenCode's own, as the app says, whatever else is set up.
     let provider = model.split('/').next().filter(|p| !p.is_empty()).unwrap_or("opencode");
     for (name, _) in std::env::vars_os() {
@@ -310,6 +318,8 @@ fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &
     if old {
         cmd.env("XDG_CONFIG_HOME", config_dir);
         cmd.env("OPENCODE_PURE", "1").env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1");
+        // Where it looks for `~/.opencode`, which holds settings and commands to run too.
+        cmd.env("OPENCODE_TEST_HOME", config_dir);
         if model.is_empty() {
             // Signed out, only the free models are left.
             cmd.env("OPENCODE_AUTH_CONTENT", "{}");
@@ -339,6 +349,15 @@ fn opencode_command(cmd: &mut Command, version: &str, model: &str, config_dir: &
         cmd.args(["-m", model]);
     }
     cmd.arg("Follow the instructions below. Answer with the text only; don't use tools.");
+    Ok(())
+}
+
+/// The version in `opencode --version`: "opencode v2.5.1" or "1.19.6".
+fn opencode_version(told: &str) -> Option<[u32; 3]> {
+    let word = told.split_whitespace().last()?.trim_start_matches('v');
+    let mut numbers = word.split(['-', '+']).next()?.split('.').map(|n| n.parse().ok());
+    let version = [numbers.next()??, numbers.next()??, numbers.next()??];
+    numbers.next().is_none().then_some(version)
 }
 
 /// Why `opencode run --format json` failed, from its last `error` event.
@@ -349,15 +368,50 @@ fn opencode_error(stdout: &str) -> Option<String> {
     error["message"].as_str().or(error["data"]["message"].as_str()).map(str::to_string)
 }
 
-/// The answer in `opencode run --format json`: the text of its `text` events.
-fn opencode_text(stdout: &str) -> String {
-    stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|j| j["type"] == "text")
-        .filter_map(|j| j["part"]["text"].as_str().map(str::to_string))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The answer in `opencode run --format json`, or why it isn't whole.
+///
+/// OpenCode answers in steps, and prints the text of the failed ones too. Only a step that ends
+/// in `stop` finishes the answer. One that ends in `length` ran out of room and the next one goes
+/// on from there, in the middle of a word if need be. Any other (retried, cut or spent on a tool)
+/// is started over by the next one. The end of a retried step can arrive last, so each event
+/// counts only for the message of the step in course.
+fn opencode_text(stdout: &str) -> Result<String, &'static str> {
+    const CUT: &str = "the answer arrived cut short. Try again.";
+    let (mut before, mut text, mut reason, mut message) = (String::new(), String::new(), String::new(), String::new());
+    for event in stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+        let part = &event["part"];
+        let of = part["messageID"].as_str().or(event["messageID"].as_str()).unwrap_or_default();
+        match event["type"].as_str().unwrap_or_default() {
+            "step_start" => {
+                if reason == "length" {
+                    before.push_str(&text);
+                } else if !before.is_empty() && !reason.is_empty() {
+                    // It was going on with a cut answer and did something else: what follows
+                    // may be the rest or a new answer.
+                    return Err(CUT);
+                }
+                text.clear();
+                reason.clear();
+                message = of.to_string();
+            }
+            _ if of != message => {}
+            "retry" => text.clear(),
+            "text" => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part["text"].as_str().unwrap_or_default());
+            }
+            "step_finish" => reason = part["reason"].as_str().unwrap_or_default().to_string(),
+            _ => {}
+        }
+    }
+    match reason.as_str() {
+        "stop" => Ok(before + &text),
+        "length" => Err("the model ran out of room before the end."),
+        "tool-calls" => Err("the model tried to use a tool instead of answering."),
+        _ => Err(CUT),
+    }
 }
 
 /// Strips the `<think>…</think>` blocks some models (Qwen3, DeepSeek-R1) write.
@@ -535,7 +589,10 @@ impl Llm {
                 let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
-                opencode_command(&mut cmd, &version, model, &config_dir);
+                if let Err(why) = opencode_command(&mut cmd, &version, model, &config_dir) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(why);
+                }
                 format!("{system}\n\n{user}")
             }
             Summaries::Local => unreachable!(),
@@ -551,9 +608,13 @@ impl Llm {
         }
         let out = child.wait_with_output().map_err(|e| format!("{binary}: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut cut = None;
         let answer = match self.provider {
             Summaries::Codex => std::fs::read_to_string(&answer_file).unwrap_or_default(),
-            Summaries::OpenCode => opencode_text(&stdout),
+            Summaries::OpenCode => opencode_text(&stdout).unwrap_or_else(|why| {
+                cut = Some(why);
+                String::new()
+            }),
             _ => stdout.clone(),
         };
         let _ = std::fs::remove_dir_all(&dir);
@@ -563,6 +624,12 @@ impl Llm {
             if let Some(told) = opencode_error(&stdout).filter(|_| self.provider == Summaries::OpenCode) {
                 return Err(format!("{name} couldn't write the summary: {told}"));
             }
+            // Without events OpenCode never got to answer, and the last line says why.
+            let events = self.provider == Summaries::OpenCode && stdout.starts_with('{');
+            if let Some(why) = cut.filter(|_| events) {
+                return Err(format!("{name} couldn't write the summary: {why}"));
+            }
+            let stdout = if events { "" } else { &stdout };
             let last = err.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
             return Err(format!("{name} couldn't write the summary: {last}"));
         }
@@ -1092,11 +1159,33 @@ mod tests {
         assert_eq!(p.concat(), text);
     }
 
+    /// What OpenCode 2.5.1 and 1.19.6 printed with a provider that answers `WHOLE`, cut or not.
     #[test]
-    fn opencode_answer_is_its_text_events() {
-        let text = serde_json::json!({"type": "text", "part": {"type": "text", "text": "## Decisions\n- Ship it"}});
-        let out = format!("{{\"type\":\"step_start\",\"part\":{{}}}}\n{text}\n{{\"type\":\"step_finish\"}}");
-        assert_eq!(opencode_text(&out), "## Decisions\n- Ship it");
+    fn opencode_answer_is_whole_or_an_error() {
+        const WHOLE: &str = "## Key points\n- Version two ships on Thursday. This is a sentence that ends.\n\n## Decisions\n- Ship it";
+        let read = |name: &str| {
+            let path = format!("{}/src/testdata/opencode-output/{name}.jsonl", env!("CARGO_MANIFEST_DIR"));
+            opencode_text(&std::fs::read_to_string(path).unwrap())
+        };
+        // Started over after a lost connection or a refused tool, or gone on after running out of room.
+        for name in ["2-whole", "2-retry", "2-late-finish", "2-tool", "2-continued", "2-continued-retry", "1-whole", "1-retry"] {
+            assert_eq!(read(name).as_deref(), Ok(WHOLE), "{name}");
+        }
+        for (name, why) in [("2-too-long", "ran out of room"), ("1-too-long", "ran out of room"), ("1-tool", "use a tool"), ("2-continued-tool", "cut short")] {
+            assert!(read(name).is_err_and(|e| e.contains(why)), "{name}: {:?}", read(name));
+        }
+        // It ended before the step did.
+        let whole = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/opencode-output/2-whole.jsonl")).unwrap();
+        let unfinished: String = whole.lines().filter(|l| !l.contains("step_finish")).collect::<Vec<_>>().join("\n");
+        assert!(opencode_text(&unfinished).is_err());
+    }
+
+    #[test]
+    fn opencode_versions_are_read() {
+        assert_eq!(opencode_version("opencode v2.5.1\n"), Some([2, 5, 1]));
+        assert_eq!(opencode_version("1.19.6\n"), Some([1, 19, 6]));
+        assert_eq!(opencode_version("2.7.0-beta.1"), Some([2, 7, 0]));
+        assert_eq!(["", "local", "opencode v1", "1.2.x"].map(opencode_version), [None; 4]);
     }
 
     /// Runs `src/testdata/opencode`, which takes the flags of each version, and returns the
@@ -1128,6 +1217,7 @@ mod tests {
             let folder = if old { "XDG_CONFIG_HOME=" } else { "OPENCODE_CONFIG_DIR=" };
             assert!(seen.contains(&format!("{folder}{}", std::env::temp_dir().join("hushnote-opencode-").display())), "{seen}");
             assert_eq!(seen.contains("OPENCODE_PURE=1\n"), old, "{seen}");
+            assert_eq!(seen.contains("OPENCODE_TEST_HOME="), old, "{seen}");
             // Only OpenCode's own models, and no tool allowed.
             assert!(seen.contains(r#""enabled_providers":["opencode"]"#), "{seen}");
             assert!(seen.contains(r#""permission":{"*":"deny","bash":"ask","read":"ask"}"#), "{seen}");
@@ -1138,6 +1228,16 @@ mod tests {
         }
         let (answer, _) = fake_opencode("opencode v2.5.1", "opencode/none-left");
         assert_eq!(answer, Err("OpenCode couldn't write the summary: Free usage limit reached.".into()));
+        let (answer, _) = fake_opencode("1.19.6", "opencode/cut");
+        assert_eq!(answer, Err("OpenCode couldn't write the summary: the model ran out of room before the end.".into()));
+
+        // These keep the transcript on disk, or can't be told apart from those: nothing is sent.
+        for (version, says) in [("0.15.31", "Update OpenCode"), ("1.2.27", "Update OpenCode"), ("1.3.3", "Update OpenCode"), ("local", "version"), ("", "version")] {
+            let (answer, seen) = fake_opencode(version, "");
+            assert!(answer.as_ref().is_err_and(|e| e.contains(says) && e.contains("opencode upgrade")), "{version}: {answer:?}");
+            assert_eq!(seen, "", "{version}");
+        }
+        assert!(fake_opencode("1.3.4", "").0.is_ok());
     }
 
     #[test]

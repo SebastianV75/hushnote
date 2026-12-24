@@ -129,9 +129,13 @@ What the LLM gets, local or not:
 
 With **OpenCode**, Hushnote uses its free models, and OpenCode says some of them
 [use what they receive to improve](https://opencode.ai/v2/docs/console/models/#free-models). Your
-OpenCode settings, plugins and accounts are not used, and the text is not saved in its history. If
-you set another model in `summary_cli_model`, in `~/.config/hushnote/config.json`, the text goes to
-that model's provider instead.
+OpenCode settings and plugins are not used, and the text is not saved in its history. OpenCode
+versions before 1.3.4 would save it, so Hushnote sends them nothing and asks you to update.
+
+If you set another model in `summary_cli_model`, in `~/.config/hushnote/config.json`, the text goes
+to that model's provider instead. A paid model needs its key in an environment variable that
+Hushnote can see, such as `ANTHROPIC_API_KEY`. OpenCode 1 also uses the account you signed in to
+with it; OpenCode 2 can't, because it keeps the accounts together with the history.
 
 **The summary starts by itself when you stop recording**, with the service shown in the
 **Summary ·** button under your notes. That choice is remembered. If a conversation must stay in

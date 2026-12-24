@@ -75,7 +75,11 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
     the sessions, so an account can't be used without saving the transcript there too: a paid model
     in `summary_cli_model` needs its key in the environment. The free models refuse requests that
     don't offer the `read` and `shell` tools, so those are set to "ask", which `opencode run`
-    always turns down; every other tool is denied.
+    always turns down; every other tool is denied. Before 1.3.4 the database can't be kept in
+    memory, so nothing is sent to those versions, nor to one whose number can't be read.
+  - **An OpenCode answer counts only if it is whole.** It prints the text of failed steps too, so
+    the app keeps the steps that end in `stop`, joins the ones that ran out of room and went on,
+    and drops the retried ones. Anything else is an error, and the summary there was stays.
   Prompts are in English; the summary is written in the language picked in the composer, with
   four sections whose headings the app gives already translated (a 4B model left some in
   English): Key points, Decisions, Action items (`- [ ] Owner does the task · due`) and Open

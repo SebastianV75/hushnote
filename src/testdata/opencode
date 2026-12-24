@@ -16,6 +16,9 @@ case "$*" in
   *none-left*)
     echo '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached."}}'
     exit 1 ;;
+  *opencode/cut*)
+    cat "$(dirname "$(readlink -f "$0")")/opencode-output/1-too-long.jsonl"
+    exit 0 ;;
 esac
 cat <<'E'
 {"type":"step_start","part":{"type":"step-start"}}
