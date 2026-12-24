@@ -754,7 +754,7 @@ pub const UNSORTED_KEY: &str = "\0unsorted";
 ///   newest first, and inside one the sessions run oldest to newest.
 /// - After the notebooks, "Meetings" (sessions with no subject that are meetings) and
 ///   "Unsorted classes" (classes with no subject), each only when it has something, newest
-///   first.
+///   first. If a subject is called the same, their title says "(no subject)".
 /// - "Recent" is the session date; ties keep the slice order (which is newest first).
 pub fn notebooks(meetings: &[Meeting]) -> Vec<Group> {
     let mut recent: Vec<usize> = (0..meetings.len()).collect();
@@ -779,6 +779,12 @@ pub fn notebooks(meetings: &[Meeting]) -> Vec<Group> {
     }
     for g in &mut books {
         g.indices.reverse();
+    }
+    // The titles are shown in the sidebar and name the exports: no two groups share one.
+    for g in [&mut plain, &mut unsorted] {
+        if books.iter().any(|b| b.key == subject_key(&g.title)) {
+            g.title.push_str(" (no subject)");
+        }
     }
     books.extend([plain, unsorted].into_iter().filter(|g| !g.indices.is_empty()));
     books
@@ -1111,6 +1117,13 @@ mod tests {
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].key, MEETINGS_KEY);
         assert!(notebooks(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_subject_called_like_a_catch_all_group_has_a_title_of_its_own() {
+        let all = [session("Meetings", Mode::Class, "2026-11-10 10:00"), session("", Mode::Meeting, "2026-11-12 10:00"), session("", Mode::Class, "2026-11-13 10:00")];
+        let titles: Vec<_> = notebooks(&all).into_iter().map(|g| g.title).collect();
+        assert_eq!(titles, ["Meetings", "Meetings (no subject)", "Unsorted classes"]);
     }
 
     #[test]
