@@ -20,7 +20,7 @@ use crate::llm::{self, Llm, Scope, clock};
 use crate::run::Job;
 use crate::search;
 use crate::session::{Event, Line, Recording};
-use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
+use crate::store::{self, Card, Meeting, Mode, Saved, Turn, INCOMPLETE};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
@@ -120,10 +120,13 @@ const AUTOSAVE_S: f64 = 2.0;
 /// arrive constantly). A crash loses up to this interval plus the phrase still being spoken and
 /// whatever is queued for transcription.
 const REC_AUTOSAVE_S: f64 = 15.0;
-/// On close the app waits for the transcript, giving up after this long without a new phrase,
-/// or after [`CLOSE_MAX_S`] in all.
+/// On close the app waits for the transcript, giving up after this long without a new phrase
+/// once the speech model is ready, or after [`CLOSE_MAX_S`] in all. Loading the model does not
+/// count as a stall: that wait starts when [`Event::Ready`] arrives.
 const CLOSE_STALL_S: f64 = 60.0;
 const CLOSE_MAX_S: f64 = 600.0;
+const CLOSE_LOADING: &str = "Loading the speech model; Hushnote closes when the transcript is done. Close again to quit now and lose the rest.";
+const CLOSE_FINISHING: &str = "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest.";
 /// How long the last phrases may take when the app is told to end from outside. What was already
 /// transcribed is saved before waiting: a logout may allow as little as two seconds.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
@@ -377,6 +380,9 @@ pub struct Ui {
     lost: Vec<Speaker>,
     /// The microphone delivers only exact silence.
     muted: bool,
+    /// The speech model of the current recording is loaded. True while idle, so a close that
+    /// is not waiting on a load keeps the usual stall.
+    model_ready: bool,
     /// Keeps the screen awake while `rec` is live (released by `stop_recording`, `Finished` and `relaunch`).
     awake: Awake,
     /// The app clock, in seconds, as of the last poll.
@@ -482,6 +488,7 @@ impl Ui {
             rec: Rec::Idle,
             lost: Vec::new(),
             muted: false,
+            model_ready: true,
             awake: Awake::system(),
             now: 0.0,
             events: mpsc::channel(),
@@ -1094,6 +1101,7 @@ impl Ui {
             Ok(handle) => {
                 self.lost.clear();
                 self.muted = false;
+                self.model_ready = false;
                 self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
@@ -1120,7 +1128,7 @@ impl Ui {
                 self.save(i);
             }
             self.rec = Rec::Finishing { offset_ms, end_ms, file };
-            self.inform("Finishing the transcript…");
+            self.inform(if self.model_ready { "Finishing the transcript…" } else { "Loading the speech model…" });
         }
         set_meter(&self.meters.me, 0.0);
         set_meter(&self.meters.them, 0.0);
@@ -1534,8 +1542,21 @@ impl Ui {
             };
             let target = self.rec_file().and_then(|f| self.index_of(f));
             match event {
+                Event::Ready => {
+                    self.model_ready = true;
+                    let waiting = self.closing.as_mut().map(|c| {
+                        c.heard = None; // the wait for a phrase starts now
+                        c.waiting
+                    });
+                    if waiting == Some(true) {
+                        self.warn(CLOSE_FINISHING);
+                    } else if waiting.is_none() && matches!(self.rec, Rec::Finishing { .. }) {
+                        self.inform("Finishing the transcript…");
+                    }
+                }
                 Event::Line(mut line) => {
                     line.t_ms += offset;
+                    self.model_ready = true;
                     if let Some(c) = &mut self.closing {
                         c.heard = None;
                     }
@@ -1568,11 +1589,15 @@ impl Ui {
                     }
                 }
                 Event::Failed(e) => {
+                    self.model_ready = true; // it will not load: don't keep waiting as if it were
                     if let Some(f) = self.rec_file().map(Path::to_path_buf) {
                         self.warned.insert(f);
                     }
                     // Don't let the user talk to a recording that keeps nothing.
                     self.stop_recording();
+                    if self.closing.is_some() {
+                        self.mark_untranscribed(); // the app may end before anyone reads why
+                    }
                     self.warn(e);
                 }
                 Event::Error(e) => {
@@ -1583,6 +1608,7 @@ impl Ui {
                 }
                 Event::Finished => {
                     self.rec = Rec::Idle;
+                    self.model_ready = true;
                     self.awake.set(false);
                     if !self.status.as_ref().is_some_and(|s| s.1) {
                         self.status = None;
@@ -1979,7 +2005,7 @@ impl Ui {
             self.dirty.get_or_insert(self.now); // the autosave keeps trying
         }
         self.warn(if pending {
-            "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
+            if self.model_ready { CLOSE_FINISHING } else { CLOSE_LOADING }
         } else {
             CLOSE_UNSAVED
         });
@@ -2003,6 +2029,7 @@ impl Ui {
     /// save keeps the app open until it is closed again.
     fn close_due(&mut self, t: f64) -> bool {
         let idle = matches!(self.rec, Rec::Idle);
+        let model_ready = self.model_ready;
         let Some(c) = &mut self.closing else { return false };
         if !c.waiting {
             if self.unsaved.is_empty() {
@@ -2011,9 +2038,14 @@ impl Ui {
             return false;
         }
         let since = *c.since.get_or_insert(t);
-        let heard = *c.heard.get_or_insert(t);
-        if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
-            return false;
+        if !idle && t - since < CLOSE_MAX_S {
+            if !model_ready {
+                return false; // still loading: the phrase wait has not started
+            }
+            let heard = *c.heard.get_or_insert(t);
+            if t - heard < CLOSE_STALL_S {
+                return false;
+            }
         }
         c.waiting = false;
         c.skip_wait = true;
@@ -2052,10 +2084,29 @@ impl Ui {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.drain() {
+            self.save_current(); // what arrived during the last sleep
+        }
         self.retry_unsaved();
+        // Only here: until now the app could still stay open and get the rest.
+        if !matches!(self.rec, Rec::Idle) {
+            self.mark_untranscribed();
+        }
         for file in &self.unsaved {
             eprintln!("hushnote: {SAVE_FAILED}: {}", file.display());
         }
+    }
+
+    /// The recording ended with phrases still in the queue: say so in the session.
+    fn mark_untranscribed(&mut self) {
+        let Some(file) = self.rec_file().map(Path::to_path_buf) else { return };
+        let Some(i) = self.index_of(&file) else { return };
+        if self.meetings[i].incomplete {
+            return;
+        }
+        self.meetings[i].incomplete = true;
+        self.warned.insert(file);
+        self.save(i);
     }
 }
 
@@ -2441,7 +2492,7 @@ fn session_row(s: &Ui, i: usize) -> El {
     let selected = s.selected == Some(i);
     let marker = if s.rec_file() == Some(m.file.as_path()) {
         Some(P::rec())
-    } else if s.warned.contains(&m.file) {
+    } else if s.warned.contains(&m.file) || m.incomplete {
         Some(P::warn())
     } else if s.unseen.contains(&m.file) {
         Some(P::accent())
@@ -2635,7 +2686,9 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
     if m.lines.is_empty() {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
-        let hint = if s.is_live(m) && s.muted {
+        let hint = if m.incomplete && !s.is_live(m) {
+            INCOMPLETE
+        } else if s.is_live(m) && s.muted {
             "Your microphone seems muted: only silence comes from it. Unmute it on the microphone or in your sound settings, and recording picks up your voice by itself."
         } else if s.is_live(m) && s.lost.contains(&Speaker::Me) {
             "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
@@ -2646,11 +2699,15 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         } else {
             "No transcript yet. Press Record to start."
         };
-        let color = if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
+        let color = if m.incomplete && !s.is_live(m) { P::warn() } else if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
         lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(color).wrap().pl(84.0));
     }
     for (i, l) in m.lines.iter().enumerate() {
         lines = lines.child(line_view(i, l));
+    }
+    // After the lines: the transcript sticks to the bottom, so this stays in view.
+    if m.incomplete && !m.lines.is_empty() {
+        lines = lines.child(text(INCOMPLETE).font(sans(14.5, 400.0)).color(P::warn()).wrap().pl(84.0));
     }
     let centred_composer = row()
         .w_full()
@@ -4312,6 +4369,12 @@ fn scene_transcript(s: &mut Ui) {
     s.view = View::Transcript;
 }
 
+/// A session whose recording ended before every phrase was transcribed.
+fn scene_transcript_incomplete(s: &mut Ui) {
+    scene_transcript(s);
+    s.meetings[0].incomplete = true;
+}
+
 fn scene_recording(s: &mut Ui) {
     scene_demo(s);
     s.view = View::Transcript;
@@ -4643,6 +4706,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("demo", scene_demo),
             ("summary", scene_demo),
             ("transcript", scene_transcript),
+            ("transcript-incomplete", scene_transcript_incomplete),
             ("recording", scene_recording),
             ("recording-muted", scene_recording_muted),
             ("recording-muted-empty", scene_recording_muted_empty),
@@ -5080,6 +5144,107 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_while_the_speech_model_loads() {
+        let (mut ui, dir) = ui_with_session("close-load");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = false;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested(), "stays while the model loads");
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(!ui.close_due(0.0));
+        assert!(!ui.close_due(CLOSE_STALL_S + 1.0), "loading is not a stall");
+        assert!(!Meeting::load(&file).unwrap().incomplete);
+
+        // Ready after more than the stall: the phrase wait starts then, and the window says so.
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(ui.model_ready);
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_FINISHING));
+        let ready_at = CLOSE_STALL_S + 10.0;
+        assert!(!ui.close_due(ready_at));
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S - 1.0), "the wait started when the model was ready");
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S), "a phrase restarts the wait");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(ready_at + CLOSE_STALL_S + 1.0));
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete, "the transcript finished");
+
+        // Model ready, then no phrase: the stall ends, and the session says the rest is missing.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.meetings[0].lines.clear();
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(0.0));
+        assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(!Meeting::load(&file).unwrap().incomplete, "not before the app really ends");
+        ui.finish(QUIT_WAIT);
+        let saved = Meeting::load(&file).unwrap();
+        assert!(saved.incomplete);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(INCOMPLETE));
+
+        // Closing again while the model is still loading ends at once, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(ui.close_requested(), "closing again");
+        ui.finish(QUIT_WAIT);
+        assert!(Meeting::load(&file).unwrap().incomplete);
+
+        // The model fails while the close waits: nothing was transcribed, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(0.0));
+        assert!(Meeting::load(&file).unwrap().incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_does_not_say_text_is_missing() {
+        let (mut ui, dir) = ui_with_session("close-nosave");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = true;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        // The wait ends while the disk refuses to write: the app stays.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings.push(Meeting { file: blocker.join("a.md"), title: "Other".into(), ..Default::default() });
+        ui.unsaved.insert(blocker.join("a.md"));
+        assert!(!ui.close_due(CLOSE_STALL_S));
+        // It writes again, and the transcript finishes.
+        ui.meetings.pop();
+        ui.unsaved.clear();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
