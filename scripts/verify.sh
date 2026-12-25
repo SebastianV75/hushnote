@@ -556,13 +556,14 @@ PY
   mkdir -p "$models"
   truncate -s 739508576 "$models/parakeet-tdt-0.6b-v3-Q8_0.gguf"
   SYSTEM=(HTTPS_PROXY=http://127.0.0.1:9)
-  drive no-detector 1
+  drive no-detector 2 '[{"t":0.3,"type":"click","key":"nav-home"}]'
   shows no-detector setup-speech "1.2 MB"
-  drive no-detector-failed 5 '[{"t":0.5,"type":"click","key":"setup-speech"}]'
+  drive no-detector-failed 5 '[{"t":0.3,"type":"click","key":"nav-home"},{"t":0.6,"type":"click","key":"setup-speech"}]'
   shows no-detector-failed setup-speech "1.2 MB"
   SYSTEM=()
   truncate -s 1241056 "$models/silero-vad-v6.2-F32.gguf"
-  drive detector 1
+  drive detector 2 '[{"t":0.3,"type":"click","key":"nav-home"}]'
+  shows detector home
   ! grep -q '"setup-speech"' "$EVIDENCE/app/detector.json" || die "Home offers a download with nothing missing"
   printf 'ok: detector: nothing left to download\n'
   fresh_home
