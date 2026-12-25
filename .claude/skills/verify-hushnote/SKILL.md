@@ -24,12 +24,12 @@ scripts/verify.sh clean             # remove this task's evidence, once you no l
 
 ```bash
 export CARGO_TARGET_DIR=~/.cache/agent-scratch/hushnote-verify-$(basename "$PWD")/target
-touch src/main.rs && pesado hushnote:test -- cargo test --locked
+touch src/main.rs && heavy hushnote:test -- cargo test --locked
 ```
 
-`pesado` waits until the machine has room, so builds can run next to each other. Give each checkout
-its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `pesado`;
-it calls it on its own. Where `pesado` isn't installed, build one Hushnote at a time, with
+`heavy` waits until the machine has room, so builds can run next to each other. Give each checkout
+its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `heavy`;
+it calls it on its own. Where `heavy` isn't installed, build one Hushnote at a time, with
 `flock ~/.cache/agent-scratch/heavy-build-hushnote.lock`, `-j4` and 3 GB available in `free -g`;
 `verify.sh` does that too.
 
