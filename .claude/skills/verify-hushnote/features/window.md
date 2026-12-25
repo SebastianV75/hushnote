@@ -37,6 +37,29 @@ the update check is on: keep it off the network with `unshare -rn`.
 `scenes` draws made-up data, in 1280x840 and in 860x560, the smallest window. Check that nothing is
 cut or on top of something else. A change you can see gets before and after pictures.
 
+## Opening it again
+
+A second launch with the same home and settings shows the open window and ends. Pictures and scripts
+skip that, so they work with Hushnote open and prove nothing about it. To see it, open it twice in a
+compositor without a screen, never on the person's desktop:
+
+```bash
+E=~/.cache/agent-scratch/hushnote-verify-${VERIFY_TASK:-$(basename "$PWD")}
+scripts/verify.sh scenes home          # builds, and leaves the binary in $E/bin
+R=$(mktemp -d)                         # short: socket paths have a limit of 107 letters
+cat > $E/twice.sh <<S
+$E/bin/hushnote & sleep 3
+$E/bin/hushnote; echo "second launch: exit \$?"    # at once, exit 0
+sleep 1                                            # the window is made again
+swaymsg -t get_tree | grep -c '"name": "Hushnote"'    # 1 window
+swaymsg exit
+S
+echo "exec sh $E/twice.sh > $E/twice.log 2>&1" > $E/sway.conf
+env -i PATH=/usr/bin:/bin HOME=$E/home XDG_RUNTIME_DIR=$R WLR_BACKENDS=headless \
+  WLR_LIBINPUT_NO_DEVICES=1 sway -c $E/sway.conf
+cat $E/twice.log
+```
+
 ## Not covered
 
 Scenes and scripts have no real window: moving it, the clipboard, the file manager and

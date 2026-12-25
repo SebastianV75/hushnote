@@ -14,6 +14,7 @@ use crate::config::{Config, Summaries};
 use crate::destination::Destination;
 use crate::export;
 use crate::inhibit::Awake;
+use crate::instance::{self, Launch};
 use crate::llm::{self, Llm, Scope, clock};
 use crate::search;
 use crate::session::{Event, Line, Recording};
@@ -1856,6 +1857,16 @@ impl Ui {
             app.open();
         }
         false
+    }
+
+    /// Hushnote was opened again. A close still waiting for the transcript is called off; returns
+    /// whether there was one.
+    fn reopened(&mut self) -> bool {
+        let called_off = self.closing.take_if(|c| c.waiting).is_some();
+        if called_off {
+            self.status = None;
+        }
+        called_off
     }
 
     /// Whether a waiting close can end now: the work finished, or it took too long. A failed
@@ -4332,7 +4343,51 @@ fn scene_empty(s: &mut Ui) {
     s.status = None;
 }
 
-pub fn run(args: Vec<String>) {
+/// Whether the window has the keyboard.
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// Shows the window on the workspace the person is on. Compositors that accept the launcher's
+/// `token` focus it where it is; the others only mark it urgent, so then it is closed and opened
+/// again, which always lands in front.
+fn bring_forward(app: &AppHandle<Ui>, token: String) {
+    if !token.is_empty() {
+        app.activate(token);
+    }
+    for _ in 0..20 {
+        if FOCUSED.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.hide();
+    std::thread::sleep(Duration::from_millis(50)); // asked together, a hide and an open are just an open
+    app.open();
+}
+
+/// Said on the desktop, because a launch from the launcher has no terminal.
+fn open_but_not_answering() {
+    eprintln!("hushnote: it is already open and is not answering yet; waiting for it.");
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Hushnote", "Hushnote is already open", "It is not answering yet."])
+        .spawn();
+}
+
+pub fn run(args: Vec<String>) -> std::process::ExitCode {
+    // Pictures and scripts have no window to go back to, and run with Hushnote open.
+    let first = if rune::is_headless() {
+        None
+    } else {
+        let name = instance::name(&dirs::home_dir().unwrap_or_default(), &crate::config::config_path());
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+        match instance::claim(&name, &token, Duration::from_secs(5), Duration::from_secs(20), open_but_not_answering) {
+            Launch::First(listener) => listener,
+            Launch::Handed => return std::process::ExitCode::SUCCESS,
+            Launch::Stuck => {
+                eprintln!("hushnote: the open one never answered. End it and try again.");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    };
     let spec = AppSpec {
         min_size: Some((860.0, 560.0)),
         fonts: FONTS,
@@ -4383,9 +4438,20 @@ pub fn run(args: Vec<String>) {
         ],
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_close(on_close).on_quit(on_quit).keep_running();
+    let mut app = App::new(spec).on_focus(|_, on, _| FOCUSED.store(on, Ordering::Relaxed)).on_close(on_close).on_quit(on_quit).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
     let handle = app.handle();
+    if let Some(listener) = first {
+        let app = handle.clone();
+        instance::serve(listener, move |token, answer| {
+            // Answered from the window's thread: a stuck window must not look like a good launch.
+            app.update_if(move |s, _| {
+                answer();
+                s.reopened()
+            });
+            bring_forward(&app, token);
+        });
+    }
     // With Rune's flags (a screenshot, a script) there is nothing to save: the signals end the
     // process as usual.
     if args.is_empty() {
@@ -4394,6 +4460,7 @@ pub fn run(args: Vec<String>) {
         crate::shutdown::watch(move || app.quit(), QUIT_WAIT + Duration::from_secs(5));
     }
     app.init(move || Ui { app: Some(handle), ..Ui::new(Some(capsule)) }).args(args).run();
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -4581,6 +4648,29 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_again_calls_off_a_close_that_waits() {
+        let (mut ui, dir) = ui_with_session("reopen");
+        let file = ui.meetings[0].file.clone();
+        assert!(!ui.reopened(), "nothing was closing");
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert!(ui.reopened());
+        assert!(ui.status.is_none(), "it no longer says it is closing");
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(CLOSE_STALL_S * 2.0), "it stays open");
+        assert_eq!(Meeting::load(&file).unwrap().lines[0].text, "the last words");
+
+        // A close stopped by a failed save keeps saying so: there is still something to lose.
+        ui.closing = Some(Closing::default());
+        ui.warn(CLOSE_UNSAVED);
+        assert!(!ui.reopened());
+        assert!(ui.closing.is_some() && ui.status.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
