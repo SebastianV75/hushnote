@@ -4969,7 +4969,7 @@ mod tests {
     fn tab_reaches_the_controls_of_each_view_in_reading_order() {
         let cases: [(fn(&mut Ui), &[&str]); 4] = [
             (scene_home, &["nav-home", "nav-search", "nav-new", "new-mode", "nav-notebook", "home-new", "home-mode"]),
-            (scene_demo, &["nav-search", "subject-input", "view-transcript", "view-summary", "summary", "summarize", "summaries"]),
+            (scene_demo, &["nav-search", "subject-input", "view-transcript", "view-summary", "summary", "resummarize", "open-file"]),
             (scene_recording, &["notes-input", "language", "summaries", "stop"]),
             (scene_summary_waiting_host, &["view-summary", "waiting-yes", "waiting-no", "summaries"]),
         ];
@@ -4985,7 +4985,7 @@ mod tests {
     #[test]
     fn a_control_that_does_nothing_is_skipped_and_not_pressed() {
         let cases: [(fn(&mut Ui), &[&str]); 3] = [
-            (scene_recording, &["nav-new", "new-mode"]),
+            (scene_recording, &["nav-new", "nav-notebook"]),
             (scene_update_busy, &["nav-new", "update-install"]),
             (|s| (scene_home(s), s.updates.checking = true).1, &["update-check"]),
         ];
@@ -5070,12 +5070,13 @@ mod tests {
 
     #[test]
     fn a_question_keeps_the_keys_until_it_is_answered() {
-        let mut rt = window(scene_send_question);
+        let mut rt = window(scene_send_question_host);
         assert_eq!(focused(&rt).as_deref(), Some("send-no"), "the answer that changes nothing");
         assert_eq!(tab_stops(&mut rt), ["send-yes", "send-no"]);
         rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { cmd: true, ..Default::default() } });
         later(&mut rt);
         assert!(rt.state.search.is_none(), "Ctrl+F opens the search behind the question");
+        tab_to(&mut rt, "send-no");
         press(&mut rt, rune::Key::Enter);
         assert!(rt.state.question.is_none() && !rt.state.accepted());
     }
