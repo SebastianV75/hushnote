@@ -12,7 +12,8 @@ cd hushnote-0.3.1-linux-x86_64 && ./install.sh
 ```
 
 Open **Hushnote** from the launcher (Super + Space on Omarchy) or run `hushnote`. On first run,
-download the speech model from Home › Set up.
+download the speech model from Home › Set up. If it is already open, opening it again brings its
+window to you.
 
 From a clone of the repository, `scripts/install.sh` does the same with the code in the folder. It
 always builds with Cargo first (a release build, with the versions in `Cargo.lock`), which takes

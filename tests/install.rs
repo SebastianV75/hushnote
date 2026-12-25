@@ -188,6 +188,9 @@ fn the_release_tarball_installs_without_cargo() {
     assert!(!sandbox.0.join("no cargo/cargo-was-called").exists());
     let icon = "home/.local/share/icons/hicolor/256x256/apps/hushnote.png";
     assert_eq!(fs::read_to_string(sandbox.0.join(icon)).unwrap(), "logo");
+    // Without this the launcher gives no activation token, and opening Hushnote again can't focus it.
+    let entry = fs::read_to_string(sandbox.0.join("home/.local/share/applications/hushnote.desktop")).unwrap();
+    assert!(entry.lines().any(|l| l == "StartupNotify=true"), "{entry}");
     let home = sandbox.home();
     assert!(!home.keys().any(|f| f.to_string_lossy().contains(".hushnote-update-")), "{:?}", home.keys());
 }
