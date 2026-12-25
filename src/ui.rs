@@ -2416,7 +2416,7 @@ fn header(s: &Ui, title: &str, narrow: bool) -> El {
             }
         }
     }
-    let bar = row().key("header").w_full().min_h(56.0).px(24.0).py(8.0).gaps(8.0, 16.0).center_y().justify_between().child(crumbs).child(right);
+    let bar = row().key("header").w_full().min_h(56.0).px(24.0).py(12.0).gaps(8.0, 16.0).center_y().justify_between().child(crumbs).child(right);
     // The recording clock is short: it stays next to the title.
     if live { bar } else { bar.flex_wrap() }
 }
