@@ -110,7 +110,8 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   The app reads the model file once at start (and on a language switch) so the first meeting
   doesn't wait on the disk; that only fills the page cache.
 - **One-click setup (Home › Set up), as in Hex:** the speech model downloads from the app
-  (resumable, sha256-checked, with progress and Cancel; Silero VAD comes along), and the
+  (resumable, sha256-checked, with progress and Cancel; Silero VAD comes first, and alone if only
+  it is missing), and the
   composer offers Download instead of Record while it is missing. The summary model is pulled
   through Ollama's `/api/pull` with progress; if Ollama isn't running, Home says how to start it
   (`sudo pacman -S ollama && sudo systemctl enable --now ollama`). `src/models.rs`,
