@@ -92,6 +92,9 @@ pub struct Meeting {
     pub rescued: Option<PathBuf>,
     /// What was last written in that copy: with anything else in it, somebody edited it.
     pub rescued_text: String,
+    /// `source` has a text from outside that was taken in while a new one was being written, and
+    /// the new one replaced it here: the next save keeps it in a `(conflict)` copy.
+    pub replaces_outside: bool,
 }
 
 /// Written in the transcript when [`Meeting::incomplete`] is set.
@@ -352,8 +355,23 @@ impl Meeting {
     }
 
     /// The fields as a save would read them back, for comparing versions.
-    fn canonical(&self) -> Meeting {
+    pub fn canonical(&self) -> Meeting {
         Meeting { source: String::new(), ..Meeting::parse(&self.file, &self.generate()) }
+    }
+
+    /// Puts in a summary that took a while to write. `before` is the [`Meeting::canonical`] one there
+    /// was when it started: with another one here by now, that one came from outside.
+    pub fn put_summary(&mut self, before: &str, summary: String, by: String) {
+        let now = self.canonical().summary;
+        (self.summary, self.summary_by) = (summary, by);
+        self.replaces_outside |= now != before && now != self.canonical().summary;
+    }
+
+    /// The same as [`Meeting::put_summary`], for the review questions.
+    pub fn put_review(&mut self, before: &[Card], review: Vec<Card>) {
+        let now = self.canonical().review;
+        self.review = review;
+        self.replaces_outside |= now != before && now != self.canonical().review;
     }
 
     /// Writes the session if it changed, without overwriting what changed outside: an outside
@@ -364,6 +382,7 @@ impl Meeting {
     pub fn save(&mut self) -> Result<Saved, String> {
         // `write_changes` may replace the whole session
         let (rescued, text) = (self.rescued.take(), std::mem::take(&mut self.rescued_text));
+        let missing = !self.source.is_empty() && !self.file.exists();
         let result = self.write_changes();
         (self.rescued, self.rescued_text) = (rescued, text);
         match result {
@@ -380,7 +399,7 @@ impl Meeting {
                 // The file wasn't in this folder, which may be another one in the place of the
                 // person's: then this copy is what is left when theirs comes back.
                 let written = std::fs::File::open(&self.file).and_then(|f| f.sync_all());
-                if saved == Saved::Recreated {
+                if missing {
                     // With the same text as the file, `kept_copies` doesn't bring it up.
                     if copy.exists() {
                         let _ = write_atomic(&copy, &self.source);
@@ -459,22 +478,32 @@ impl Meeting {
             if !changed {
                 return Ok(Saved::Unchanged);
             }
+            let copy = if self.replaces_outside {
+                make_folder(self.file.parent().unwrap_or(Path::new("")))?;
+                Some(self.keep_replaced()?)
+            } else {
+                None
+            };
             self.write(self.to_markdown())?;
-            return Ok(Saved::Recreated);
+            return Ok(copy.map_or(Saved::Recreated, Saved::Conflict));
         };
         if disk == self.source {
             if !changed {
                 return Ok(Saved::Unchanged);
             }
+            let copy = if self.replaces_outside { Some(self.keep_replaced()?) } else { None };
             self.write(self.to_markdown())?;
-            return Ok(Saved::Written);
+            return Ok(copy.map_or(Saved::Written, Saved::Conflict));
         }
         if !is_session(&disk) {
             // No longer a session (or cut short mid-write): never take it in.
             if !changed {
                 return Ok(Saved::Unchanged);
             }
-            let copy = self.keep_copy(&disk)?;
+            let mut copy = self.keep_copy(&disk)?;
+            if self.replaces_outside {
+                copy = self.keep_replaced()?;
+            }
             self.write(self.to_markdown())?;
             return Ok(Saved::Conflict(copy));
         }
@@ -484,7 +513,8 @@ impl Meeting {
             return Ok(Saved::Reloaded);
         }
         let theirs = outside.canonical();
-        let mut conflict = false;
+        // What was replaced here is in the file too, unless they changed it again.
+        let mut conflict = self.replaces_outside;
         macro_rules! merge {
             ($($field:ident),*) => {$(
                 if ours.$field == base.$field {
@@ -496,6 +526,7 @@ impl Meeting {
         }
         merge!(title, mode, subject, date, duration_ms, notes, summary, summary_by, incomplete, review, questions, lines);
         let copy = if conflict { Some(self.keep_copy(&disk)?) } else { None };
+        self.replaces_outside = false;
         // From here the outside version is the base: it is merged in, or safe in the copy.
         self.source = disk;
         let md = self.to_markdown();
@@ -503,6 +534,13 @@ impl Meeting {
             self.write(md)?;
         }
         Ok(copy.map_or(Saved::Written, Saved::Conflict))
+    }
+
+    /// Keeps the file as last read or written, with the outside text that was replaced here.
+    fn keep_replaced(&mut self) -> Result<PathBuf, String> {
+        let copy = self.keep_copy(&self.source)?;
+        self.replaces_outside = false;
+        Ok(copy)
     }
 
     /// Writes `text`, an outside version of this session, next to it.
@@ -1291,6 +1329,7 @@ mod tests {
             source: String::new(),
             rescued: None,
             rescued_text: String::new(),
+            replaces_outside: false,
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
         assert_eq!(back.title, "Planning 'Q1'");
@@ -1825,6 +1864,35 @@ mod tests {
         assert_eq!(read(&copy), theirs);
         assert!(read(&m.file).contains("mine again"));
         assert_eq!(m.save(), Ok(Saved::Unchanged));
+    }
+
+    #[test]
+    fn an_outside_summary_that_was_replaced_is_kept_whatever_happened_to_the_file() {
+        type After = fn(&Meeting);
+        let cases: [(&str, After, &[&str]); 4] = [
+            ("as it was", |_| (), &["- outside"]),
+            ("changed again", |m| std::fs::write(&m.file, m.source.replace("- outside", "- outside, later")).unwrap(), &["- outside, later"]),
+            ("removed with its folder", |m| std::fs::remove_dir_all(m.file.parent().unwrap()).unwrap(), &["- outside"]),
+            ("no longer a session", |m| std::fs::write(&m.file, "now just my note\n").unwrap(), &["- outside", ""]), // "(conflict) (2)" sorts first
+        ];
+        for (name, after, want) in cases {
+            let (tmp, mut m) = annotated("replaced");
+            let folder = tmp.0.join("Work");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::rename(&m.file, folder.join("s.md")).unwrap();
+            m.file = folder.join("s.md");
+            let before = m.canonical().summary;
+            std::fs::write(&m.file, ANNOTATED.replace("- [ ] Task", "- outside")).unwrap();
+            assert_eq!(m.save(), Ok(Saved::Reloaded));
+            after(&m);
+            m.put_summary(&before, "- new".into(), "Test".into());
+            assert!(matches!(m.save(), Ok(Saved::Conflict(_))), "{name}");
+            let mut copies: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != m.file).collect();
+            copies.sort();
+            assert_eq!(copies.iter().map(|c| Meeting::load(c).unwrap().summary).collect::<Vec<_>>(), want, "{name}");
+            assert_eq!(Meeting::load(&m.file).unwrap().summary, "- new", "{name}");
+            assert_eq!(m.save(), Ok(Saved::Unchanged), "{name}");
+        }
     }
 
     #[test]
