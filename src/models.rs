@@ -1,6 +1,7 @@
 //! The speech models Hushnote can download in one click: the exact files Hex pins (same
 //! repositories, revisions and sha256), plus Silero VAD, which comes with every model.
-//! Downloads resume from a `.part` file and are checked before they are renamed into place.
+//! Downloads resume from a `.part` file, which only an answer that is the model may change, and are
+//! checked before they are renamed into place.
 
 use crate::config;
 use std::io::{ErrorKind, Read, Write};
@@ -95,7 +96,9 @@ impl Artifact {
         self.download_with(&VAD, HOST, &dir(), cancel, progress)
     }
 
-    /// [`Artifact::download`] from `host` to `dir`, with `detector` as the voice detector.
+    /// [`Artifact::download`] from `host` to `dir`, with `detector` as the voice detector. It goes
+    /// first: the app offers the download only while the model is missing, so a download canceled
+    /// after the model would leave no way to get the detector.
     fn download_with(
         &self,
         detector: &Artifact,
@@ -105,12 +108,20 @@ impl Artifact {
         progress: impl FnMut(u64, u64),
     ) -> Result<PathBuf, String> {
         let dest = dir.join(self.file);
-        if !self.installed_in(dir) {
-            self.fetch(&self.url(host), &dest, STALL, free_space, cancel, progress)?;
+        if self.installed_in(dir) {
+            return Ok(dest);
         }
         if self.file != detector.file && !detector.installed_in(dir) {
-            detector.fetch(&detector.url(host), &dir.join(detector.file), STALL, free_space, cancel, |_, _| {})?;
+            let result = detector.fetch(&detector.url(host), &dir.join(detector.file), STALL, free_space, cancel, |_, _| {});
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELED.into());
+            }
+            // Recording works without the detector, so its failure doesn't hold up the model.
+            if let Err(e) = result {
+                eprintln!("{}: {e}", detector.name);
+            }
         }
+        self.fetch(&self.url(host), &dest, STALL, free_space, cancel, progress)?;
         Ok(dest)
     }
 
@@ -143,7 +154,7 @@ impl Artifact {
             have = 0;
         }
         if have < self.bytes {
-            let messages = receive(url, have, self.bytes + 1, stall);
+            let messages = receive(url, have, self, stall);
             let Some(Message::Start { resumed }) = next(&messages, cancel)? else {
                 return Err("Download interrupted. Try again to resume it.".into());
             };
@@ -189,7 +200,7 @@ impl Artifact {
 
 /// What the connection's thread tells the download.
 enum Message {
-    /// The server answered; `resumed` if it goes on from where the partial file ends.
+    /// The server answered with the model; `resumed` if it goes on from where the partial file ends.
     Start { resumed: bool },
     Data(Vec<u8>),
 }
@@ -197,18 +208,27 @@ enum Message {
 /// Asks for `url` from byte `have` on, in a thread of its own: connecting and reading block, and
 /// the download has to answer Cancel meanwhile. The thread never touches the file, so one left
 /// behind by a canceled download can't get in the way of the next; it ends within `stall`.
-fn receive(url: &str, have: u64, limit: u64, stall: Duration) -> Receiver<Result<Message, String>> {
+fn receive(url: &str, have: u64, model: &Artifact, stall: Duration) -> Receiver<Result<Message, String>> {
     let (tx, rx) = sync_channel(4);
-    let url = url.to_string();
+    let (url, name, bytes) = (url.to_string(), model.name, model.bytes);
     std::thread::spawn(move || {
-        if let Err(e) = send_all(&url, have, limit, stall, &tx) {
+        if let Err(e) = send_all(&url, have, name, bytes, stall, &tx) {
             let _ = tx.send(Err(e));
         }
     });
     rx
 }
 
-fn send_all(url: &str, have: u64, limit: u64, stall: Duration, tx: &SyncSender<Result<Message, String>>) -> Result<(), String> {
+/// Says [`Message::Start`], which lets the partial file be touched, only once the answer is known to
+/// be the model: it has its size (`bytes`) and, if sent from the beginning, starts like one.
+fn send_all(
+    url: &str,
+    have: u64,
+    name: &str,
+    bytes: u64,
+    stall: Duration,
+    tx: &SyncSender<Result<Message, String>>,
+) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_resolve(Some(stall))
         .timeout_connect(Some(stall))
@@ -216,7 +236,8 @@ fn send_all(url: &str, have: u64, limit: u64, stall: Duration, tx: &SyncSender<R
         .timeout_per_write(Some(stall))
         .build()
         .into();
-    let mut request = agent.get(url);
+    // Not compressed: the length has to be the file's.
+    let mut request = agent.get(url).header("Accept-Encoding", "identity");
     if have > 0 {
         request = request.header("Range", &format!("bytes={have}-"));
     }
@@ -224,16 +245,41 @@ fn send_all(url: &str, have: u64, limit: u64, stall: Duration, tx: &SyncSender<R
         ureq::Error::Timeout(_) => "huggingface.co isn't answering. Check your connection and try again.".to_string(),
         e => format!("Couldn't reach huggingface.co: {e}"),
     })?;
-    if tx.send(Ok(Message::Start { resumed: response.status() == 206 })).is_err() {
+    let something_else = || {
+        let kept = if have > 0 { " What was already downloaded is kept." } else { "" };
+        format!("huggingface.co sent something that isn't {name}.{kept} Try again later.")
+    };
+    let resumed = response.status() == 206;
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let right_size = if resumed {
+        // "bytes 100-299/300": where it starts, where it ends and the size of the whole file.
+        header("content-range").is_some_and(|r| r.starts_with(&format!("bytes {have}-")) && r.ends_with(&format!("/{bytes}")))
+    } else {
+        header("content-length").is_none_or(|n| n == bytes.to_string())
+    };
+    if !right_size {
+        return Err(something_else());
+    }
+    let mut body = response.into_body().into_with_config().limit(bytes + 1).reader();
+    let interrupted = |e: std::io::Error| match ureq::Error::from(e) {
+        ureq::Error::Timeout(_) => "The download stopped: huggingface.co went quiet. Try again to resume it.".to_string(),
+        e => format!("Download interrupted ({e}). Try again to resume it."),
+    };
+    // Some proxies leave the length out, so an answer from the beginning also has to start as
+    // every model does.
+    let mut start = Vec::new();
+    if !resumed {
+        body.by_ref().take(4).read_to_end(&mut start).map_err(interrupted)?;
+        if start != b"GGUF" {
+            return Err(something_else());
+        }
+    }
+    if tx.send(Ok(Message::Start { resumed })).is_err() || tx.send(Ok(Message::Data(start))).is_err() {
         return Ok(()); // canceled
     }
-    let mut body = response.into_body().into_with_config().limit(limit).reader();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = body.read(&mut buf).map_err(|e| match ureq::Error::from(e) {
-            ureq::Error::Timeout(_) => "The download stopped: huggingface.co went quiet. Try again to resume it.".to_string(),
-            e => format!("Download interrupted ({e}). Try again to resume it."),
-        })?;
+        let n = body.read(&mut buf).map_err(interrupted)?;
         if n == 0 || tx.send(Ok(Message::Data(buf[..n].to_vec()))).is_err() {
             return Ok(());
         }
