@@ -151,7 +151,9 @@ the room, check that it says **Summary · Local** before you press Stop.
 "Local" is only this computer: the address in `llm_url`, in `~/.config/hushnote/config.json`, is
 `localhost`, `127.x.x.x` or `::1`. If you change it to another one, the app names that computer
 instead, and asks you before it sends anything there. Models that Ollama runs on its own servers
-(their name ends in `cloud`) are asked about too.
+(their name ends in `cloud`) are asked about too, and on another computer the question names both.
+If you use a proxy (`HTTP_PROXY`), what is for this computer never goes through it; what is for
+another computer does, unless it is in `NO_PROXY`, and the question doesn't name the proxy.
 
 <br>
 

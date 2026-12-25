@@ -1,6 +1,7 @@
 //! One-click setup of the local summary model through Ollama's own API: whether the server is
 //! up and has the model (`/api/tags`), and pulling it with progress (`/api/pull`).
 
+use crate::destination;
 use std::io::{BufRead, BufReader};
 
 /// The default summary model: Qwen3 4B Instruct 2507 (~2.5 GB), the smallest that writes
@@ -29,11 +30,13 @@ fn same_model(a: &str, b: &str) -> bool {
 }
 
 pub fn check(llm_url: &str, model: &str) -> State {
+    let url = format!("{}/api/tags", base(llm_url));
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(destination::proxy(&url))
         .timeout_global(Some(std::time::Duration::from_secs(3)))
         .build()
         .into();
-    let Ok(response) = agent.get(&format!("{}/api/tags", base(llm_url))).call() else {
+    let Ok(response) = agent.get(&url).call() else {
         return State::NotRunning;
     };
     let Ok(json) = response.into_body().read_json::<serde_json::Value>() else {
@@ -48,7 +51,10 @@ pub fn check(llm_url: &str, model: &str) -> State {
 
 /// Pulls `model`; `progress` gets the bytes so far and the total of the layer being fetched.
 pub fn pull(llm_url: &str, model: &str, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
-    let response = ureq::post(&format!("{}/api/pull", base(llm_url)))
+    let url = format!("{}/api/pull", base(llm_url));
+    let agent: ureq::Agent = ureq::Agent::config_builder().proxy(destination::proxy(&url)).build().into();
+    let response = agent
+        .post(&url)
         .send_json(serde_json::json!({ "model": model, "stream": true }))
         .map_err(|e| format!("Couldn't reach Ollama: {e}"))?;
     let reader = BufReader::new(response.into_body().into_with_config().limit(u64::MAX).reader());
