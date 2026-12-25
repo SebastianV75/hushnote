@@ -28,6 +28,10 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
 - Edits are really saved, in `$E/home/notes/`. Read the file: the picture alone doesn't show that.
   `app` starts again from a fresh home.
 
+The throwaway home already has settings. To see a first run, as `app` does with the system in English,
+delete `$E/home/.config/hushnote/config.json`. `verify.sh run` passes no `LANG`, so it starts in Spanish, and
+the update check is on: keep it off the network with `unshare -rn`.
+
 ## Look at it
 
 `scenes` draws made-up data, in 1280x840 and in 860x560, the smallest window. Check that nothing is
