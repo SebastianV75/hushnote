@@ -20,7 +20,7 @@ use crate::llm::{self, Llm, Scope, clock};
 use crate::run::Job;
 use crate::search;
 use crate::session::{Event, Line, Recording};
-use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
+use crate::store::{self, Card, Meeting, Mode, Saved, Turn, INCOMPLETE};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
@@ -120,10 +120,13 @@ const AUTOSAVE_S: f64 = 2.0;
 /// arrive constantly). A crash loses up to this interval plus the phrase still being spoken and
 /// whatever is queued for transcription.
 const REC_AUTOSAVE_S: f64 = 15.0;
-/// On close the app waits for the transcript, giving up after this long without a new phrase,
-/// or after [`CLOSE_MAX_S`] in all.
+/// On close the app waits for the transcript, giving up after this long without a new phrase
+/// once the speech model is ready, or after [`CLOSE_MAX_S`] in all. Loading the model does not
+/// count as a stall: that wait starts when [`Event::Ready`] arrives.
 const CLOSE_STALL_S: f64 = 60.0;
 const CLOSE_MAX_S: f64 = 600.0;
+const CLOSE_LOADING: &str = "Loading the speech model; Hushnote closes when the transcript is done. Close again to quit now and lose the rest.";
+const CLOSE_FINISHING: &str = "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest.";
 /// How long the last phrases may take when the app is told to end from outside. What was already
 /// transcribed is saved before waiting: a logout may allow as little as two seconds.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
@@ -377,6 +380,9 @@ pub struct Ui {
     lost: Vec<Speaker>,
     /// The microphone delivers only exact silence.
     muted: bool,
+    /// The speech model of the current recording is loaded. True while idle, so a close that
+    /// is not waiting on a load keeps the usual stall.
+    model_ready: bool,
     /// Keeps the screen awake while `rec` is live (released by `stop_recording`, `Finished` and `relaunch`).
     awake: Awake,
     /// The app clock, in seconds, as of the last poll.
@@ -484,6 +490,7 @@ impl Ui {
             rec: Rec::Idle,
             lost: Vec::new(),
             muted: false,
+            model_ready: true,
             awake: Awake::system(),
             now: 0.0,
             events: mpsc::channel(),
@@ -767,6 +774,7 @@ impl Ui {
                 }
             }
         }
+        self.retry_relocations();
     }
 
     fn index_of(&self, file: &Path) -> Option<usize> {
@@ -843,6 +851,10 @@ impl Ui {
                 }
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match saved {
+                    // The path goes first: the footer cuts what doesn't fit.
+                    Saved::Conflict(copy) if copy.parent() != file.parent() => {
+                        self.warn(format!("{} was edited, so it stays there. {} was saved without that edit.", tilde(&copy), name(&file)))
+                    }
                     Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
                     Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
                     Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
@@ -850,6 +862,7 @@ impl Ui {
             }
             Err(e) => {
                 self.unsaved.insert(file);
+                self.dirty.get_or_insert(self.now);
                 self.warn(format!("{SAVE_FAILED}: {e}"));
             }
         }
@@ -875,7 +888,8 @@ impl Ui {
                 self.try_relocate(&file);
             }
         }
-        self.dirty = None;
+        // What couldn't be saved is tried again, also from Home or another session.
+        self.dirty = (!self.unsaved.is_empty()).then_some(self.now);
     }
 
     /// Saves what changed once it has waited long enough (longer while recording). Returns how
@@ -902,6 +916,7 @@ impl Ui {
             }
             return Some(wait);
         }
+        self.dirty = None;
         None
     }
 
@@ -917,13 +932,14 @@ impl Ui {
         };
         let mut busy = vec![self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
         busy.extend(self.titling.iter().map(|(file, _)| Some(file.as_path())));
-        if !store::may_relocate(file, &busy) {
+        if !store::may_relocate(file, &busy) || self.unsaved.contains(file) {
             self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         self.relocate_pending.remove(file);
         self.save(i); // take in outside edits before the file moves
         if self.unsaved.contains(file) {
+            self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         let taken: Vec<PathBuf> = self.meetings.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.file.clone()).collect();
@@ -1097,6 +1113,7 @@ impl Ui {
             Ok(handle) => {
                 self.lost.clear();
                 self.muted = false;
+                self.model_ready = false;
                 self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
@@ -1123,7 +1140,7 @@ impl Ui {
                 self.save(i);
             }
             self.rec = Rec::Finishing { offset_ms, end_ms, file };
-            self.inform("Finishing the transcript…");
+            self.inform(if self.model_ready { "Finishing the transcript…" } else { "Loading the speech model…" });
         }
         set_meter(&self.meters.me, 0.0);
         set_meter(&self.meters.them, 0.0);
@@ -1544,8 +1561,21 @@ impl Ui {
             };
             let target = self.rec_file().and_then(|f| self.index_of(f));
             match event {
+                Event::Ready => {
+                    self.model_ready = true;
+                    let waiting = self.closing.as_mut().map(|c| {
+                        c.heard = None; // the wait for a phrase starts now
+                        c.waiting
+                    });
+                    if waiting == Some(true) {
+                        self.warn(CLOSE_FINISHING);
+                    } else if waiting.is_none() && matches!(self.rec, Rec::Finishing { .. }) {
+                        self.inform("Finishing the transcript…");
+                    }
+                }
                 Event::Line(mut line) => {
                     line.t_ms += offset;
+                    self.model_ready = true;
                     if let Some(c) = &mut self.closing {
                         c.heard = None;
                     }
@@ -1578,11 +1608,15 @@ impl Ui {
                     }
                 }
                 Event::Failed(e) => {
+                    self.model_ready = true; // it will not load: don't keep waiting as if it were
                     if let Some(f) = self.rec_file().map(Path::to_path_buf) {
                         self.warned.insert(f);
                     }
                     // Don't let the user talk to a recording that keeps nothing.
                     self.stop_recording();
+                    if self.closing.is_some() {
+                        self.mark_untranscribed(); // the app may end before anyone reads why
+                    }
                     self.warn(e);
                 }
                 Event::Error(e) => {
@@ -1593,6 +1627,7 @@ impl Ui {
                 }
                 Event::Finished => {
                     self.rec = Rec::Idle;
+                    self.model_ready = true;
                     self.awake.set(false);
                     if !self.status.as_ref().is_some_and(|s| s.1) {
                         self.status = None;
@@ -1994,7 +2029,7 @@ impl Ui {
             self.dirty.get_or_insert(self.now); // the autosave keeps trying
         }
         self.warn(if pending {
-            "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
+            if self.model_ready { CLOSE_FINISHING } else { CLOSE_LOADING }
         } else {
             CLOSE_UNSAVED
         });
@@ -2018,6 +2053,7 @@ impl Ui {
     /// save keeps the app open until it is closed again.
     fn close_due(&mut self, t: f64) -> bool {
         let idle = matches!(self.rec, Rec::Idle);
+        let model_ready = self.model_ready;
         let Some(c) = &mut self.closing else { return false };
         if !c.waiting {
             if self.unsaved.is_empty() {
@@ -2026,9 +2062,14 @@ impl Ui {
             return false;
         }
         let since = *c.since.get_or_insert(t);
-        let heard = *c.heard.get_or_insert(t);
-        if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
-            return false;
+        if !idle && t - since < CLOSE_MAX_S {
+            if !model_ready {
+                return false; // still loading: the phrase wait has not started
+            }
+            let heard = *c.heard.get_or_insert(t);
+            if t - heard < CLOSE_STALL_S {
+                return false;
+            }
         }
         c.waiting = false;
         c.skip_wait = true;
@@ -2067,10 +2108,29 @@ impl Ui {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.drain() {
+            self.save_current(); // what arrived during the last sleep
+        }
         self.retry_unsaved();
+        // Only here: until now the app could still stay open and get the rest.
+        if !matches!(self.rec, Rec::Idle) {
+            self.mark_untranscribed();
+        }
         for file in &self.unsaved {
             eprintln!("hushnote: {SAVE_FAILED}: {}", file.display());
         }
+    }
+
+    /// The recording ended with phrases still in the queue: say so in the session.
+    fn mark_untranscribed(&mut self) {
+        let Some(file) = self.rec_file().map(Path::to_path_buf) else { return };
+        let Some(i) = self.index_of(&file) else { return };
+        if self.meetings[i].incomplete {
+            return;
+        }
+        self.meetings[i].incomplete = true;
+        self.warned.insert(file);
+        self.save(i);
     }
 }
 
@@ -2456,7 +2516,7 @@ fn session_row(s: &Ui, i: usize) -> El {
     let selected = s.selected == Some(i);
     let marker = if s.rec_file() == Some(m.file.as_path()) {
         Some(P::rec())
-    } else if s.warned.contains(&m.file) {
+    } else if s.warned.contains(&m.file) || m.incomplete {
         Some(P::warn())
     } else if s.unseen.contains(&m.file) {
         Some(P::accent())
@@ -2650,7 +2710,9 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
     if m.lines.is_empty() {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
-        let hint = if s.is_live(m) && s.muted {
+        let hint = if m.incomplete && !s.is_live(m) {
+            INCOMPLETE
+        } else if s.is_live(m) && s.muted {
             "Your microphone seems muted: only silence comes from it. Unmute it on the microphone or in your sound settings, and recording picks up your voice by itself."
         } else if s.is_live(m) && s.lost.contains(&Speaker::Me) {
             "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
@@ -2661,11 +2723,15 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         } else {
             "No transcript yet. Press Record to start."
         };
-        let color = if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
+        let color = if m.incomplete && !s.is_live(m) { P::warn() } else if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
         lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(color).wrap().pl(84.0));
     }
     for (i, l) in m.lines.iter().enumerate() {
         lines = lines.child(line_view(i, l));
+    }
+    // After the lines: the transcript sticks to the bottom, so this stays in view.
+    if m.incomplete && !m.lines.is_empty() {
+        lines = lines.child(text(INCOMPLETE).font(sans(14.5, 400.0)).color(P::warn()).wrap().pl(84.0));
     }
     let centred_composer = row()
         .w_full()
@@ -4361,6 +4427,12 @@ fn scene_transcript(s: &mut Ui) {
     s.view = View::Transcript;
 }
 
+/// A session whose recording ended before every phrase was transcribed.
+fn scene_transcript_incomplete(s: &mut Ui) {
+    scene_transcript(s);
+    s.meetings[0].incomplete = true;
+}
+
 fn scene_recording(s: &mut Ui) {
     scene_demo(s);
     s.view = View::Transcript;
@@ -4692,6 +4764,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("demo", scene_demo),
             ("summary", scene_demo),
             ("transcript", scene_transcript),
+            ("transcript-incomplete", scene_transcript_incomplete),
             ("recording", scene_recording),
             ("recording-muted", scene_recording_muted),
             ("recording-muted-empty", scene_recording_muted_empty),
@@ -4887,8 +4960,10 @@ mod tests {
 
     /// A UI over one saved session in a scratch folder.
     fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut m = Meeting::new(&dir, Mode::Meeting);
         m.notes = "notes".into();
         m.summary = "- [ ] old summary".into();
@@ -5127,6 +5202,107 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_while_the_speech_model_loads() {
+        let (mut ui, dir) = ui_with_session("close-load");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = false;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested(), "stays while the model loads");
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(!ui.close_due(0.0));
+        assert!(!ui.close_due(CLOSE_STALL_S + 1.0), "loading is not a stall");
+        assert!(!Meeting::load(&file).unwrap().incomplete);
+
+        // Ready after more than the stall: the phrase wait starts then, and the window says so.
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(ui.model_ready);
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_FINISHING));
+        let ready_at = CLOSE_STALL_S + 10.0;
+        assert!(!ui.close_due(ready_at));
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S - 1.0), "the wait started when the model was ready");
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S), "a phrase restarts the wait");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(ready_at + CLOSE_STALL_S + 1.0));
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete, "the transcript finished");
+
+        // Model ready, then no phrase: the stall ends, and the session says the rest is missing.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.meetings[0].lines.clear();
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(0.0));
+        assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(!Meeting::load(&file).unwrap().incomplete, "not before the app really ends");
+        ui.finish(QUIT_WAIT);
+        let saved = Meeting::load(&file).unwrap();
+        assert!(saved.incomplete);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(INCOMPLETE));
+
+        // Closing again while the model is still loading ends at once, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(ui.close_requested(), "closing again");
+        ui.finish(QUIT_WAIT);
+        assert!(Meeting::load(&file).unwrap().incomplete);
+
+        // The model fails while the close waits: nothing was transcribed, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(0.0));
+        assert!(Meeting::load(&file).unwrap().incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_does_not_say_text_is_missing() {
+        let (mut ui, dir) = ui_with_session("close-nosave");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = true;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        // The wait ends while the disk refuses to write: the app stays.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings.push(Meeting { file: blocker.join("a.md"), title: "Other".into(), ..Default::default() });
+        ui.unsaved.insert(blocker.join("a.md"));
+        assert!(!ui.close_due(CLOSE_STALL_S));
+        // It writes again, and the transcript finishes.
+        ui.meetings.pop();
+        ui.unsaved.clear();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6484,5 +6660,149 @@ mod tests {
         assert!(saved.lines.len() >= live_lines);
         assert!(saved.duration_ms >= 20_000);
         assert!(saved.lines.windows(2).all(|w| w[0].t_ms <= w[1].t_ms));
+    }
+
+    /// `recording_ui` in a notes folder the app has open, already saved once.
+    fn open_folder(tag: &str) -> (Ui, PathBuf, PathBuf) {
+        let (mut ui, dir) = recording_ui(tag);
+        store::list(&dir);
+        hear(&mut ui, "before");
+        ui.save_current();
+        let moved = dir.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        (ui, dir, moved)
+    }
+
+    #[test]
+    fn a_folder_moved_while_recording_keeps_every_phrase_and_says_where() {
+        let (mut ui, dir, moved) = open_folder("moved-rec");
+        ui.now = 100.0;
+        hear(&mut ui, "after the move");
+        assert_eq!(ui.autosave(100.0 + REC_AUTOSAVE_S), Some(REC_AUTOSAVE_S));
+        assert!(matches!(ui.rec, Rec::Live { .. }) && !dir.exists());
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert!(ui.status.as_ref().unwrap().0.contains("kept in ") && copy.starts_with(crate::config::unsaved_dir()));
+        ui.stop_recording();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 2_000, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.finish(QUIT_WAIT); // told to end by the system
+        assert_eq!(Meeting::load(&copy).unwrap().lines.len(), 3);
+        assert_eq!(Meeting::load(&moved.join("a.md")).unwrap().lines.len(), 1);
+        assert!(!dir.exists());
+        // It comes back with the app open.
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.dirty = Some(200.0);
+        assert_eq!(ui.autosave(300.0), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 3);
+        assert!(!copy.exists() && ui.status.as_ref().is_none_or(|s| !s.0.starts_with(SAVE_FAILED)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_moved_while_summarizing_or_closing_keeps_the_work() {
+        let (mut ui, dir, moved) = open_folder("moved-sum");
+        ui.rec = Rec::Idle;
+        let file = dir.join("a.md");
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file, Ok("the summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert_eq!(Meeting::load(&copy).unwrap().summary, "the summary");
+        ui.notes = TextEdit::new("typed last");
+        assert!(!ui.close_requested(), "stays once to say so");
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "typed last");
+        assert!(ui.close_requested());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again_from_home() {
+        let (mut ui, dir, moved) = open_folder("moved-home");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.dirty = Some(0.0);
+        ui.go_home();
+        assert!(ui.dirty.is_some() && !ui.unsaved.is_empty());
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(ui.now + AUTOSAVE_S), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "latest");
+        assert!(ui.dirty.is_none() && ui.unsaved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edited_copy_is_named_with_its_folder() {
+        let (mut ui, dir, moved) = open_folder("moved-edited");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.save(0);
+        let copy = ui.meetings[0].rescued.clone().unwrap();
+        std::fs::write(&copy, "by hand").unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.save(0);
+        let said = &ui.status.as_ref().unwrap().0;
+        assert!(said.starts_with(&tilde(&copy)) && said.contains("a.md was saved"), "{said}");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "by hand");
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_subject_or_title_change_while_unsaved_moves_the_file_when_the_folder_returns() {
+        // Subject change while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-subject");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].subject = "Calculus I".into();
+        ui.subject_touched = true;
+        ui.dirty = Some(0.0);
+        assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S));
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "relocation waits until the save works");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        // Retrying relocations while still unsaved must not bring back a dismissed warning.
+        ui.status = None;
+        ui.retry_relocations();
+        assert!(ui.status.is_none());
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.starts_with(dir.join("Calculus I")), "moved into subject folder: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().subject, "Calculus I");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Title from summary while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-title");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].title = "Meeting on Nov 17, 10:00".into();
+        ui.now = 50.0;
+        let job = Job::default();
+        ui.titling.push((old.clone(), job.clone()));
+        ui.title_job.insert(old.clone(), job.clone());
+        ui.llm.0.send(LlmMsg::Title(old.clone(), job, Some("Budget review".into()))).unwrap();
+        ui.drain();
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "title relocation waits until the save works");
+        assert!(ui.dirty.is_some(), "autosave is scheduled to retry the failed title save");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        assert_eq!(Meeting::load(&copy).unwrap().title, "Budget review");
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(50.0 + AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.file_name().unwrap().to_string_lossy().ends_with("Budget review.md"), "renamed to title: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().title, "Budget review");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

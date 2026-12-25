@@ -5,9 +5,10 @@ into phrases, transcribes them and saves the session when it ends.
 
 ## Check it
 
-- `cargo test --locked` covers cutting phrases, saving, and ending on a signal in the middle of a
-  recording. Start there, and add the test for what you changed.
-- `scripts/verify.sh scenes recording recording-muted recording-muted-empty transcript` shows the
+- `cargo test --locked` covers cutting phrases, saving, ending on a signal in the middle of a
+  recording, and closing while the speech model is still loading. Start there, and add the test
+  for what you changed.
+- `scripts/verify.sh scenes recording recording-muted recording-muted-empty transcript transcript-incomplete` shows the
   screens with made-up data. `scripts/verify.sh run --capsule --snap capsule.png` draws the capsule;
   add `--scene muted` for the one with the microphone muted.
 - `scripts/verify.sh app` checks that the command line says what is wrong when the file or the
