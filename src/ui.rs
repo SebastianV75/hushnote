@@ -412,6 +412,8 @@ pub struct Ui {
     /// Whether the Ask scope is all the classes of the subject (when that is possible).
     ask_all: bool,
     asking: Option<Asking>,
+    /// Clear asked to delete the saved questions of the open session.
+    clearing: bool,
     /// A message for the footer, and whether it is a warning.
     status: Option<(String, bool)>,
     /// Meetings with something new (a summary arrived while looking elsewhere).
@@ -502,6 +504,7 @@ impl Ui {
             ask_input: TextEdit::new(""),
             ask_all: false,
             asking: None,
+            clearing: false,
             status: None,
             unseen: HashSet::new(),
             warned: HashSet::new(),
@@ -963,6 +966,7 @@ impl Ui {
         self.selected = None;
         self.notebook = None;
         self.nb_review = false;
+        self.clearing = false;
     }
 
     /// Shows the cover of the notebook `key` (`store::Group::key`).
@@ -972,6 +976,7 @@ impl Ui {
         self.notebook = Some(key.to_string());
         self.nb_review = false;
         self.reset_review();
+        self.clearing = false;
     }
 
     /// The group on the cover on screen, if it still has sessions.
@@ -1006,6 +1011,7 @@ impl Ui {
         self.reset_review();
         self.ask_all = false;
         self.ask_input = TextEdit::new("");
+        self.clearing = false;
         let file = self.meetings[i].file.clone();
         self.unseen.remove(&file);
     }
@@ -1213,7 +1219,29 @@ impl Ui {
         });
     }
 
+    /// Asks before deleting the saved questions. Nothing is written until the person says yes.
     fn clear_questions(&mut self) {
+        let Some(i) = self.selected else { return };
+        if self.asking.is_some() || self.meetings[i].questions.is_empty() {
+            return;
+        }
+        self.clearing = true;
+    }
+
+    /// Whether the Ask view is waiting for an answer to Clear.
+    fn asks_to_clear(&self) -> bool {
+        self.clearing && self.asking.is_none() && self.current().is_some_and(|m| !m.questions.is_empty())
+    }
+
+    /// "Delete", or anything else, which leaves the questions as they were.
+    fn answer_clear(&mut self, yes: bool) {
+        if !self.clearing {
+            return;
+        }
+        self.clearing = false;
+        if !yes {
+            return;
+        }
         let Some(i) = self.selected else { return };
         if self.asking.is_some() || self.meetings[i].questions.is_empty() {
             return;
@@ -2110,6 +2138,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(main_panel(s, narrow))
         .children(s.menu.map(|at| summaries_menu(s, at)))
         .children(s.question.as_ref().map(send_question))
+        .children(s.asks_to_clear().then(clear_question))
 }
 
 fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl Fn(&mut Ui) + 'static) -> El {
@@ -3062,7 +3091,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     }
     bar = bar.child(summaries_chip(s));
     if !m.questions.is_empty() && !busy {
-        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Delete the questions and answers saved in this session."));
+        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Asks before deleting the questions and answers saved in this session."));
     }
     bar = bar.child(el().grow(1.0));
     bar = bar.child(if s.asking.as_ref().is_some_and(|a| a.file == m.file) {
@@ -3903,6 +3932,40 @@ fn send_question(q: &Question) -> El {
     el().key("send-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
 }
 
+/// The question before Clear deletes the saved questions, over the window.
+fn clear_question() -> El {
+    let (yes, no) = (|s: &mut Ui| s.answer_clear(true), |s: &mut Ui| s.answer_clear(false));
+    let buttons = row()
+        .w_full()
+        .pt(6.0)
+        .gap(10.0)
+        .child(el().grow(1.0))
+        .child(with_keys(plain_button("clear-no", "Keep", no), no).autofocus())
+        .child(with_keys(plain_button("clear-yes", "Delete", yes), yes));
+    let panel = col()
+        .key("clear-question")
+        .role("dialog")
+        .label("Delete the saved questions?")
+        .modal(true, no)
+        .w(460.0)
+        .px(22.0)
+        .py(22.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(P::raised())
+        .border(1.0, P::line())
+        .child(text("Delete the saved questions?").font(sans(17.0, 600.0)).color(P::text()).wrap().w_full())
+        .child(
+            text("The questions and answers in this session will be taken out of its notes.")
+                .font(sans(14.0, 400.0).lh(21.0))
+                .color(P::secondary())
+                .wrap()
+                .w_full(),
+        )
+        .child(buttons);
+    el().key("clear-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
+}
+
 /// The same question on the Summary view, when the recording ended and the summary waits for it.
 fn waiting_question(s: &Ui, m: &Meeting) -> El {
     let (provider, to) = (s.config.summaries, s.destination());
@@ -4297,6 +4360,12 @@ fn scene_ask(s: &mut Ui) {
     s.view = View::Ask;
 }
 
+/// Clear asked to delete the saved questions of the Ask view.
+fn scene_ask_clear(s: &mut Ui) {
+    scene_ask(s);
+    s.clear_questions();
+}
+
 /// The notebooks sidebar: Calculus I open with a class selected, Biology 101 closed, Meetings open.
 fn scene_notebooks(s: &mut Ui) {
     scene_class(s);
@@ -4578,6 +4647,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("review", scene_review),
             ("review-revealed", scene_review_revealed),
             ("ask", scene_ask),
+            ("ask-clear", scene_ask_clear),
             ("notebooks", scene_notebooks),
             ("notebook", scene_notebook),
             ("notebook-review", scene_notebook_review),
@@ -5581,7 +5651,59 @@ mod tests {
         assert_eq!(ui.ask_input.text, "Who owns pricing?");
         assert!(ui.status.as_ref().unwrap().1);
         ui.clear_questions();
+        assert!(ui.asks_to_clear() && ui.meetings[0].questions.len() == 1, "Clear asks first");
+        ui.answer_clear(true);
         assert!(ui.meetings[0].questions.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_saved_questions_asks_first_and_writes_the_file() {
+        let (mut ui, dir) = ui_with_session("clear-ask");
+        ui.meetings[0].questions = vec![Turn { question: "When is the invoice due?".into(), answer: "On Friday.".into(), scope: String::new() }];
+        ui.save(0);
+        let file = ui.meetings[0].file.clone();
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        assert!(ui.asks_to_clear(), "Clear asks first");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+        assert!(on_disk().contains("When is the invoice due?"), "asking does not write");
+
+        ui.answer_clear(false);
+        assert!(!ui.clearing && ui.meetings[0].questions.len() == 1, "Keep leaves them");
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        ui.answer_clear(true);
+        assert!(!ui.clearing && ui.meetings[0].questions.is_empty());
+        let md = on_disk();
+        assert!(!md.contains("hushnote:questions") && !md.contains("When is the invoice due?"), "Delete writes the file");
+
+        ui.meetings[0].questions = vec![Turn { question: "Who owns pricing?".into(), answer: "Maya.".into(), scope: String::new() }];
+        ui.save(0);
+        ui.clear_questions();
+        ui.go_home();
+        assert!(!ui.clearing, "leaving the session drops the question");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+
+        ui.select(0);
+        ui.asking = Some(Asking { file: file.clone(), question: "When?".into(), scope: String::new(), partial: String::new() });
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear while an answer is being written");
+        ui.asking = None;
+        ui.meetings[0].questions.clear();
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear when there are no questions");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_clear_question_fits_in_the_smallest_window() {
+        let at = laid_out(scene_ask_clear, (860.0, 560.0));
+        let d = at["clear-question"];
+        assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= 860.0 && d[1] + d[3] <= 560.0, "{d:?}");
+        assert!(at.contains_key("clear-no") && at.contains_key("clear-yes") && at.contains_key("clear-scrim"));
     }
 
     #[test]
