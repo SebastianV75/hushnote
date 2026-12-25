@@ -446,7 +446,7 @@ app_flow() {
     {\"t\":3.3,\"type\":\"key\",\"name\":\"End\",\"cmd\":true},
     {\"t\":3.5,\"type\":\"type\",\"text\":\" today\"},
     {\"t\":5,\"type\":\"click\",\"key\":\"view-summary\"},
-    {\"t\":5.5,\"type\":\"click\",\"key\":\"task-6\"}]"
+    {\"t\":5.5,\"type\":\"click\",\"key\":\"task-6-Ana sends the invoice\"}]"
   saved "Ask about the invoice today"
   saved "- [x] Ana sends the invoice · Friday"
   saved "the zanahoria budget first"
