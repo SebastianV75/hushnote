@@ -23,11 +23,15 @@ scripts/verify.sh clean             # remove this task's evidence, once you no l
 `app` is a smoke test. Also run the Rust tests:
 
 ```bash
-flock ~/.cache/agent-scratch/heavy-build-hushnote.lock -c 'touch src/main.rs && cargo test --locked -j4'
+export CARGO_TARGET_DIR=~/.cache/agent-scratch/hushnote-verify-$(basename "$PWD")/target
+touch src/main.rs && pesado hushnote:test -- cargo test --locked
 ```
 
-The lock lets one Hushnote build run at a time. Other projects build too, so wait if `free -g` shows
-less than 3 GB available; `verify.sh` does both on its own.
+`pesado` waits until the machine has room, so builds can run next to each other. Give each checkout
+its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `pesado`;
+it calls it on its own. Where `pesado` isn't installed, build one Hushnote at a time, with
+`flock ~/.cache/agent-scratch/heavy-build-hushnote.lock`, `-j4` and 3 GB available in `free -g`;
+`verify.sh` does that too.
 
 ## What to check
 

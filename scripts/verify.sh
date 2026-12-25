@@ -76,7 +76,7 @@ EOF
     clean)
       cat <<'EOF'
 Usage: scripts/verify.sh clean [--dry-run]
-Removes this task's evidence folder. --dry-run only lists what it would remove and keep.
+Removes this task's evidence folder, with its build. --dry-run only lists what it would remove and keep.
 
 Examples:
   scripts/verify.sh clean --dry-run
@@ -121,8 +121,12 @@ cmd_doctor() {
   printf 'status: ok\n'
 }
 
-# Other projects may be building too, and a build needs about 3 GB to spare.
-wait_for_memory() {
+# Without `pesado`: one Hushnote build at a time, and only with about 3 GB to spare.
+wait_for_turn() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${SCRATCH_ROOT}/heavy-build-hushnote.lock"
+    flock -n 9 || { printf 'waiting for another Hushnote build...\n'; flock 9; }
+  fi
   local free_kb told=0
   while free_kb=$(awk '/^MemAvailable:/ {print $2}' "${MEMINFO:-/proc/meminfo}" 2>/dev/null) && [[ -n "$free_kb" && "$free_kb" -lt 3145728 ]]; do
     [[ "$told" -eq 1 ]] || printf 'waiting for 3 GB of free memory...\n'
@@ -131,20 +135,26 @@ wait_for_memory() {
   done
 }
 
-# Builds this checkout and keeps a copy of the binary in the evidence folder. Cargo's target
-# folder may be shared between checkouts (build.target-dir), so target/debug/hushnote may not
-# exist here, or may be another branch's by the time it runs.
+# Builds this checkout and keeps a copy of the binary in the evidence folder. `pesado`, where it is
+# installed, starts the build when the machine has room, next to other builds. For that each task
+# has its own target folder: in a shared one (build.target-dir) they would overwrite each other's
+# binary. Only one build writes to a folder at a time, also if CARGO_TARGET_DIR is shared.
 build() {
   mkdir -p "$EVIDENCE/bin"
-  if command -v flock >/dev/null 2>&1; then
-    # Only Hushnote's builds take turns; other projects have their own lock.
-    exec 9>"${SCRATCH_ROOT}/heavy-build-hushnote.lock"
-    flock -n 9 || { printf 'waiting for another Hushnote build...\n'; flock 9; }
+  local cargo=(cargo build --locked --message-format=json-render-diagnostics)
+  if command -v pesado >/dev/null 2>&1; then
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$EVIDENCE/target}"
+    mkdir -p "$CARGO_TARGET_DIR"
+    exec 9>"$CARGO_TARGET_DIR/verify.lock"
+    flock -n 9 || { printf 'waiting for another build in %s...\n' "$CARGO_TARGET_DIR"; flock 9; }
+    cargo=(pesado hushnote:build -- "${cargo[@]}")
+  else
+    wait_for_turn
+    cargo+=(-j4)
   fi
-  wait_for_memory
   # In a shared target folder, another checkout's newer build would pass for this one's.
   touch "$ROOT/src/main.rs"
-  (cd "$ROOT" && cargo build --locked -j4 --message-format=json-render-diagnostics) >"$EVIDENCE/build.json" || die "cargo build failed"
+  (cd "$ROOT" && "${cargo[@]}") >"$EVIDENCE/build.json" || die "cargo build failed"
   local built
   built=$(python3 - "$EVIDENCE/build.json" <<'PY'
 import json, sys

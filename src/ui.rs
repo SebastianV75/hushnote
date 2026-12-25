@@ -1988,13 +1988,14 @@ fn on_quit(s: &mut Ui, _: &mut Tx) {
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
 
-fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
+fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
+    let narrow = cx.layout_with("panel", |r| r[2] < DATE_MIN_PANEL).unwrap_or(false);
     row()
         .w_full()
         .h_full()
         .fill(P::window())
         .child(sidebar(s))
-        .child(main_panel(s))
+        .child(main_panel(s, narrow))
         .children(s.menu.map(|at| summaries_menu(s, at)))
         .children(s.question.as_ref().map(send_question))
 }
@@ -2330,7 +2331,11 @@ fn session_row(s: &Ui, i: usize) -> El {
 
 // ---- View: main panel -------------------------------------------------------------------------
 
-fn main_panel(s: &Ui) -> El {
+/// Below this width of the panel, the session's header leaves out its duration and date: they don't
+/// fit on a line with the subject and the four views.
+const DATE_MIN_PANEL: f32 = 700.0;
+
+fn main_panel(s: &Ui, narrow: bool) -> El {
     let (title, body, footer) = match s.current() {
         Some(m) => {
             let i = s.selected.unwrap();
@@ -2356,7 +2361,7 @@ fn main_panel(s: &Ui) -> El {
         .fill(P::panel())
         .border(1.0, P::line())
         .radius(12.0)
-        .child(header(s, &title))
+        .child(header(s, &title, narrow))
         .child(body)
         .child(footer)
         .wrap_in_margin()
@@ -2372,7 +2377,9 @@ impl Margin for El {
     }
 }
 
-fn header(s: &Ui, title: &str) -> El {
+/// The title, and what goes with it on the right. When both don't fit on a line, what goes with it
+/// moves to a second one, so nothing covers the title.
+fn header(s: &Ui, title: &str, narrow: bool) -> El {
     let crumbs = row()
         .gap(10.0)
         .center_y()
@@ -2380,10 +2387,12 @@ fn header(s: &Ui, title: &str) -> El {
         .shrink()
         .child(text("hushnote").font(sans(15.0, 400.0)).color(P::secondary()))
         .child(text("/").font(sans(15.0, 400.0)).color(P::dim()))
-        .child(text(title.to_string()).font(sans(15.0, 550.0)).color(P::text()).truncate().min_w(0.0));
-    let mut right = row().gap(18.0).center_y();
+        .child(text(title.to_string()).key("header-title").font(sans(15.0, 550.0)).color(P::text()).max_lines(2).shrink().min_w(0.0));
+    let mut right = row().key("header-right").gap(18.0).center_y();
+    let mut live = false;
     if let Some(m) = s.current() {
-        if s.is_live(m) {
+        live = s.is_live(m);
+        if live {
             right = right.child(
                 row()
                     .key("rec-clock")
@@ -2397,24 +2406,19 @@ fn header(s: &Ui, title: &str) -> El {
             if !m.lines.is_empty() || !m.summary.trim().is_empty() {
                 right = right.child(view_switch(s));
             }
-            let mut meta = row().gap(14.0);
-            if m.duration_ms > 0 {
-                meta = meta.child(text(minutes(m.duration_ms)).font(mono(13.0)).color(P::secondary()));
+            if !narrow {
+                let mut meta = row().key("header-date").gap(14.0);
+                if m.duration_ms > 0 {
+                    meta = meta.child(text(minutes(m.duration_ms)).font(mono(13.0)).color(P::secondary()));
+                }
+                meta = meta.child(text(pretty_date(&m.date)).font(mono(13.0)).color(P::secondary()));
+                right = right.child(meta);
             }
-            meta = meta.child(text(pretty_date(&m.date)).font(mono(13.0)).color(P::secondary()));
-            right = right.child(meta);
         }
     }
-    row()
-        .key("header")
-        .w_full()
-        .h(56.0)
-        .px(24.0)
-        .gap(16.0)
-        .center_y()
-        .child(crumbs)
-        .child(el().grow(1.0))
-        .child(right)
+    let bar = row().key("header").w_full().min_h(56.0).px(24.0).py(12.0).gaps(8.0, 16.0).center_y().justify_between().child(crumbs).child(right);
+    // The recording clock is short: it stays next to the title.
+    if live { bar } else { bar.flex_wrap() }
 }
 
 /// The subject of the open session, saved with the same autosave as the notes.
@@ -2422,6 +2426,7 @@ fn subject_input(s: &Ui) -> El {
     row().key("subject-box").w(190.0).h(28.0).px(8.0).center_y().radius(6.0).fill(P::raised()).border(1.0, P::line()).child(
         text_input(&s.subject, sans(13.0, 400.0))
             .key("subject-input")
+            .single_line()
             .grow(1.0)
             .min_w(0.0)
             .color(P::text())
@@ -3061,7 +3066,7 @@ fn home_view(s: &Ui) -> El {
     let books = !s.meetings.is_empty();
     let mut c = col().w_full().gap(18.0).pt(if books { 40.0 } else { 64.0 }).pb(28.0).child(wordmark(if books { 0.5 } else { 0.62 })).child(intro);
     c = if books {
-        c.child(row().w_full().pt(4.0).gap(24.0).center_y().child(stats).child(el().grow(1.0)).child(start))
+        c.child(row().key("home-start").w_full().pt(4.0).gaps(18.0, 24.0).center_y().justify_between().flex_wrap().child(stats).child(start))
     } else {
         c.child(stats.pt(8.0)).child(start.pt(10.0))
     };
@@ -4070,6 +4075,20 @@ fn scene_demo(s: &mut Ui) {
     s.warned.insert(s.meetings[4].file.clone());
 }
 
+/// A class whose title and subject are both longer than the header.
+fn scene_long_title(s: &mut Ui) {
+    scene_class(s);
+    let m = &mut s.meetings[s.selected.unwrap_or(0)];
+    m.title = "Limits, continuity and the squeeze theorem, with worked examples for the midterm".into();
+    m.subject = "Calculus I for engineers, Tuesday and Thursday group".into();
+    s.subject = TextEdit::new(m.subject.clone());
+}
+
+fn scene_recording_long_title(s: &mut Ui) {
+    scene_recording(s);
+    s.meetings[0].title = "Weekly product sync with design, support and the Acme team about the beta".into();
+}
+
 /// A search across the demo meetings and classes, with its results in the sidebar.
 fn scene_search(s: &mut Ui) {
     scene_demo(s);
@@ -4328,6 +4347,8 @@ pub fn run(args: Vec<String>) {
             ("recording", scene_recording),
             ("recording-muted", scene_recording_muted),
             ("recording-muted-empty", scene_recording_muted_empty),
+            ("recording-long-title", scene_recording_long_title),
+            ("long-title", scene_long_title),
             ("home", scene_home),
             ("class", scene_class),
             ("review", scene_review),
@@ -4431,6 +4452,58 @@ mod tests {
         ui.config.language = "changed by this test".into();
         assert!(ui.save_config());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Where the elements of `scene` are in a window of this size: `[x, y, w, h]` by key.
+    fn laid_out(scene: fn(&mut Ui), size: (f32, f32)) -> std::collections::HashMap<String, [f32; 4]> {
+        let spec = AppSpec { fonts: FONTS, families: FAMILIES, ..AppSpec::new("test", size, || Ui::new(None), view) };
+        let mut rt = App::new(spec).headless_runtime(size, rune::Env::default());
+        scene(&mut rt.state);
+        rt.frame(0.0);
+        rt.elements().into_iter().filter_map(|e| Some((e.key?, e.target))).collect()
+    }
+
+    #[test]
+    fn nothing_covers_the_title_nor_leaves_the_header() {
+        let scenes: [(&str, fn(&mut Ui)); 6] = [
+            ("demo", scene_demo),
+            ("class", scene_class),
+            ("long-title", scene_long_title),
+            ("recording", scene_recording),
+            ("recording-long-title", scene_recording_long_title),
+            ("home", scene_home),
+        ];
+        for (name, scene) in scenes {
+            // The smallest window, the one it opens with, and those where the header changes.
+            for width in [860.0, 940.0, 985.0, 1100.0, 1280.0, 1920.0] {
+                let at = laid_out(scene, (width, 560.0));
+                let ([hx, hy, hw, hh], title) = (at["header"], at["header-title"]);
+                let inside = |key: &str| {
+                    let Some([x, y, w, h]) = at.get(key).copied() else { return };
+                    assert!(x >= hx && x + w <= hx + hw - 23.0 && y >= hy && y + h <= hy + hh, "{name} at {width}: {key} leaves the header");
+                    let apart = x >= title[0] + title[2] || y >= title[1] + title[3];
+                    assert!(key == "header-title" || apart, "{name} at {width}: {key} covers the title");
+                };
+                for key in ["header-title", "subject-box", "view-transcript", "view-ask", "header-date", "rec-clock"] {
+                    inside(key);
+                }
+                if let Some(input) = at.get("subject-input") {
+                    assert!(input[3] <= at["subject-box"][3], "{name} at {width}: the subject takes more than its line");
+                }
+                assert!(title[2] >= if name.contains("long") { 300.0 } else { 30.0 }, "{name} at {width}: only {} of the title", title[2]);
+            }
+        }
+        assert!(!laid_out(scene_class, (860.0, 560.0)).contains_key("header-date"), "the date goes first");
+        assert!(laid_out(scene_class, (1280.0, 840.0)).contains_key("header-date"));
+    }
+
+    #[test]
+    fn the_mode_on_home_fits_in_the_smallest_window() {
+        for scene in [scene_home, scene_empty] {
+            let at = laid_out(scene, (860.0, 560.0));
+            let (mode, panel) = (at["home-mode"], at["panel"]);
+            assert!(mode[0] + mode[2] <= panel[0] + panel[2] - 24.0, "{mode:?} in {panel:?}");
+        }
     }
 
     /// A UI over one saved session in a scratch folder.
