@@ -12,6 +12,7 @@ and report what you ran and what it said, including what you could not check.
 
 ```bash
 scripts/verify.sh doctor            # tools and files, and whether real audio can be checked here
+scripts/verify.sh test [FILTER...]  # touch src/main.rs, then cargo test --locked
 scripts/verify.sh app               # build, then search, edit, save and reopen a session
 scripts/verify.sh scenes            # build, then a picture of every screen, in two sizes
 scripts/verify.sh scenes home ask   # only these
@@ -26,8 +27,10 @@ scripts/verify.sh clean             # remove this task's evidence, once you no l
 
 ```bash
 export CARGO_TARGET_DIR=~/.cache/agent-scratch/hushnote-verify-$(basename "$PWD")/target
-touch src/main.rs && heavy hushnote:test -- cargo test --locked
+heavy hushnote:test -- scripts/verify.sh test
 ```
+
+`verify.sh test` touches `src/main.rs` first: with a shared target folder, cargo can otherwise run another checkout's tests.
 
 `heavy` waits until the machine has room, so builds can run next to each other. Give each checkout
 its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `heavy`;

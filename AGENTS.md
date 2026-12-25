@@ -4,7 +4,7 @@ Guide for coding agents working on Hushnote, a Linux desktop app that records me
 
 ## Commands
 
-- `cargo test --locked`: the tests. They need no display, network or models; the ignored ones do, and each says what.
+- `scripts/verify.sh test [FILTER...]`: the tests. They need no display, network or models; the ignored ones do, and each says what. It touches `src/main.rs` first so a shared `CARGO_TARGET_DIR` cannot run another checkout's build.
 - `scripts/verify.sh doctor`: checks that the tools you need are installed.
 - `scripts/verify.sh app`: builds Hushnote and uses it in a throwaway home: search, edit, save, reopen.
 - `scripts/verify.sh scenes [NAME...]`: builds it and takes a picture of each screen.
@@ -39,6 +39,6 @@ Run the tests, then follow the `verify-hushnote` guide for what you touched, and
 ## Git and pull requests
 
 - Branch from `main` and open the pull request to `main`.
-- Nothing runs in GitHub Actions on pull requests. Run `cargo test --locked` and `scripts/verify.sh app` yourself and put the results in the description.
+- Nothing runs in GitHub Actions on pull requests. Run `scripts/verify.sh test` and `scripts/verify.sh app` yourself and put the results in the description.
 - One topic per pull request, with [conventional commits](https://www.conventionalcommits.org) in English. Say what changes, why, how it was tested and what is missing. Visual changes need before and after pictures.
 - Never run the release workflow unless a maintainer asks. It publishes right away, and the app offers that version to everyone who has it installed.
