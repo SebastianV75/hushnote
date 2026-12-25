@@ -15,6 +15,7 @@ scripts/verify.sh doctor            # tools and files, and whether real audio ca
 scripts/verify.sh app               # build, then search, edit, save and reopen a session
 scripts/verify.sh scenes            # build, then a picture of every screen, in two sizes
 scripts/verify.sh scenes home ask   # only these
+scripts/verify.sh focus home        # build, then what has the keyboard focus after each Tab
 scripts/verify.sh run ARGS...       # the binary you just built, in the throwaway home
 scripts/verify.sh clean --dry-run   # what clean would remove, and what other tasks left
 scripts/verify.sh clean             # remove this task's evidence, once you no longer need it

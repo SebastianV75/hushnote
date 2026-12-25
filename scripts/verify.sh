@@ -21,6 +21,7 @@ Commands:
   doctor                Check required tools and repo files
   app                   Build, then search, edit and save a session in a throwaway home
   scenes [NAME...]      Build, then take a picture of each scene (all of them by default)
+  focus SCENE...        Build, then press Tab through each scene and print what has the focus
   run ARGS...           Run the binary that "app" or "scenes" built, in the throwaway home
   clean [--dry-run]     Remove this task's evidence folder; --dry-run lists all of them
 
@@ -60,6 +61,18 @@ Once "app" or "scenes" has built, list the names with: scripts/verify.sh run --l
 Examples:
   scripts/verify.sh scenes
   scripts/verify.sh scenes demo
+EOF
+      ;;
+    focus)
+      cat <<'EOF'
+Usage: scripts/verify.sh focus SCENE...
+Builds, then presses Tab in each scene and prints the key of the control that has the focus at each
+stop, until it comes back to one it already printed (or after 40). Stop 0 is before the first Tab.
+"no ring" means that the control has the focus but the window doesn't show it.
+
+Examples:
+  scripts/verify.sh focus home
+  scripts/verify.sh focus home recording
 EOF
       ;;
     run)
@@ -173,7 +186,7 @@ PY
 
 # A home with one session. No update check, and a summary server that isn't there.
 fresh_home() {
-  rm -rf -- "${EVIDENCE:?}/home"
+  rm -rf -- "${PERSON:?}"
   mkdir -p "$PERSON/notes" "$PERSON/.config/hushnote"
   printf '{"notes_dir":"%s","check_updates":false,"llm_url":"http://127.0.0.1:9/v1"}\n' "$PERSON/notes" \
     >"$PERSON/.config/hushnote/config.json"
@@ -234,6 +247,26 @@ PY
   printf 'ok: %s shows %s %s\n' "$1" "$2" "${3:-}"
 }
 
+# focused_in TREE : the key of the control with the keyboard focus, or its path if it has no key.
+focused_in() {
+  python3 - "$1" <<'PY'
+import json, sys
+found = [e for e in json.load(open(sys.argv[1]))["elements"] if e.get("focused")]
+for e in found:
+    print((e.get("key") or e.get("path") or "?") + ("" if e.get("focusVisible") else " (no ring)"))
+if not found:
+    print("nothing")
+PY
+}
+
+# focuses NAME KEY : the control with the keyboard focus is KEY.
+focuses() {
+  local got
+  got=$(focused_in "$EVIDENCE/app/$1.json")
+  [[ "${got% (no ring)}" == "$2" ]] || die "$1: the focus is on '$got', expected '$2'"
+  printf 'ok: %s has the focus on %s\n' "$1" "$2"
+}
+
 saved() {
   grep -qF -- "$1" "$SESSION" || die "the session file doesn't have: $1"
   printf 'ok: saved "%s"\n' "$1"
@@ -257,6 +290,7 @@ app_flow() {
 
   drive search 3 "[$find]"
   shows search hit-0 "Budget call"
+  focuses search nav-search
 
   # Open the result, add to the notes, and tick the task in the summary.
   drive edit 7 "[$find,
@@ -328,6 +362,56 @@ cmd_scenes() {
   printf 'status: ok\nevidence: %s\nduration: %ds\n' "$out" "$((SECONDS - start))"
 }
 
+# tab_stop SCENE N : presses Tab N times in the scene, in a home of its own, and notes the focus.
+tab_stop() {
+  local at="$EVIDENCE/focus/$1-$2" steps
+  PERSON="$at.home"
+  SESSION="$PERSON/notes/2026-01-15 0900 Budget call.md"
+  fresh_home
+  steps=$(python3 -c 'import json, sys
+print(json.dumps([{"t": round(0.3 + i * 0.2, 1), "type": "key", "name": "Tab"} for i in range(int(sys.argv[1]))]))' "$2")
+  printf '%s\n' "$steps" >"$at.script.json"
+  hushnote --scene "$1" --script "$at.script.json" --at "$((2 + $2 / 5))" --scale 1 --tree "$at.json" >"$at.log" 2>&1 &&
+    focused_in "$at.json" >"$at.focus"
+}
+
+# One run gives one tree, so each stop is a run of its own, four at a time.
+cmd_focus() {
+  local start=$SECONDS jobs=4 most=40 out="$EVIDENCE/focus" known name first n got pid pids
+  [[ $# -gt 0 ]] || die "'focus' needs a scene; try scripts/verify.sh focus --help"
+  build
+  fresh_home
+  known=$(hushnote --list-scenes 2>/dev/null)
+  rm -rf -- "${EVIDENCE:?}/focus"
+  mkdir -p "$out"
+  for name in "$@"; do
+    grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
+    printf '%s\n' "$name"
+    local -A seen=()
+    for ((first = 0; first <= most; first += jobs)); do
+      pids=()
+      for ((n = first; n < first + jobs; n++)); do
+        (tab_stop "$name" "$n") &
+        pids+=("$!")
+      done
+      for pid in "${pids[@]}"; do
+        wait "$pid" || die "scene $name failed, see $out/$name-*.log"
+      done
+      for ((n = first; n < first + jobs; n++)); do
+        got=$(<"$out/$name-$n.focus")
+        printf '  %2d  %s\n' "$n" "$got"
+        # Stop 0 may be nothing, or a control that focuses itself.
+        if [[ "$n" -gt 0 && -n "${seen[$got]:-}" ]]; then
+          printf '      back at %s\n' "${seen[$got]}"
+          break 2
+        fi
+        seen[$got]=$n
+      done
+    done
+  done
+  printf 'status: ok\nevidence: %s\nduration: %ds\n' "$out" "$((SECONDS - start))"
+}
+
 cmd_run() {
   [[ -x "$EVIDENCE/bin/hushnote" ]] || die 'no binary yet; run "scripts/verify.sh app" first'
   [[ -d "$PERSON" ]] || fresh_home
@@ -365,7 +449,7 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-  doctor | app | scenes | run | clean)
+  doctor | app | scenes | focus | run | clean)
     case "${1:-}" in
       -h | --help) help_for "$cmd"; exit 0 ;;
     esac
@@ -378,7 +462,7 @@ case "$cmd" in
 esac
 
 case "$cmd" in
-  app | scenes | run | clean)
+  app | scenes | focus | run | clean)
     [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] ||
       die "the task name '$TASK' may only have letters, digits, '.', '_' and '-'; set VERIFY_TASK"
     ;;
@@ -389,6 +473,7 @@ case "$cmd" in
   doctor) cmd_doctor ;;
   app) cmd_app ;;
   scenes) cmd_scenes "$@" ;;
+  focus) cmd_focus "$@" ;;
   run) cmd_run "$@" ;;
   clean) cmd_clean "$@" ;;
   *) die "unknown command '$cmd'; run scripts/verify.sh --help" ;;
