@@ -23,6 +23,8 @@ pub enum Event {
     Error(String),
     /// Nothing can be transcribed (the speech model did not load): recording on is pointless.
     Failed(String),
+    /// The speech model is loaded; phrases can be transcribed from here.
+    Ready,
     /// What a track delivers changed: it was lost, it seems muted, or it is back.
     Capture { speaker: Speaker, signal: Signal },
     /// All transcription is done (after stopping).
@@ -154,6 +156,7 @@ fn spawn_transcriber(model_path: PathBuf, language: Option<String>, events: Send
                 return;
             }
         };
+        send(Event::Ready);
         // Word times tell which words belong to the phrase and which to the context before it.
         let options = RunOptions { language: language.clone(), timestamps: TimestampKind::Word, ..Default::default() };
         let mut detector = crate::vad::Detector::load();

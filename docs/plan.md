@@ -72,10 +72,14 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   - **Asking before sending:** one click used to switch every session to Claude, and the next one was
     sent when it ended. Now each destination is accepted once (`accepted_destinations`): a service,
     the provider OpenCode's model names, the host in `llm_url`, or Ollama's servers for its `cloud`
-    models, or both when another computer runs one of those. `src/destination.rs` decides which one it is and `Llm::answer`, which everything sent
+    models, or both when another computer runs one of those. A copy of a cloud model under another
+    name is recognised from Ollama's `/api/show` (`remote_model` / `remote_host`), asked before each
+    text: Ollama reads the name its own way, and without a clear answer nothing is sent. `src/destination.rs`
+    decides which one it is and `Llm::answer`, which everything sent
     goes through, refuses the ones not accepted, so a new button can't skip the question. A service
     chosen before this existed is asked about too. Every request to this computer ignores
-    `HTTP_PROXY`, also with a `cloud` model: the question doesn't name the proxy.
+    `HTTP_PROXY`, also with a `cloud` model: the question doesn't name the proxy. `localhost.`,
+    `0.0.0.0` and `::` count as this computer.
   - **OpenCode, both versions:** 2 dropped `--pure`, and 1 (what `opencode-ai` still installs from
     npm) rejects `--standalone`, so the app asks for the version first. Both get an empty
     configuration folder and a database in memory. Version 2 keeps accounts in the same database as
@@ -87,6 +91,14 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   - **An OpenCode answer counts only if it is whole.** It prints the text of failed steps too, so
     the app keeps the steps that end in `stop`, joins the ones that ran out of room and went on,
     and drops the retried ones. Anything else is an error, and the summary there was stays.
+  - **Cancel and limits:** every command goes through `src/run.rs`, in its own process group and its
+    own private folder. Cancel, a limit or closing the app sends it and all its descendants SIGTERM,
+    and SIGKILL after 2 s (OpenCode's server runs in another session, so the group is not enough).
+    If Hushnote is killed the kernel ends the command. A service gets 10 minutes without a word, 2
+    when all it does is try again, and 30 in all; Claude is read as `stream-json`, because as text it
+    says nothing until the end. The local server gets 30 minutes of silence and no total: on a CPU a
+    long meeting takes what it takes. The summary is saved before its title is asked for, which has 2
+    minutes and fails without a word.
   Prompts are in English; the summary is written in the language picked in the composer, with
   four sections whose headings the app gives already translated (a 4B model left some in
   English): Key points, Decisions, Action items (`- [ ] Owner does the task · due`) and Open

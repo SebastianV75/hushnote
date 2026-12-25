@@ -4,10 +4,11 @@ Guide for coding agents working on Hushnote, a Linux desktop app that records me
 
 ## Commands
 
-- `cargo test --locked`: the tests. They need no display, network or models; the ignored ones do, and each says what.
+- `scripts/verify.sh test [FILTER...]`: the tests. They need no display, network or models; the ignored ones do, and each says what. It touches `src/main.rs` first so a shared `CARGO_TARGET_DIR` cannot run another checkout's build.
 - `scripts/verify.sh doctor`: checks that the tools you need are installed.
 - `scripts/verify.sh app`: builds Hushnote and uses it in a throwaway home: search, edit, save, reopen.
 - `scripts/verify.sh scenes [NAME...]`: builds it and takes a picture of each screen.
+- `scripts/verify.sh window`: builds it and checks a real window in a private headless sway.
 - `scripts/ci.sh`: tests plus the release build people install. Slow; only for changes to the build or the release.
 
 Don't run the app directly while you work: it opens the person's own notes and settings. Use `scripts/verify.sh run`.
@@ -18,7 +19,7 @@ Don't run the app directly while you work: it opens the person's own notes and s
 - `src/audio.rs`, `src/segmenter.rs`, `src/vad.rs`, `src/session.rs`: a recording, from capture to text. `src/inhibit.rs` keeps the screen awake and `src/shutdown.rs` saves when the app is told to end.
 - `src/instance.rs`: keeps one copy open. Opening Hushnote again shows the window that is already there.
 - `src/store.rs`: the Markdown files. `src/search.rs` and `src/export.rs` read them.
-- `src/llm.rs`, `src/ollama.rs`: summaries. `src/destination.rs`: where their text goes, and whether the person accepted it; everything that sends text goes through `Llm::answer`, which checks it. `src/models.rs`: speech model downloads.
+- `src/llm.rs`, `src/ollama.rs`: summaries. `src/run.rs` runs their commands, and stops them with everything they started; don't start one in another way. `src/destination.rs`: where their text goes, and whether the person accepted it; everything that sends text goes through `Llm::answer`, which checks it. `src/models.rs`: speech model downloads.
 - `src/config.rs`: settings. `src/update.rs`: updates from GitHub.
 
 Each file starts with a comment that says what it does. Tests go in `mod tests` at the end of the file they cover.
@@ -38,6 +39,6 @@ Run the tests, then follow the `verify-hushnote` guide for what you touched, and
 ## Git and pull requests
 
 - Branch from `main` and open the pull request to `main`.
-- Nothing runs in GitHub Actions on pull requests. Run `cargo test --locked` and `scripts/verify.sh app` yourself and put the results in the description.
+- Nothing runs in GitHub Actions on pull requests. Run `scripts/verify.sh test` and `scripts/verify.sh app` yourself and put the results in the description.
 - One topic per pull request, with [conventional commits](https://www.conventionalcommits.org) in English. Say what changes, why, how it was tested and what is missing. Visual changes need before and after pictures.
 - Never run the release workflow unless a maintainer asks. It publishes right away, and the app offers that version to everyone who has it installed.

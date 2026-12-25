@@ -5,9 +5,10 @@ into phrases, transcribes them and saves the session when it ends.
 
 ## Check it
 
-- `cargo test --locked` covers cutting phrases, saving, and ending on a signal in the middle of a
-  recording. Start there, and add the test for what you changed.
-- `scripts/verify.sh scenes recording recording-muted recording-muted-empty transcript` shows the
+- `cargo test --locked` covers cutting phrases, saving, ending on a signal in the middle of a
+  recording, and closing while the speech model is still loading. Start there, and add the test
+  for what you changed.
+- `scripts/verify.sh scenes recording recording-muted recording-muted-empty transcript transcript-incomplete` shows the
   screens with made-up data. `scripts/verify.sh run --capsule --snap capsule.png` draws the capsule;
   add `--scene muted` for the one with the microphone muted.
 - `scripts/verify.sh app` checks that the command line says what is wrong when the file or the
@@ -29,8 +30,10 @@ it says how to run it.
 
 ## Not covered
 
-A real microphone, the audio of a real call and the capsule on top of other windows. Script time is
-virtual, so a script can't drive a recording. Say it was not checked.
+A real microphone, the audio of a real call, and the capsule showing when the window loses the focus
+and hiding when it comes back. Script time is virtual, so a script can't drive a recording.
+`scripts/verify.sh window` can click New session and Stop when the speech model is installed.
+Say what was not checked.
 
 Signals are only handled when the app opens a real window: `kill` on a `--snap` or `--script` run
 proves nothing.

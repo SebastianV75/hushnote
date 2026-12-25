@@ -84,6 +84,15 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("hushnote")
 }
 
+/// Where a session waits when it can't be written to its own folder (`store::Meeting::save`).
+pub fn unsaved_dir() -> PathBuf {
+    // One for each test: they run at once, and a name that one frees another would take.
+    #[cfg(test)]
+    return test_home().join(format!("unsaved-{:?}", std::thread::current().id()));
+    #[cfg(not(test))]
+    data_dir().join("unsaved")
+}
+
 pub fn config_path() -> PathBuf {
     // The tests never touch the settings of whoever runs them.
     #[cfg(test)]
@@ -554,6 +563,38 @@ mod tests {
         std::fs::write(&path, "{\n \"notes_dir\": 5 }").unwrap();
         assert!(c.save_to(&path).unwrap_err().contains("at line 2"), "where to look");
         assert_eq!(names(&dir), ["config.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_moved_and_changed_by_hand_while_open_leaves_the_last_words_in_unsaved() {
+        use crate::store::{Meeting, Mode, list};
+        let dir = scratch("moved-notes", b"");
+        let (path, old, new) = (dir.join("config.json"), dir.join("old"), dir.join("new"));
+        let point_to = |notes: &Path| std::fs::write(&path, serde_json::json!({ "notes_dir": notes }).to_string()).unwrap();
+        point_to(&old);
+        let mut open = Config::load_from(&path).0;
+        list(&open.notes_dir);
+        let mut m = Meeting::new(&open.notes_dir, Mode::Meeting);
+        m.notes = "before".into();
+        m.save().unwrap();
+
+        std::fs::rename(&old, &new).unwrap();
+        point_to(&new);
+        open.language = "en".into();
+        open.save_to(&path).unwrap(); // the app also writes its settings
+        m.notes = "the last words".into();
+        m.save().unwrap_err();
+        let copy = m.rescued.clone().unwrap();
+        assert!(copy.starts_with(unsaved_dir()));
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "the last words");
+
+        // Opened again: the folder in the settings, as it was moved, and still no second one.
+        let sessions = list(&Config::load_from(&path).0.notes_dir);
+        assert_eq!((sessions.len(), sessions[0].notes.as_str()), (1, "before"));
+        assert!(sessions[0].file.starts_with(&new) && !old.exists());
+        assert!(copy.exists(), "opening again doesn't remove it");
+        let _ = std::fs::remove_file(copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

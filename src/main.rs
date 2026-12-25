@@ -15,6 +15,7 @@ mod instance;
 mod llm;
 mod models;
 mod ollama;
+mod run;
 mod search;
 mod segmenter;
 mod session;
@@ -81,7 +82,7 @@ fn transcribe(args: &[String]) -> ExitCode {
                 lines.push(line);
             }
             Event::Status(s) => eprintln!("{s}"),
-            Event::Capture { .. } => {}
+            Event::Capture { .. } | Event::Ready => {}
             Event::Error(e) | Event::Failed(e) => {
                 eprintln!("hushnote: {e}");
                 failed = true;

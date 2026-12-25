@@ -19,8 +19,11 @@ Usage:
 
 Commands:
   doctor                Check required tools and repo files
+  test [FILTER...]      Touch src/main.rs, then run cargo test --locked
   app                   Build, then search, edit and save a session in a throwaway home
   scenes [NAME...]      Build, then take a picture of each scene (all of them by default)
+  focus SCENE...        Build, then press Tab through each scene and print what has the focus
+  window                Build, then check a real window in a private headless sway
   run ARGS...           Run the binary that "app" or "scenes" built, in the throwaway home
   clean [--dry-run]     Remove this task's evidence folder; --dry-run lists all of them
 
@@ -41,10 +44,24 @@ Examples:
   scripts/verify.sh doctor
 EOF
       ;;
+    test)
+      cat <<'EOF'
+Usage: scripts/verify.sh test [FILTER...]
+Touches src/main.rs, then runs cargo test --locked. FILTER... go to cargo as they are.
+The touch makes this checkout's sources newer than a build another copy left in a shared
+CARGO_TARGET_DIR, so cargo rebuilds and runs this copy's tests.
+
+Examples:
+  scripts/verify.sh test
+  scripts/verify.sh test update
+  scripts/verify.sh test -- --ignored
+EOF
+      ;;
     app)
       cat <<'EOF'
 Usage: scripts/verify.sh app
 Builds, then searches, edits and saves a session in a throwaway home. Never opens your notes.
+Between two edits it also renames the notes folder, once the first edit is on disk.
 
 Examples:
   scripts/verify.sh app
@@ -60,6 +77,31 @@ Once "app" or "scenes" has built, list the names with: scripts/verify.sh run --l
 Examples:
   scripts/verify.sh scenes
   scripts/verify.sh scenes demo
+EOF
+      ;;
+    focus)
+      cat <<'EOF'
+Usage: scripts/verify.sh focus SCENE...
+Builds, then presses Tab in each scene and prints the key of the control that has the focus at each
+stop, until it comes back to one it already printed (or after 40). Stop 0 is before the first Tab.
+"no ring" means that no ring is drawn around it; a text field can still show its cursor.
+
+Examples:
+  scripts/verify.sh focus home
+  scripts/verify.sh focus home recording
+EOF
+      ;;
+    window)
+      cat <<'EOF'
+Usage: scripts/verify.sh window
+Builds, then opens Hushnote in a throwaway home on a private headless sway and checks what a
+script cannot: the window, its focus, a second launch, another workspace, closing, and a
+recording started by a click. Needs sway. Prefers a DRM render node and the gles2 renderer;
+without one, tries software Vulkan (lavapipe). Never opens your notes or your desktop.
+
+Examples:
+  scripts/verify.sh window
+  VERIFY_TASK=reopen scripts/verify.sh window
 EOF
       ;;
     run)
@@ -91,6 +133,13 @@ die() {
   exit 1
 }
 
+cmd_test() {
+  cd "$ROOT"
+  # In a shared target folder, another checkout's newer build would pass for this one's.
+  touch "$ROOT/src/main.rs"
+  cargo test --locked "$@"
+}
+
 cmd_doctor() {
   local ok=1 bin path
   cd "$ROOT"
@@ -117,11 +166,45 @@ cmd_doctor() {
     printf 'warning: no speech model; real transcription can not be checked here\n'
   fi
   command -v ollama >/dev/null 2>&1 || printf 'warning: no ollama; local summaries can not be checked here\n'
+  if command -v sway >/dev/null 2>&1 && command -v swaymsg >/dev/null 2>&1; then
+    printf 'ok: sway (%s)\n' "$(sway --version 2>&1 | head -n1)"
+  else
+    printf 'warning: no sway; scripts/verify.sh window can not run here\n'
+  fi
+  if drm_render_node >/dev/null; then
+    printf 'ok: DRM render node (%s)\n' "$(drm_render_node)"
+  elif lavapipe_icd >/dev/null; then
+    printf 'warning: no DRM render node; window will try software Vulkan (lavapipe)\n'
+  else
+    printf 'warning: no DRM render node and no lavapipe; a real window can not open here\n'
+  fi
   [[ "$ok" -eq 1 ]] || die "see above"
   printf 'status: ok\n'
 }
 
-# Without `pesado`: one Hushnote build at a time, and only with about 3 GB to spare.
+# First DRM render node this user can open, if any.
+drm_render_node() {
+  local n
+  for n in /dev/dri/renderD*; do
+    [[ -e "$n" && -r "$n" ]] || continue
+    printf '%s\n' "$n"
+    return 0
+  done
+  return 1
+}
+
+# Lavapipe ICD, if Mesa installed it.
+lavapipe_icd() {
+  local f
+  for f in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+    [[ -f "$f" ]] || continue
+    printf '%s\n' "$f"
+    return 0
+  done
+  return 1
+}
+
+# Without `heavy`: one Hushnote build at a time, and only with about 3 GB to spare.
 wait_for_turn() {
   if command -v flock >/dev/null 2>&1; then
     exec 9>"${SCRATCH_ROOT}/heavy-build-hushnote.lock"
@@ -135,19 +218,19 @@ wait_for_turn() {
   done
 }
 
-# Builds this checkout and keeps a copy of the binary in the evidence folder. `pesado`, where it is
+# Builds this checkout and keeps a copy of the binary in the evidence folder. `heavy`, where it is
 # installed, starts the build when the machine has room, next to other builds. For that each task
 # has its own target folder: in a shared one (build.target-dir) they would overwrite each other's
 # binary. Only one build writes to a folder at a time, also if CARGO_TARGET_DIR is shared.
 build() {
   mkdir -p "$EVIDENCE/bin"
   local cargo=(cargo build --locked --message-format=json-render-diagnostics)
-  if command -v pesado >/dev/null 2>&1; then
+  if command -v heavy >/dev/null 2>&1; then
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$EVIDENCE/target}"
     mkdir -p "$CARGO_TARGET_DIR"
     exec 9>"$CARGO_TARGET_DIR/verify.lock"
     flock -n 9 || { printf 'waiting for another build in %s...\n' "$CARGO_TARGET_DIR"; flock 9; }
-    cargo=(pesado hushnote:build -- "${cargo[@]}")
+    cargo=(heavy hushnote:build -- "${cargo[@]}")
   else
     wait_for_turn
     cargo+=(-j4)
@@ -173,7 +256,7 @@ PY
 
 # A home with one session. No update check, and a summary server that isn't there.
 fresh_home() {
-  rm -rf -- "${EVIDENCE:?}/home"
+  rm -rf -- "${PERSON:?}"
   mkdir -p "$PERSON/notes" "$PERSON/.config/hushnote"
   printf '{"notes_dir":"%s","check_updates":false,"llm_url":"http://127.0.0.1:9/v1"}\n' "$PERSON/notes" \
     >"$PERSON/.config/hushnote/config.json"
@@ -217,13 +300,74 @@ hushnote() {
     XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
-# drive NAME SECONDS [SCRIPT [ARGS...]] : plays the script (JSON) and saves NAME.png and NAME.json.
+# drive NAME SECONDS [SCRIPT] [--when-saved TEXT --then COMMAND] [ARGS...]
+# Plays the script (JSON) and saves NAME.png and NAME.json. ARGS go to Hushnote.
+# --when-saved TEXT --then COMMAND holds the run to the wall clock (--realtime). Once TEXT is
+# in the session file, COMMAND runs in this shell, while the app is still open, so the disk
+# can change between two edits. COMMAND sees PERSON, SESSION and EVIDENCE.
 drive() {
-  local out="$EVIDENCE/app/$1"
-  printf '%s\n' "${3:-[]}" >"$out.script.json"
-  hushnote "${@:4}" --script "$out.script.json" --at "$2" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
-    die "the app failed, see $out.log"
-  [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $1, see $out.log"
+  local name=$1 seconds=$2 out="$EVIDENCE/app/$1" script='[]'
+  shift 2
+  if [[ $# -gt 0 && $1 != --* ]]; then
+    script=$1
+    shift
+  fi
+  local when_saved='' then_cmd='' hush_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --when-saved)
+        [[ $# -ge 2 ]] || die "drive --when-saved needs the text to wait for"
+        when_saved=$2
+        shift 2
+        ;;
+      --then)
+        [[ $# -ge 2 ]] || die "drive --then needs a command"
+        then_cmd=$2
+        shift 2
+        ;;
+      *)
+        hush_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [[ -z $when_saved && -z $then_cmd ]] ||
+    [[ -n $when_saved && -n $then_cmd ]] ||
+    die "drive --when-saved and --then go together"
+  printf '%s\n' "$script" >"$out.script.json"
+  if [[ -z $when_saved ]]; then
+    hushnote "${hush_args[@]}" --script "$out.script.json" --at "$seconds" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
+      die "the app failed, see $out.log"
+  else
+    drive_when_saved "$name" "$seconds" "$when_saved" "$then_cmd" "${hush_args[@]}"
+  fi
+  [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $name, see $out.log"
+}
+
+# drive_when_saved NAME SECONDS TEXT COMMAND [ARGS...] : background the app, wait until TEXT is
+# saved, run COMMAND, then wait for the app. Fails if TEXT never lands while the app is open.
+drive_when_saved() {
+  local name=$1 seconds=$2 text=$3 command=$4 out="$EVIDENCE/app/$1"
+  shift 4
+  local pid ran=0 status=0 deadline=$((SECONDS + ${seconds%%.*} + 20))
+  hushnote "$@" --realtime --script "$out.script.json" --at "$seconds" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ $ran -eq 0 && -f $SESSION ]] && grep -qF -- "$text" "$SESSION"; then
+      kill -0 "$pid" 2>/dev/null || die "$name: the app ended before \"$text\" could be acted on"
+      eval "$command" || die "$name: --then failed"
+      ran=1
+    fi
+    if ((SECONDS >= deadline)); then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      die "$name: timed out waiting for the app"
+    fi
+    sleep 0.05
+  done
+  wait "$pid" || status=$?
+  [[ $status -eq 0 ]] || die "the app failed, see $out.log"
+  [[ $ran -eq 1 ]] || die "$name: \"$text\" was never saved while the app was open"
 }
 
 # shows NAME KEY [TEXT] : the window has the element, and its text or label contains TEXT.
@@ -237,9 +381,37 @@ PY
   printf 'ok: %s shows %s %s\n' "$1" "$2" "${3:-}"
 }
 
+# focused_in TREE : the key of the control with the keyboard focus, or its path if it has no key.
+focused_in() {
+  python3 - "$1" <<'PY'
+import json, sys
+found = [e for e in json.load(open(sys.argv[1]))["elements"] if e.get("focused")]
+for e in found:
+    # Some keys have a zero byte, which the shell can't hold.
+    print((e.get("key") or e.get("path") or "?").replace("\0", "") + ("" if e.get("focusVisible") else " (no ring)"))
+if not found:
+    print("nothing")
+PY
+}
+
+# focuses NAME KEY : the control with the keyboard focus is KEY.
+focuses() {
+  local got
+  got=$(focused_in "$EVIDENCE/app/$1.json")
+  [[ "${got% (no ring)}" == "$2" ]] || die "$1: the focus is on '$got', expected '$2'"
+  printf 'ok: %s has the focus on %s\n' "$1" "$2"
+}
+
 saved() {
   grep -qF -- "$1" "$SESSION" || die "the session file doesn't have: $1"
   printf 'ok: saved "%s"\n' "$1"
+}
+
+# Called by drive --then while the app is still open: the first edit is on disk, the second is not.
+rename_notes_after_first_edit() {
+  grep -qF -- "Ask about the invoice today" "$SESSION" || return 1
+  grep -qF -- " later" "$SESSION" && return 1
+  mv -- "$PERSON/notes" "$EVIDENCE/app/notes-moved"
 }
 
 # refuses CODE TEXT ARGS... : checks the exit code and that it says TEXT.
@@ -260,6 +432,11 @@ app_flow() {
 
   drive search 3 "[$find]"
   shows search hit-0 "Budget call"
+  focuses search search-input
+
+  # The same from the keyboard: Tab to Search, past Home, and Enter.
+  drive keyboard 2 '[{"t":0.3,"type":"key","name":"Tab"},{"t":0.6,"type":"key","name":"Tab"},{"t":0.9,"type":"key","name":"Enter"}]'
+  focuses keyboard search-input
 
   # Open the result, add to the notes, and tick the task in the summary.
   drive edit 7 "[$find,
@@ -276,6 +453,75 @@ app_flow() {
   # Open it again: what was saved is what comes back.
   drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
   shows reopen notes-input "Ask about the invoice today"
+
+  # Clear asks before it deletes the saved questions. Keep and Escape leave them; Delete writes.
+  python3 - "$SESSION" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+block = """<!-- hushnote:questions -->
+## Questions I asked
+
+### When is the invoice due?
+
+On Friday.
+
+"""
+if "hushnote:questions" not in text:
+    p.write_text(text.replace("<!-- hushnote:transcript -->", block + "<!-- hushnote:transcript -->"))
+PY
+  saved "When is the invoice due?"
+  drive ask-clear 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"}]'
+  shows ask-clear clear-question "Delete the saved questions?"
+  shows ask-clear clear-no "Keep"
+  saved "When is the invoice due?"
+  drive ask-keep 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-no"}]'
+  shows ask-keep ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-escape 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"key","name":"Escape"}]'
+  shows ask-escape ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-delete 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-yes"}]'
+  grep -qF "hushnote:questions" "$SESSION" && die "Delete left the saved questions in the session file"
+  grep -qF "When is the invoice due?" "$SESSION" && die "Delete left the question text in the session file"
+  printf 'ok: Delete took the saved questions out of the session file\n'
+
+  # Change the disk between two edits: once the first edit is saved, rename the notes folder
+  # while the app is still open, then type again. The moved file must keep the first edit and
+  # not the second, which is what the hook is for.
+  fresh_home
+  drive moved 12 "[$find,
+    {\"t\":2,\"type\":\"key\",\"name\":\"Enter\"},
+    {\"t\":3,\"type\":\"click\",\"key\":\"notes-input\"},
+    {\"t\":3.3,\"type\":\"key\",\"name\":\"End\",\"cmd\":true},
+    {\"t\":3.5,\"type\":\"type\",\"text\":\" today\"},
+    {\"t\":8,\"type\":\"type\",\"text\":\" later\"}]" \
+    --when-saved "Ask about the invoice today" --then rename_notes_after_first_edit
+  local moved="$EVIDENCE/app/notes-moved/2026-01-15 0900 Budget call.md"
+  grep -qF -- "Ask about the invoice today" "$moved" || die "the moved session lost the first edit"
+  ! grep -qF -- " later" "$moved" || die "the notes folder was renamed after the second edit"
+  printf 'ok: renamed the notes folder between two edits\n'
+
+  # Opened again, the second edit is in a copy and the sidebar says so. With the folder missing it
+  # stays there; with the folder back it becomes a session next to the old one.
+  local copy="$PERSON/.local/share/hushnote/unsaved/2026-01-15 0900 Budget call.md"
+  grep -qF -- "invoice today later" "$copy" || die "the second edit is not in $copy"
+  drive kept-no-folder 2 '[{"t":0.5,"type":"click","key":"kept-add"}]'
+  shows kept-no-folder kept-problem "There is no folder at"
+  [[ -f "$copy" && ! -e "$PERSON/notes" ]] || die "adding without the notes folder removed the copy or created another folder"
+  mv -- "$EVIDENCE/app/notes-moved" "$PERSON/notes"
+  cp -- "$SESSION" "$EVIDENCE/app/before-adding.md"
+  drive kept 2
+  shows kept kept-detail "Budget call"
+  # What is typed after the notice goes must not land in a field.
+  drive kept-added 3 '[{"t":0.5,"type":"click","key":"kept-add"},{"t":1,"type":"type","text":"xy"},{"t":1.3,"type":"key","name":"Enter"}]'
+  ! grep -q '"kept-notice"\|"xy"' "$EVIDENCE/app/kept-added.json" || die "the notice stayed, or the text went to a field"
+  cmp -s -- "$SESSION" "$EVIDENCE/app/before-adding.md" || die "adding the copy changed the session that was there"
+  [[ ! -e "$copy" ]] || die "the copy is still in unsaved/"
+  grep -qF -- "invoice today later" "$PERSON/notes/"*"(recovered).md" || die "the copy is not in the notes folder"
+  printf 'ok: the copy kept without the notes folder went back to it as another session\n'
+  fresh_home
 
   # Answering the question that waits on the Summary view leaves no field focused: what is typed
   # next must not move the session to another notebook.
@@ -361,11 +607,476 @@ cmd_scenes() {
   printf 'status: ok\nevidence: %s\nduration: %ds\n' "$out" "$((SECONDS - start))"
 }
 
+# tab_stop SCENE N : presses Tab N times in the scene, in a home of its own, and notes the focus.
+tab_stop() {
+  local at="$EVIDENCE/focus/$1-$2" steps
+  PERSON="$at.home"
+  SESSION="$PERSON/notes/2026-01-15 0900 Budget call.md"
+  fresh_home
+  steps=$(python3 -c 'import json, sys
+print(json.dumps([{"t": round(0.3 + i * 0.2, 1), "type": "key", "name": "Tab"} for i in range(int(sys.argv[1]))]))' "$2")
+  printf '%s\n' "$steps" >"$at.script.json"
+  hushnote --scene "$1" --script "$at.script.json" --at "$((2 + $2 / 5))" --scale 1 --tree "$at.json" >"$at.log" 2>&1 &&
+    focused_in "$at.json" >"$at.focus"
+}
+
+# One run gives one tree, so each stop is a run of its own, four at a time.
+cmd_focus() {
+  local start=$SECONDS jobs=4 most=40 out="$EVIDENCE/focus" known name first n got pid pids
+  [[ $# -gt 0 ]] || die "'focus' needs a scene; try scripts/verify.sh focus --help"
+  build
+  fresh_home
+  known=$(hushnote --list-scenes 2>/dev/null)
+  for name in "$@"; do
+    grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
+  done
+  rm -rf -- "${EVIDENCE:?}/focus"
+  mkdir -p "$out"
+  for name in "$@"; do
+    printf '%s\n' "$name"
+    local -A seen=()
+    for ((first = 0; first <= most; first += jobs)); do
+      pids=()
+      for ((n = first; n < first + jobs; n++)); do
+        (tab_stop "$name" "$n") &
+        pids+=("$!")
+      done
+      for pid in "${pids[@]}"; do
+        wait "$pid" || die "scene $name failed, see $out/$name-*.log"
+      done
+      for ((n = first; n < first + jobs; n++)); do
+        got=$(<"$out/$name-$n.focus")
+        printf '  %2d  %s\n' "$n" "$got"
+        # Stop 0 may be nothing, or a control that focuses itself.
+        if [[ "$n" -gt 0 && -n "${seen[$got]:-}" ]]; then
+          printf '      back at %s\n' "${seen[$got]}"
+          break 2
+        fi
+        seen[$got]=$n
+      done
+    done
+  done
+  printf 'status: ok\nevidence: %s\nduration: %ds\n' "$out" "$((SECONDS - start))"
+}
+
 cmd_run() {
   [[ -x "$EVIDENCE/bin/hushnote" ]] || die 'no binary yet; run "scripts/verify.sh app" first'
   [[ -d "$PERSON" ]] || fresh_home
   [[ "${1:-}" != -- ]] || shift
   hushnote "$@"
+}
+
+# --- real window (headless sway) -------------------------------------------------------------
+
+WINDOW_RUNTIME=""
+WINDOW_SWAY_PID=""
+WINDOW_INPUT_PID=""
+WINDOW_APP_PID=""
+WINDOW_WAYLAND=""
+WINDOW_SWAYSOCK=""
+WINDOW_PATH="/usr/bin:/bin"
+WINDOW_EXTRA=()
+WINDOW_NOTES_BEFORE=0
+
+cleanup_window() {
+  local pid
+  for pid in "$WINDOW_APP_PID" "$WINDOW_INPUT_PID" "$WINDOW_SWAY_PID"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null || true
+  done
+  sleep 0.2
+  for pid in "$WINDOW_APP_PID" "$WINDOW_INPUT_PID" "$WINDOW_SWAY_PID"; do
+    [[ -n "$pid" ]] || continue
+    kill -9 "$pid" 2>/dev/null || true
+  done
+  WINDOW_APP_PID=""
+  WINDOW_INPUT_PID=""
+  WINDOW_SWAY_PID=""
+  if [[ -n "$WINDOW_RUNTIME" ]]; then
+    rm -rf -- "$WINDOW_RUNTIME"
+    WINDOW_RUNTIME=""
+  fi
+}
+
+# wait_until SECONDS CMD... : poll CMD until it succeeds, or fail.
+wait_until() {
+  local timeout=$1
+  shift
+  local start=$SECONDS
+  while ((SECONDS - start < timeout)); do
+    if "$@"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+window_log_has() {
+  grep -qF -- "$1" "$EVIDENCE/window/hushnote.log" 2>/dev/null
+}
+
+# Nodes in the sway tree whose name is exactly Hushnote. The capsule is a different name.
+hushnote_windows() {
+  swaymsg -t get_tree | python3 -c '
+import json, sys
+want = "Hushnote"
+found = []
+def walk(n, workspace=None):
+    if n.get("type") == "workspace":
+        workspace = n.get("name")
+    if n.get("name") == want:
+        found.append({
+            "focused": bool(n.get("focused")),
+            "workspace": workspace,
+            "rect": n.get("rect") or {},
+            "pid": n.get("pid"),
+        })
+    for c in n.get("nodes") or []:
+        walk(c, workspace)
+    for c in n.get("floating_nodes") or []:
+        walk(c, workspace)
+walk(json.load(sys.stdin))
+json.dump(found, sys.stdout)
+'
+}
+
+hushnote_window_count() {
+  hushnote_windows | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'
+}
+
+hushnote_window_ready() {
+  [[ "$(hushnote_window_count)" -ge 1 ]]
+}
+
+one_hushnote_window() {
+  [[ "$(hushnote_window_count)" -eq 1 ]]
+}
+
+no_hushnote_window() {
+  [[ "$(hushnote_window_count)" -eq 0 ]]
+}
+
+window_is_focused() {
+  [[ "$(hushnote_window_field focused)" == 1 ]]
+}
+
+window_on_workspace() {
+  [[ "$(hushnote_window_field workspace)" == "$1" ]]
+}
+
+app_still_running() {
+  kill -0 "$WINDOW_APP_PID" 2>/dev/null
+}
+
+app_has_ended() {
+  ! kill -0 "$WINDOW_APP_PID" 2>/dev/null
+}
+
+# Functions and not `bash -c`, whose own command line would match the pattern.
+capture_is_running() {
+  pgrep -f -- "$EVIDENCE/window/bin/pw-record" >/dev/null
+}
+
+capture_has_ended() {
+  ! capture_is_running
+}
+
+notes_grew() {
+  local n
+  n=$(find "$PERSON/notes" -name '*.md' | wc -l)
+  [[ "$n" -gt "$WINDOW_NOTES_BEFORE" ]]
+}
+
+# FIELD : focused, workspace, or the window centre as "X Y"
+hushnote_window_field() {
+  hushnote_windows | python3 -c '
+import json, sys
+wins = json.load(sys.stdin)
+if not wins:
+    sys.exit(1)
+w = wins[0]
+field = sys.argv[1]
+if field == "focused":
+    print("1" if w["focused"] else "0")
+elif field == "workspace":
+    print(w["workspace"] or "")
+elif field == "center":
+    r = w["rect"]
+    print(int(r.get("x", 0) + r.get("width", 0) / 2), int(r.get("y", 0) + r.get("height", 0) / 2))
+else:
+    sys.exit(2)
+' "$1"
+}
+
+# TREE KEY : centre of the element, in window coordinates.
+tree_center() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+path, key = sys.argv[1:]
+found = [e for e in json.load(open(path))["elements"] if e.get("key") == key]
+if not found:
+    sys.exit(f"no element with key {key}")
+x, y, w, h = found[0]["rect"]
+print(int(x + w / 2), int(y + h / 2))
+PY
+}
+
+window_click() {
+  local x=$1 y=$2
+  swaymsg seat seat0 cursor set "$x" "$y" >/dev/null
+  swaymsg seat seat0 cursor press button1 >/dev/null
+  swaymsg seat seat0 cursor release button1 >/dev/null
+}
+
+# Click KEY from a headless tree, offset by the real window's origin.
+window_click_key() {
+  local tree=$1 key=$2 origin wx wy cx cy
+  origin=$(hushnote_windows | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]["rect"]; print(int(r.get("x",0)), int(r.get("y",0)))')
+  wx=${origin% *}
+  wy=${origin#* }
+  read -r cx cy <<<"$(tree_center "$tree" "$key")"
+  window_click $((wx + cx)) $((wy + cy))
+}
+
+# Runs the built binary on the private compositor, in the throwaway home.
+hushnote_window() {
+  env -i "${WINDOW_EXTRA[@]}" PATH="$WINDOW_PATH" HOME="$PERSON" \
+    XDG_CONFIG_HOME="$PERSON/.config" XDG_DATA_HOME="$PERSON/.local/share" \
+    XDG_CACHE_HOME="$PERSON/.cache" XDG_RUNTIME_DIR="$WINDOW_RUNTIME" \
+    WAYLAND_DISPLAY="$WINDOW_WAYLAND" SWAYSOCK="$WINDOW_SWAYSOCK" \
+    "$EVIDENCE/bin/hushnote" "$@"
+}
+
+start_headless_sway() {
+  local drm icd conf="$EVIDENCE/window/sway.conf"
+  command -v sway >/dev/null 2>&1 || die "sway is not installed; scripts/verify.sh window needs it"
+  command -v swaymsg >/dev/null 2>&1 || die "swaymsg is not installed; scripts/verify.sh window needs it"
+  command -v python3 >/dev/null 2>&1 || die "python3 is not installed"
+
+  WINDOW_RUNTIME=$(mktemp -d /tmp/hnXXXXXX)
+  # Unix socket paths are limited to 107 letters.
+  [[ ${#WINDOW_RUNTIME} -lt 40 ]] || die "runtime dir $WINDOW_RUNTIME is too long for sway sockets"
+
+  cat >"$conf" <<'EOF'
+output HEADLESS-1 resolution 1280x840
+default_border none
+default_floating_border none
+gaps inner 0
+gaps outer 0
+focus_follows_mouse no
+for_window [title="Hushnote"] floating enable, border none, move position 0 0, resize set width 1280 height 840
+EOF
+
+  local sway_env=(
+    PATH=/usr/bin:/bin HOME="$PERSON" XDG_RUNTIME_DIR="$WINDOW_RUNTIME"
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+  )
+  if drm=$(drm_render_node); then
+    sway_env+=(WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="$drm")
+    printf 'renderer: gles2 (%s)\n' "$drm"
+  elif icd=$(lavapipe_icd); then
+    # wlroots still wants a DRM FD for gles2 and vulkan. Pixman lets sway start; Hushnote
+    # draws with lavapipe when that ICD is on the library path.
+    sway_env+=(WLR_RENDERER=pixman WLR_RENDERER_ALLOW_SOFTWARE=1)
+    WINDOW_EXTRA+=(VK_ICD_FILENAMES="$icd" WGPU_BACKEND=vulkan LIBGL_ALWAYS_SOFTWARE=1)
+    printf 'renderer: pixman for sway, lavapipe for Hushnote (%s)\n' "$icd"
+  else
+    die "no DRM render device and no lavapipe; Hushnote needs a GPU adapter to open a window"
+  fi
+
+  env -i "${sway_env[@]}" sway -c "$conf" >"$EVIDENCE/window/sway.log" 2>&1 &
+  WINDOW_SWAY_PID=$!
+
+  wait_until 20 bash -c 'ls "$1"/wayland-* >/dev/null 2>&1 && ls "$1"/sway-ipc.*.sock >/dev/null 2>&1' _ "$WINDOW_RUNTIME" ||
+    die "sway did not start, see $EVIDENCE/window/sway.log"
+  WINDOW_WAYLAND=$(basename "$(ls "$WINDOW_RUNTIME"/wayland-* | grep -v '\.lock$' | head -n1)")
+  WINDOW_SWAYSOCK=$(ls "$WINDOW_RUNTIME"/sway-ipc.*.sock | head -n1)
+  local wayland_path="$WINDOW_RUNTIME/$WINDOW_WAYLAND"
+  [[ ${#WINDOW_SWAYSOCK} -lt 108 && ${#wayland_path} -lt 108 ]] ||
+    die "sway socket path is too long"
+  export SWAYSOCK="$WINDOW_SWAYSOCK"
+}
+
+start_window_input() {
+  env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$WINDOW_RUNTIME" WAYLAND_DISPLAY="$WINDOW_WAYLAND" \
+    python3 "$ROOT/scripts/window-input.py" >"$EVIDENCE/window/input.log" 2>&1 &
+  WINDOW_INPUT_PID=$!
+  wait_until 10 grep -qx ready "$EVIDENCE/window/input.log" ||
+    die "virtual pointer and keyboard did not start, see $EVIDENCE/window/input.log"
+  printf 'ok: virtual pointer and keyboard\n'
+}
+
+window_has_picture() {
+  command -v grim >/dev/null 2>&1 || return 1
+  env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$WINDOW_RUNTIME" WAYLAND_DISPLAY="$WINDOW_WAYLAND" \
+    grim "$EVIDENCE/window/first.png" >/dev/null 2>&1 || return 1
+  [[ -s "$EVIDENCE/window/first.png" && $(wc -c <"$EVIDENCE/window/first.png") -gt 10000 ]]
+}
+
+wait_for_first_frame() {
+  local log="$EVIDENCE/window/hushnote.log" start
+  wait_until 30 hushnote_window_ready || die "Hushnote's window never appeared, see $log"
+  # The window can be in the tree before it has drawn. Debug builds print
+  # "first frame took" when launch is slow (5–8 s on a busy machine). That line
+  # is only a warning, and only when the app's parts pass 100 ms, so a fast
+  # launch stays quiet: then a picture of the output is enough.
+  start=$SECONDS
+  while ((SECONDS - start < 30)); do
+    if window_log_has "first frame took"; then
+      printf 'ok: first frame\n'
+      return
+    fi
+    if window_has_picture; then
+      printf 'ok: first frame (picture)\n'
+      return
+    fi
+    app_still_running || die "Hushnote ended before the first frame, see $log"
+    sleep 0.3
+  done
+  hushnote_window_ready || die "Hushnote's window went away before the first frame, see $log"
+  app_still_running || die "Hushnote ended before the first frame, see $log"
+  printf 'ok: window is up\n'
+}
+
+launch_hushnote_window() {
+  hushnote_window >"$EVIDENCE/window/hushnote.log" 2>&1 &
+  WINDOW_APP_PID=$!
+  wait_for_first_frame
+  one_hushnote_window || die "expected one Hushnote window, got $(hushnote_window_count)"
+  printf 'ok: one window named Hushnote\n'
+}
+
+# A second launch with the same home shows the open window and ends.
+check_second_launch() {
+  local label=$1 code=0
+  hushnote_window >"$EVIDENCE/window/second-$label.log" 2>&1 || code=$?
+  [[ "$code" -eq 0 ]] || die "second launch ($label) exited $code, see $EVIDENCE/window/second-$label.log"
+  wait_until 10 one_hushnote_window || die "second launch ($label): expected one window"
+  printf 'ok: second launch (%s) exits 0 and leaves one window\n' "$label"
+}
+
+check_focus() {
+  wait_until 10 window_is_focused || die "the Hushnote window does not have the focus"
+  printf 'ok: the window has the focus\n'
+}
+
+check_workspace() {
+  swaymsg '[title="Hushnote"] focus' >/dev/null
+  swaymsg 'move container to workspace number 2' >/dev/null
+  swaymsg 'workspace number 1' >/dev/null
+  wait_until 5 window_on_workspace 2 || die "the window did not move to workspace 2"
+  printf 'ok: the window is on workspace 2\n'
+  check_second_launch workspace
+  wait_until 10 window_on_workspace 1 ||
+    die "opening again did not bring the window back to workspace 1"
+  check_focus
+  printf 'ok: opening again brought the window back from workspace 2\n'
+}
+
+dump_tree() {
+  local name=$1
+  shift
+  hushnote --tree "$EVIDENCE/window/$name.tree.json" --scale 1 "$@" \
+    >"$EVIDENCE/window/$name.tree.log" 2>&1 ||
+    die "could not dump the $name tree, see $EVIDENCE/window/$name.tree.log"
+}
+
+# Click New session when a speech model is in the throwaway home; otherwise say so.
+check_click_recording() {
+  local model
+  model="$PERSON/.local/share/hushnote/models"
+  if ! compgen -G "$model/*.gguf" >/dev/null; then
+    printf 'warning: no speech model; click-driven recording can not be checked here\n'
+    dump_tree home
+    window_click_key "$EVIDENCE/window/home.tree.json" nav-search
+    sleep 0.4
+    kill -0 "$WINDOW_APP_PID" 2>/dev/null || die "the window died after a click"
+    printf 'ok: a click on Search left the window open\n'
+    return
+  fi
+  dump_tree home
+  WINDOW_NOTES_BEFORE=$(find "$PERSON/notes" -name '*.md' | wc -l)
+  window_click_key "$EVIDENCE/window/home.tree.json" nav-new
+  # The file comes later: with nothing said, it is written on the next save or on Stop.
+  wait_until 15 capture_is_running || die "clicking New session did not start a recording"
+  printf 'ok: a click on New session started a recording\n'
+  dump_tree recording --scene recording
+  # A model that can't be loaded ends the capture too, and Stop would get the credit.
+  capture_is_running || die "the recording ended before Stop, see $EVIDENCE/window/hushnote.log"
+  window_click_key "$EVIDENCE/window/recording.tree.json" stop
+  wait_until 20 capture_has_ended || die "clicking Stop left the capture running"
+  printf 'ok: a click on Stop ended the capture\n'
+  wait_until 15 notes_grew || die "the recording left no session file"
+  printf 'ok: the recording left a session file\n'
+}
+
+check_close() {
+  local before
+  before=$(cat "$SESSION")
+  swaymsg '[title="Hushnote"] kill' >/dev/null
+  wait_until 15 app_has_ended || die "closing the window did not end Hushnote"
+  WINDOW_APP_PID=""
+  no_hushnote_window || die "a Hushnote window is still open after close"
+  [[ "$(cat "$SESSION")" == "$before" ]] || die "closing the window changed the session file"
+  printf 'ok: closing the window ended the app and left the session file\n'
+}
+
+# Put a speech model and a stand-in pw-record in the throwaway home when they can be had.
+prepare_window_home() {
+  local src dest fake
+  mkdir -p "$PERSON/.local/share/hushnote/models" "$EVIDENCE/window/bin"
+  dest="$PERSON/.local/share/hushnote/models"
+  for src in "${XDG_DATA_HOME:-$HOME/.local/share}/hushnote/models" "$HOME/.local/share/hushnote/models"; do
+    [[ -d "$src" ]] || continue
+    cp -n "$src"/*.gguf "$dest/" 2>/dev/null || true
+  done
+  fake="$EVIDENCE/window/bin/pw-record"
+  cat >"$fake" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "--raw"
+  exit 0
+fi
+# Silence at 16 kHz, 16-bit, mono, until the capture is stopped.
+while true; do
+  dd if=/dev/zero bs=3200 count=1 2>/dev/null
+  sleep 0.1
+done
+EOF
+  chmod +x "$fake"
+  WINDOW_PATH="$EVIDENCE/window/bin:/usr/bin:/bin"
+}
+
+window_flow() {
+  local start=$SECONDS
+  rm -rf -- "${EVIDENCE:?}/window"
+  mkdir -p "$EVIDENCE/window"
+  fresh_home
+  prepare_window_home
+
+  trap cleanup_window EXIT INT TERM
+  start_headless_sway
+  start_window_input
+  launch_hushnote_window
+  check_focus
+  check_second_launch focused
+  check_focus
+  check_workspace
+  check_click_recording
+  check_close
+  if command -v grim >/dev/null 2>&1; then
+    env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$WINDOW_RUNTIME" WAYLAND_DISPLAY="$WINDOW_WAYLAND" \
+      grim "$EVIDENCE/window/after-close.png" >/dev/null 2>&1 || true
+  fi
+  cleanup_window
+  trap - EXIT INT TERM
+  printf 'status: ok\nevidence: %s\nduration: %ds\n' "$EVIDENCE/window" "$((SECONDS - start))"
+}
+
+cmd_window() {
+  build
+  (window_flow) 2>&1 | tee "$EVIDENCE/window.log" || die "see $EVIDENCE/window.log"
 }
 
 cmd_clean() {
@@ -398,20 +1109,20 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-  doctor | app | scenes | run | clean)
+  doctor | test | app | scenes | focus | window | run | clean)
     case "${1:-}" in
       -h | --help) help_for "$cmd"; exit 0 ;;
     esac
     ;;
 esac
 case "$cmd" in
-  doctor | app)
+  doctor | app | window)
     [[ $# -eq 0 ]] || die "'$cmd' takes no arguments, got '$1'; try scripts/verify.sh $cmd --help"
     ;;
 esac
 
 case "$cmd" in
-  app | scenes | run | clean)
+  app | scenes | focus | window | run | clean)
     [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] ||
       die "the task name '$TASK' may only have letters, digits, '.', '_' and '-'; set VERIFY_TASK"
     ;;
@@ -420,8 +1131,11 @@ esac
 case "$cmd" in
   -h | --help | help | "") usage ;;
   doctor) cmd_doctor ;;
+  test) cmd_test "$@" ;;
   app) cmd_app ;;
   scenes) cmd_scenes "$@" ;;
+  focus) cmd_focus "$@" ;;
+  window) cmd_window ;;
   run) cmd_run "$@" ;;
   clean) cmd_clean "$@" ;;
   *) die "unknown command '$cmd'; run scripts/verify.sh --help" ;;

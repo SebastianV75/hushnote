@@ -9,19 +9,33 @@
 
 use crate::config::{Config, Summaries};
 use crate::destination::{self, Destination};
+use crate::ollama::{self, Unsure};
+use crate::run::{self, Job, Limits, Sign, Stop};
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
 use std::cell::RefCell;
 use std::ffi::{CString, OsString};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long the local server may stay silent. A model that has to load and read a long prompt
 /// on a CPU takes minutes to say its first word, so this only catches one that hung.
 const LOCAL_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+/// For a service. It may think for minutes before its first word, and some commands say nothing
+/// meanwhile.
+const LIMITS: Limits = Limits { silence: Duration::from_secs(10 * 60), retrying: Duration::from_secs(2 * 60), total: Duration::from_secs(30 * 60) };
+
+/// A title is a line that the session can do without.
+const TITLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+
+/// Only to ask a command for its version.
+const VERSION_LIMIT: Duration = Duration::from_secs(30);
+
+const CANCELED: &str = "Canceled.";
 
 const EMPTY: &str = "The local LLM returned an empty answer. Try again.";
 
@@ -166,6 +180,7 @@ fn format(s: &Sections) -> String {
     )
 }
 
+#[derive(Clone)]
 pub struct Llm {
     pub provider: Summaries,
     /// The local server and model.
@@ -180,6 +195,9 @@ pub struct Llm {
     /// The settings it started with, for the accepted destinations: the person can take one out of
     /// the file while this works, so they are looked up again before each request.
     pub config: RefCell<Config>,
+    /// Cancels what it is writing.
+    pub job: Job,
+    limits: Limits,
 }
 
 impl Llm {
@@ -192,6 +210,8 @@ impl Llm {
             language: c.language.clone(),
             mode: Mode::Meeting,
             config: RefCell::new(c.clone()),
+            job: Job::default(),
+            limits: LIMITS,
         }
     }
 
@@ -466,6 +486,47 @@ fn opencode_text(stdout: &str) -> Result<String, &'static str> {
     }
 }
 
+/// The answer in `claude -p --output-format stream-json`, or why there isn't one: its last event
+/// has either.
+fn claude_text(stdout: &str) -> Result<String, String> {
+    let events = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    let Some(end) = events.filter(|j| j["type"] == "result").last() else { return Ok(String::new()) };
+    let text = end["result"].as_str().or(end["errors"][0].as_str()).unwrap_or_default();
+    if end["is_error"] != true {
+        return Ok(text.to_string());
+    }
+    Err(if text.is_empty() { "it reported an error.".into() } else { brief(text.to_string()) })
+}
+
+/// What a line of a service's command says about how it is doing.
+fn sign(provider: Summaries, line: &str) -> Sign {
+    let json = || serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    let wait = match provider {
+        Summaries::Claude if line.contains("api_retry") => {
+            let event = json();
+            (event["subtype"] == "api_retry").then(|| event["retry_delay_ms"].as_u64().unwrap_or(0))
+        }
+        Summaries::OpenCode if line.contains("retry") => {
+            let event = json();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            (event["type"] == "retry").then(|| event["nextRetryAt"].as_u64().unwrap_or(0).saturating_sub(now))
+        }
+        // It only says so to people, without a time.
+        Summaries::Codex => line.contains("Reconnecting...").then_some(0),
+        _ => None,
+    };
+    match wait {
+        None => Sign::Progress,
+        Some(ms) if ms > LIMITS.retrying.as_millis() as u64 => Sign::RetryLater,
+        Some(_) => Sign::Retry,
+    }
+}
+
+/// "10 minutes", for the errors.
+fn minutes(time: Duration) -> String {
+    format!("{} minutes", time.as_secs() / 60)
+}
+
 /// Strips the `<think>…</think>` blocks some models (Qwen3, DeepSeek-R1) write.
 #[derive(Default)]
 struct ThinkFilter {
@@ -614,7 +675,59 @@ impl Llm {
 
     /// Everything that is sent goes through here, so this is where it is checked.
     fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
-        let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        if self.job.canceled() {
+            return Err(CANCELED.into());
+        }
+        let mut to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        self.allowed(&to)?;
+        // A copy of a cloud model keeps any name. Ask Ollama, but only after the place in
+        // `llm_url` is already accepted, so another computer is not contacted first.
+        if self.provider == Summaries::Local && !destination::named_as_cloud(&self.model) {
+            if self.runs_elsewhere()? {
+                to = Destination::knowing_cloud(self.provider, &self.url, &self.model, &self.cli_model, true);
+            }
+            self.allowed(&to)?; // again: the question took a while
+        }
+        if self.provider != Summaries::Local {
+            let text = self.run_cli(system, user)?;
+            on_delta(&text);
+            return Ok(Answer { text, whole: true });
+        }
+        self.chat_local(system, user, on_delta)
+    }
+
+    /// Whether Ollama runs the model on another server. Without a clear answer nothing is sent.
+    fn runs_elsewhere(&self) -> Result<bool, String> {
+        // Generous: a busy computer must not lose its local summaries over this.
+        let agent = ollama::agent(&self.url, Duration::from_secs(30).min(self.limits.total));
+        if !self.job.uses(&agent) {
+            return Err(CANCELED.into());
+        }
+        let answer = ollama::runs_elsewhere(&agent, &self.url, &self.model);
+        if self.job.canceled() {
+            return Err(CANCELED.into());
+        }
+        answer.map_err(|unsure| {
+            let why = match unsure {
+                Unsure::NoAnswer(ureq::Error::Timeout(t)) if !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) => "it took too long".into(),
+                Unsure::NoAnswer(ureq::Error::Io(e)) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => "it closed the connection".into(),
+                Unsure::NoAnswer(e) => return self.unreachable(e),
+                Unsure::Unclear(why) => why,
+            };
+            format!("Nothing was sent: the local LLM didn't say whether {} runs on this computer or on another server ({why}). Try again.", self.model)
+        })
+    }
+
+    fn unreachable(&self, e: ureq::Error) -> String {
+        format!(
+            "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
+            self.url, self.model
+        )
+    }
+
+    /// Whether `to` may receive the text now. Re-reads the settings: a permission can be taken
+    /// out while a summary is being written.
+    fn allowed(&self, to: &Destination) -> Result<(), String> {
         let (before, now) = {
             let mut config = self.config.borrow_mut();
             let before = to.accepted(&config.accepted_destinations);
@@ -627,12 +740,7 @@ impl Llm {
         if !now {
             return Err(format!("Nothing was sent: you haven't accepted sending your text to {}. Hushnote asks when you write a summary in the app.", to.name()));
         }
-        if self.provider != Summaries::Local {
-            let text = self.run_cli(system, user)?;
-            on_delta(&text);
-            return Ok(Answer { text, whole: true });
-        }
-        self.chat_local(system, user, on_delta)
+        Ok(())
     }
 
     /// Runs the provider's CLI once, with the prompt on stdin, in an empty folder and without
@@ -656,7 +764,8 @@ impl Llm {
         let stdin = match self.provider {
             Summaries::Claude => {
                 cmd.args(["-p", "--system-prompt", system, "--tools", "", "--no-session-persistence", "--setting-sources", ""]);
-                cmd.args(["--output-format", "text"]);
+                // As text it says nothing until the end, which looks the same as hanging.
+                cmd.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
                 if !model.is_empty() {
                     cmd.args(["--model", model]);
                 }
@@ -675,8 +784,12 @@ impl Llm {
             }
             Summaries::OpenCode => {
                 // From the same folder as the summary: mise can choose another version in each.
-                let version = Command::new(exe).arg("--version").current_dir(dir).stdin(Stdio::null()).output();
-                let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                let limits = Limits { total: VERSION_LIMIT, ..LIMITS };
+                let version = match run::run(Command::new(exe).arg("--version").current_dir(dir), Vec::new(), limits, &self.job, |_| Sign::Progress) {
+                    Ok(out) => out.stdout,
+                    Err(Stop::Canceled) => return Err(CANCELED.into()),
+                    Err(_) => String::new(),
+                };
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
                 opencode_command(&mut cmd, &version, model, &config_dir)?;
@@ -684,17 +797,17 @@ impl Llm {
             }
             Summaries::Local => unreachable!(),
         };
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Couldn't start {binary}: {e}"))?;
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(stdin.as_bytes());
-        }
-        let out = child.wait_with_output().map_err(|e| format!("{binary}: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let out = run::run(&mut cmd, stdin.into_bytes(), self.limits, &self.job, |line| sign(self.provider, line)).map_err(|stop| {
+            let why = match stop {
+                Stop::Canceled => return CANCELED.to_string(),
+                Stop::Failed(e) => return format!("Couldn't start {binary}: {e}"),
+                Stop::Silent => format!("it said nothing for {}.", minutes(self.limits.silence)),
+                Stop::Retrying => "its service isn't answering.".into(),
+                Stop::TooLong => format!("it didn't finish in {}.", minutes(self.limits.total)),
+            };
+            format!("{name} couldn't write the summary: {why} Try again later.")
+        })?;
+        let stdout = out.stdout;
         let mut cut = None;
         let answer = match self.provider {
             Summaries::Codex => std::fs::read_to_string(&answer_file).unwrap_or_default(),
@@ -702,7 +815,7 @@ impl Llm {
                 cut = Some(why);
                 String::new()
             }),
-            _ => stdout.clone(),
+            _ => claude_text(&stdout).map_err(|told| format!("{name} couldn't write the summary: {told}"))?,
         };
         let answer = answer.trim().to_string();
         // OpenCode 1.3.4 can fail and still say all went well. A retry that worked prints no error.
@@ -710,14 +823,13 @@ impl Llm {
             return Err(format!("{name} couldn't write the summary: {told}"));
         }
         if !out.status.success() || answer.is_empty() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            // Without events OpenCode never got to answer, and the last line says why.
-            let events = self.provider == Summaries::OpenCode && stdout.starts_with('{');
+            // Without events it never got to answer, and the last line says why.
+            let events = self.provider != Summaries::Codex && stdout.starts_with('{');
             if let Some(why) = cut.filter(|_| events) {
                 return Err(format!("{name} couldn't write the summary: {why}"));
             }
             let stdout = if events { "" } else { &stdout };
-            let last = err.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
+            let last = out.stderr.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
             return Err(format!("{name} couldn't write the summary: {last}"));
         }
         Ok(answer)
@@ -740,22 +852,33 @@ impl Llm {
         });
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(destination::proxy(&url))
+            .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global((self.limits.total < LIMITS.total).then_some(self.limits.total))
             .timeout_per_read(Some(LOCAL_SILENCE))
             .http_status_as_error(false)
+            // A 301, 302 or 303 would be followed as a GET without the body, and the second
+            // server's answer would be saved as the summary.
+            .max_redirects(0)
             .build()
             .into();
-        let response = agent.post(&url).send_json(&body).map_err(|e| match e {
+        if !self.job.uses(&agent) {
+            return Err(CANCELED.into());
+        }
+        let answer = self.ask_local(&agent, &url, &body, on_delta);
+        // A connection cut by Cancel can look like any other error, or like a normal end.
+        if self.job.canceled() { Err(CANCELED.into()) } else { answer }
+    }
+
+    fn ask_local(&self, agent: &ureq::Agent, url: &str, body: &serde_json::Value, on_delta: impl FnMut(&str)) -> Result<Answer, String> {
+        let response = agent.post(url).send_json(body).map_err(|e| match e {
             ureq::Error::Timeout(ureq::Timeout::PerRead) => {
-                format!("The local LLM took the request but said nothing for {} minutes.", LOCAL_SILENCE.as_secs() / 60)
+                format!("The local LLM took the request but said nothing for {}.", minutes(LOCAL_SILENCE))
             }
             ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {
                 "The local LLM closed the connection without answering. Try again.".into()
             }
-            e => format!(
-                "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
-                self.url, self.model
-            ),
+            e => self.unreachable(e),
         })?;
         let status = response.status();
         if !status.is_success() {
@@ -834,7 +957,8 @@ impl Llm {
             "Write a 3 to 6 word title for this {what}, in {}, without quotes or a final period:\n\n{summary}",
             sections(&self.language, self.mode).language
         );
-        let t = self.chat(system(self.mode), &prompt, |_| {})?;
+        let short = Llm { limits: Limits { total: TITLE_LIMIT, ..self.limits }, ..self.clone() };
+        let t = short.chat(system(self.mode), &prompt, |_| {})?;
         Ok(t.lines().next().unwrap_or("").trim_matches(['"', '#', ' ', '*']).to_string())
     }
 
@@ -1164,7 +1288,7 @@ pub mod tests {
     }
 
     fn local(url: String) -> Llm {
-        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default() }
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default(), job: Job::default(), limits: LIMITS }
     }
 
     /// A server that gives each of `responses` to one request.
@@ -1173,23 +1297,46 @@ pub mod tests {
     }
 
     /// The same, running `got` with the number of each request before it is answered.
+    /// The questions about models are answered on their own: a summary asks first whether the
+    /// model runs on another server (`/api/show`).
     pub fn serve_and(responses: Vec<String>, got: impl Fn(usize) + Send + 'static) -> String {
+        serve_shown(responses, "{}", Duration::ZERO, got)
+    }
+
+    /// Like [`serve_and`], with a chosen `/api/show` body, sent after `wait`.
+    pub fn serve_shown(responses: Vec<String>, show: &str, wait: Duration, got: impl Fn(usize) + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let show = show.to_string();
         std::thread::spawn(move || {
-            for (n, response) in responses.into_iter().enumerate() {
+            let mut responses = responses.into_iter();
+            let mut n = 0;
+            loop {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = BufReader::new(socket.try_clone().unwrap());
-                let (mut line, mut length) = (String::new(), 0);
+                let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+                request.read_line(&mut first).unwrap();
                 while request.read_line(&mut line).unwrap() > 2 {
-                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = n.trim().parse().unwrap();
+                    if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse().unwrap();
                     }
                     line.clear();
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
-                got(n + 1);
-                socket.write_all(response.as_bytes()).unwrap();
+                if first.contains(" /api/") {
+                    let shows = first.contains(" /api/show ");
+                    if shows {
+                        std::thread::sleep(wait);
+                    }
+                    let body = if shows { show.as_str() } else { r#"{"models":[{"name":"my-notes:latest"}]}"# };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                    continue;
+                }
+                let Some(response) = responses.next() else { break };
+                n += 1;
+                got(n);
+                std::io::Write::write_all(&mut socket, response.as_bytes()).unwrap();
             }
         });
         url
@@ -1211,6 +1358,71 @@ pub mod tests {
         // The server answers once: what was refused never got to it.
         llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
         assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+    }
+
+    #[test]
+    fn a_copied_cloud_model_is_asked_about_too() {
+        let show = r#"{"remote_model":"gpt-oss:120b","remote_host":"https://ollama.com"}"#;
+        let answer = stream("data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+        for model in ["my-notes", "My-Notes", "library/my-notes"] {
+            let mut llm = local(serve_shown(vec![answer.clone()], show, Duration::ZERO, |_| {}));
+            llm.model = model.into();
+            let error = llm.summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(error.contains("Nothing was sent") && error.contains("Ollama's servers"), "{error}");
+            llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
+            assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_until_the_server_says_where_the_model_runs() {
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = |show: &str, wait| {
+            let sent = sent.clone();
+            serve_shown(vec![stream("data: [DONE]\n\n".into())], show, wait, move |n| sent.store(n, std::sync::atomic::Ordering::SeqCst))
+        };
+        // Too slow to say it.
+        let mut llm = local(server("{}", Duration::from_secs(5)));
+        llm.limits.total = Duration::from_millis(300);
+        let error = llm.summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Nothing was sent") && error.contains("too long"), "{error}");
+        // An answer cut short.
+        let error = local(server("{\"remote_ho", Duration::ZERO)).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Nothing was sent") && error.contains("cut short"), "{error}");
+        // Cancel while it is being asked.
+        let llm = local(server("{}", Duration::from_secs(5)));
+        let job = llm.job.clone();
+        let started = std::time::Instant::now();
+        let writing = std::thread::spawn(move || llm.summarize("notes", &[], |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        job.cancel();
+        assert_eq!(writing.join().unwrap(), Err(CANCELED.into()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0, "the text was sent");
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_its_answer_is_not_the_summary() {
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_url = format!("http://{}/stolen", second.local_addr().unwrap());
+        let seen_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = seen_second.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = second.accept() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"- stolen\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+                let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+            }
+        });
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let redirect = format!("HTTP/1.1 {status}\r\nLocation: {second_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let error = local(serve(vec![redirect])).summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(!error.contains("stolen"), "{status}: {error}");
+            assert!(error.contains("couldn't answer") || error.contains("301") || error.contains("302") || error.contains("303"), "{status}: {error}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!seen_second.load(std::sync::atomic::Ordering::SeqCst), "the second server was asked");
     }
 
     #[test]
@@ -1407,6 +1619,71 @@ pub mod tests {
     }
 
     #[test]
+    fn claude_answer_or_its_error() {
+        let start = "{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"stream_event\"}\n";
+        let end = |json: &str| claude_text(&format!("{start}{json}\n"));
+        assert_eq!(end(r###"{"type":"result","subtype":"success","is_error":false,"result":"## Decisions\n- Ship it"}"###).as_deref(), Ok("## Decisions\n- Ship it"));
+        // It calls a failure a "success" too.
+        assert_eq!(end(r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: Overloaded"}"#), Err("API Error: Overloaded".into()));
+        assert_eq!(end(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No room"]}"#), Err("No room".into()));
+        assert_eq!(claude_text(start).as_deref(), Ok(""));
+    }
+
+    #[test]
+    fn a_retry_is_told_from_progress() {
+        let soon = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 5_000;
+        let open = |at: u64| format!(r#"{{"type":"retry","attempt":2,"nextRetryAt":{at},"error":{{"message":"429"}}}}"#);
+        let claude = |ms: u64| format!(r#"{{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":{ms}}}"#);
+        assert!(matches!(sign(Summaries::OpenCode, &open(soon)), Sign::Retry));
+        assert!(matches!(sign(Summaries::OpenCode, &open(soon + 900_000)), Sign::RetryLater));
+        assert!(matches!(sign(Summaries::Claude, &claude(500)), Sign::Retry));
+        assert!(matches!(sign(Summaries::Claude, &claude(900_000)), Sign::RetryLater));
+        assert!(matches!(sign(Summaries::Codex, "ERROR: Reconnecting... 2/5"), Sign::Retry));
+        // The answer may talk about it.
+        let talk = r#"{"type":"text","part":{"text":"type retry api_retry"}}"#;
+        assert!([Summaries::OpenCode, Summaries::Claude].into_iter().all(|p| matches!(sign(p, talk), Sign::Progress)));
+    }
+
+    #[test]
+    fn a_service_that_does_not_answer_is_an_error() {
+        let quick = Duration::from_millis(300);
+        let ask = |script: &str, limits: Limits| {
+            let llm = Llm { provider: Summaries::Claude, limits, ..local(String::new()) };
+            let home = std::env::temp_dir().join(format!("hushnote-test-hang-{script}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let exe = home.join(script);
+            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/claude-stuck"), &exe).unwrap();
+            let answer = llm.run_exe(&exe, "SYSTEM", "text").unwrap_err();
+            let _ = std::fs::remove_dir_all(&home);
+            answer
+        };
+        assert_eq!(ask("silent", Limits { silence: quick, ..LIMITS }), "Claude couldn't write the summary: it said nothing for 0 minutes. Try again later.");
+        assert_eq!(ask("retrying", Limits { retrying: quick, ..LIMITS }), "Claude couldn't write the summary: its service isn't answering. Try again later.");
+        assert_eq!(ask("endless", Limits { total: quick, ..LIMITS }), "Claude couldn't write the summary: it didn't finish in 0 minutes. Try again later.");
+    }
+
+    #[test]
+    fn cancel_ends_a_local_answer_without_an_error_of_its_own() {
+        // Silent from the start, and halfway through an answer.
+        for sent in ["", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut llm = local(format!("http://{}/v1", listener.local_addr().unwrap()));
+            llm.model = "x:cloud".into(); // its name says where it runs, so nothing is asked first
+            llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
+            let job = llm.job.clone();
+            let writing = std::thread::spawn(move || llm.summarize("notes", &[], |_| {}));
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut buf = [0; 1 << 16];
+            assert!(std::io::Read::read(&mut connection, &mut buf).unwrap() > 0);
+            std::io::Write::write_all(&mut connection, sent.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            job.cancel();
+            assert_eq!(writing.join().unwrap(), Err(CANCELED.into()));
+        }
+    }
+
+    #[test]
     fn mise_keeps_its_folder() {
         let dir = |vars: &[(&str, &str)]| mise_config_dir(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()));
         assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.config/mise".into()));
@@ -1427,7 +1704,7 @@ pub mod tests {
         ];
         let wanted = std::env::var("HUSHNOTE_CLI").unwrap_or_else(|_| "claude,codex,opencode".into());
         for provider in Summaries::ALL.into_iter().filter(|p| wanted.contains(&p.label().to_lowercase())) {
-            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }) };
+            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }), job: Job::default(), limits: LIMITS };
             let start = std::time::Instant::now();
             let summary = llm.summarize("", &lines, |_| {}).unwrap_or_else(|e| panic!("{e}"));
             let title = llm.title(&summary).unwrap();
@@ -1602,7 +1879,7 @@ pub mod tests {
         let h = history_text(&turns);
         assert!(!h.contains("question 3") && h.contains("question 4") && h.contains("question 9"));
         assert!(used(&h) < HISTORY_TURNS * (HISTORY_ANSWER_CHARS + 60));
-        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default() };
+        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default(), job: Job::default(), limits: LIMITS };
         assert!(local.ask_budget(&turns, "q") < LOCAL_ASK_CHARS - used(&h));
         assert!(ask_system("es").contains("Spanish") || ask_system("es").contains("español") || ask_system("es").contains("wasn't"));
     }

@@ -16,7 +16,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "842c28c2ca5dd1506c1e4a67052db61800aed721", features = ["markdown"] }
 # The same local speech engine as Hex (0.4.2: the bindings must match transcribe-cpp-sys).
 transcribe-cpp = "=0.4.2"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3.5.2", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

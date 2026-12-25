@@ -6,8 +6,9 @@
 //! assistant's answer: Key points, Decisions, Action items (checkboxes, due day on the right)
 //! and Open questions, with the headings in the meeting's language.
 //!
-//! While recording, a capsule overlay at the top centre of the screen shows a red dot, the time
-//! and the last phrase (on Wayland it is a layer-shell surface and takes no clicks).
+//! While recording with another window in front, a capsule overlay at the top centre of the screen
+//! shows a red dot, the time and the last phrase (on Wayland it is a layer-shell surface and takes
+//! no clicks).
 
 use crate::audio::{Signal, Speaker};
 use crate::config::{Config, Summaries};
@@ -16,9 +17,10 @@ use crate::export;
 use crate::inhibit::Awake;
 use crate::instance::{self, Launch};
 use crate::llm::{self, Llm, Scope, clock};
+use crate::run::Job;
 use crate::search;
 use crate::session::{Event, Line, Recording};
-use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
+use crate::store::{self, Card, Meeting, Mode, Saved, Turn, INCOMPLETE};
 use crate::update::{self, Version};
 use rune::tok::TextStyle;
 use rune::{
@@ -118,19 +120,29 @@ const AUTOSAVE_S: f64 = 2.0;
 /// arrive constantly). A crash loses up to this interval plus the phrase still being spoken and
 /// whatever is queued for transcription.
 const REC_AUTOSAVE_S: f64 = 15.0;
-/// On close the app waits for the transcript, giving up after this long without a new phrase,
-/// or after [`CLOSE_MAX_S`] in all.
+/// On close the app waits for the transcript, giving up after this long without a new phrase
+/// once the speech model is ready, or after [`CLOSE_MAX_S`] in all. Loading the model does not
+/// count as a stall: that wait starts when [`Event::Ready`] arrives.
 const CLOSE_STALL_S: f64 = 60.0;
 const CLOSE_MAX_S: f64 = 600.0;
+const CLOSE_LOADING: &str = "Loading the speech model; Hushnote closes when the transcript is done. Close again to quit now and lose the rest.";
+const CLOSE_FINISHING: &str = "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest.";
 /// How long the last phrases may take when the app is told to end from outside. What was already
 /// transcribed is saved before waiting: a logout may allow as little as two seconds.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// How long ending waits for a command or a server that was writing to stop. A bit more than
+/// what `run` gives a command before it forces it.
+const CANCEL_WAIT: Duration = Duration::from_secs(3);
 /// The most results the sidebar draws; a longer list asks for more letters.
 const SEARCH_SHOWN: usize = 100;
 /// In the warning about a conflict copy, which only shows once: other messages don't replace it.
 const BOTH_KEPT: &str = "Both versions are kept";
 const SAVE_FAILED: &str = "Could not save the session";
 const CLOSE_UNSAVED: &str = "Some changes could not be saved. Close again to quit without them.";
+/// The same, when a copy of everything was kept: where it is goes after it.
+const CLOSE_KEPT: &str = "Not saved. A copy is in ";
+/// The same, with phrases still to transcribe. What is lost goes first: a small window cuts the end.
+const CLOSE_KEPT_PART: &str = "Closing loses the last phrases. The rest is in ";
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
 const COLUMN_WIDE: f32 = 960.0;
@@ -222,14 +234,15 @@ enum LlmMsg {
     Delta(PathBuf, String),
     /// The summary, and who wrote it ("Qwen3 4B", "Claude"…).
     Done(PathBuf, Result<String, String>, String),
-    Title(PathBuf, String),
+    /// The title for the session, if it could be written, and the job that wrote it.
+    Title(PathBuf, Job, Option<String>),
     /// The review questions, or why they could not be written.
     Review(PathBuf, Result<Vec<Card>, String>),
     /// A piece of the answer to a question about the file's session.
     AskDelta(PathBuf, String),
     /// The whole answer, or why there is none.
     Asked(PathBuf, Result<String, String>),
-    State(ollama::State),
+    State(ollama::State, bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -371,6 +384,9 @@ pub struct Ui {
     lost: Vec<Speaker>,
     /// The microphone delivers only exact silence.
     muted: bool,
+    /// The speech model of the current recording is loaded. True while idle, so a close that
+    /// is not waiting on a load keeps the usual stall.
+    model_ready: bool,
     /// Keeps the screen awake while `rec` is live (released by `stop_recording`, `Finished` and `relaunch`).
     awake: Awake,
     /// The app clock, in seconds, as of the last poll.
@@ -380,6 +396,17 @@ pub struct Ui {
     wake: Waker,
     meters: Meters,
     summarizing: Option<PathBuf>,
+    /// What writes the summary, the title of each session that just got one, the review and the
+    /// answer: to cancel it.
+    summary_job: Job,
+    titling: Vec<(PathBuf, Job)>,
+    /// The job whose title may still be applied, for each session: the latest accepted summary.
+    title_job: HashMap<PathBuf, Job>,
+    review_job: Job,
+    ask_job: Job,
+    /// The last thing that couldn't be written: for which session, where it shows, and why. In
+    /// full there, because the footer cuts it.
+    failure: Option<(PathBuf, View, String)>,
     /// The summary being written; it replaces the stored one only once it is complete.
     summary_draft: String,
     closing: Option<Closing>,
@@ -395,6 +422,8 @@ pub struct Ui {
     /// Whether the Ask scope is all the classes of the subject (when that is possible).
     ask_all: bool,
     asking: Option<Asking>,
+    /// Clear asked to delete the saved questions of the open session.
+    clearing: bool,
     /// A message for the footer, and whether it is a warning.
     status: Option<(String, bool)>,
     /// Meetings with something new (a summary arrived while looking elsewhere).
@@ -408,6 +437,10 @@ pub struct Ui {
     question: Option<Question>,
     /// Sessions whose last save failed: their edits live only in memory until a save works.
     unsaved: HashSet<PathBuf>,
+    /// Copies in `unsaved/` that aren't in the notes folder, for the sidebar's notice.
+    kept: Vec<store::Kept>,
+    /// Why the last "Add to notes" left some of them there.
+    kept_problem: Option<String>,
     search: Option<Search>,
     /// Results from the search threads, with the number of the search they answer.
     found: (Sender<(u64, Vec<search::Hit>)>, Receiver<(u64, Vec<search::Hit>)>),
@@ -429,6 +462,8 @@ pub struct Ui {
     dl: (Sender<DlMsg>, Receiver<DlMsg>),
     /// Whether the summary model is there (`None` while it is being checked).
     llm_state: Option<ollama::State>,
+    /// Ollama said this model runs on another server, even if its name does not end in `cloud`.
+    llm_runs_elsewhere: bool,
     /// Screenshot scenes decide this instead of the disk.
     speech_ready_override: Option<bool>,
     /// What "New session" creates; chosen before the recording starts.
@@ -463,6 +498,7 @@ impl Ui {
             rec: Rec::Idle,
             lost: Vec::new(),
             muted: false,
+            model_ready: true,
             awake: Awake::system(),
             now: 0.0,
             events: mpsc::channel(),
@@ -470,6 +506,12 @@ impl Ui {
             wake: std::sync::Arc::new(|| {}),
             meters: Meters::new(),
             summarizing: None,
+            summary_job: Job::default(),
+            titling: Vec::new(),
+            title_job: HashMap::new(),
+            review_job: Job::default(),
+            ask_job: Job::default(),
+            failure: None,
             summary_draft: String::new(),
             closing: None,
             app: None,
@@ -479,6 +521,7 @@ impl Ui {
             ask_input: TextEdit::new(""),
             ask_all: false,
             asking: None,
+            clearing: false,
             status: None,
             unseen: HashSet::new(),
             warned: HashSet::new(),
@@ -486,6 +529,8 @@ impl Ui {
             menu: None,
             question: None,
             unsaved: HashSet::new(),
+            kept: Vec::new(),
+            kept_problem: None,
             search: None,
             found: mpsc::channel(),
             search_seq: Arc::new(AtomicU64::new(0)),
@@ -499,6 +544,7 @@ impl Ui {
             download: None,
             dl: mpsc::channel(),
             llm_state: None,
+            llm_runs_elsewhere: false,
             speech_ready_override: None,
             new_mode: Mode::Meeting,
             subject,
@@ -511,6 +557,7 @@ impl Ui {
         if let Some(m) = ui.current() {
             ui.view = default_view(m);
         }
+        ui.look_for_kept();
         crate::session::prewarm(&ui.config.speech_model);
         ui
     }
@@ -619,19 +666,33 @@ impl Ui {
             return;
         }
         self.llm_state = None;
+        self.refresh_llm();
+    }
+
+    /// The same, with what was known on screen until the answer comes.
+    fn refresh_llm(&self) {
+        if self.demo {
+            return;
+        }
         let (url, model) = (self.config.llm_url.clone(), self.config.llm_model.clone());
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(LlmMsg::State(ollama::check(&url, &model)));
+            let (state, elsewhere) = ollama::look(&url, &model);
+            let _ = tx.send(LlmMsg::State(state, elsewhere));
             wake();
         });
+    }
+
+    /// Whether a command or a server is writing something.
+    fn writing(&self) -> bool {
+        self.summarizing.is_some() || self.reviewing.is_some() || self.asking.is_some() || !self.titling.is_empty()
     }
 
     /// Why the app must not install or restart now: it would interrupt or lose work.
     fn update_blocker(&self) -> Option<&'static str> {
         if !matches!(self.rec, Rec::Idle) {
             Some("Stop the recording first")
-        } else if self.summarizing.is_some() || self.reviewing.is_some() || self.asking.is_some() {
+        } else if self.writing() {
             Some("Wait for the summary or answer to finish")
         } else if self.download.is_some() {
             Some("Wait for the download to finish")
@@ -735,6 +796,86 @@ impl Ui {
                 }
             }
         }
+        self.retry_relocations();
+    }
+
+    fn look_for_kept(&mut self) {
+        self.kept = store::kept_copies(&crate::config::unsaved_dir(), &self.meetings);
+    }
+
+    /// "Add to notes": the kept copies become sessions of the notes folder. Those that can't stay
+    /// where they are, and the notice says why.
+    fn add_kept(&mut self) {
+        if self.demo {
+            return;
+        }
+        let dir = self.config.notes_dir.clone();
+        // With no sessions, it may be the empty folder of a disk that isn't connected: what is
+        // written there disappears from sight when it is, so the copies stay.
+        let on_disk = store::list(&dir);
+        let keep = on_disk.is_empty();
+        let in_folder = |k: &store::Kept| std::fs::read_to_string(&k.file).is_ok_and(|text| on_disk.iter().any(|m| m.source == text));
+        let there: Vec<PathBuf> = self.kept.iter().filter(|k| in_folder(k)).map(|k| k.file.clone()).collect();
+        // The folder may have come back since Hushnote opened: its sessions have to be known here,
+        // or a copy of one of them would be added again.
+        for m in on_disk {
+            if self.index_of(&m.file).is_none() {
+                self.insert_session(m);
+            }
+        }
+        let missing = store::kept_copies(&crate::config::unsaved_dir(), &self.meetings);
+        let (left, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept).into_iter().partition(|k| missing.iter().any(|m| m.file == k.file));
+        self.kept = left;
+        // A copy also goes from the notice when the person moved or deleted it: that isn't said.
+        let already = !gone.is_empty() && gone.iter().all(|k| there.contains(&k.file));
+        self.kept_problem = None;
+        let mut added = Vec::new();
+        for copy in std::mem::take(&mut self.kept) {
+            match store::bring_back(&copy.file, &dir, &self.meetings, keep) {
+                Ok(m) => {
+                    added.push(m.title.clone());
+                    self.unseen.insert(m.file.clone());
+                    let at = self.insert_session(m);
+                    self.save(at); // the title may have changed
+                }
+                Err(e) => self.kept_problem = Some(e),
+            }
+        }
+        self.look_for_kept();
+        let what = match added.as_slice() {
+            [] => {
+                if already && self.kept_problem.is_none() {
+                    self.inform("Already in your notes folder.");
+                }
+                return;
+            }
+            [title] => format!("Added \"{title}\""),
+            all => format!("Added {} sessions", all.len()),
+        };
+        self.inform(if keep { format!("{what}. A copy also stays in {}.", tilde(&crate::config::unsaved_dir())) } else { format!("{what} to your notes folder.") });
+    }
+
+    /// Puts a session in its place in the list; the open one stays open. Returns where it is.
+    fn insert_session(&mut self, m: Meeting) -> usize {
+        let at = self.meetings.partition_point(|o| (&o.date, &o.file) > (&m.date, &m.file));
+        self.meetings.insert(at, m);
+        if let Some(i) = self.selected.as_mut().filter(|i| **i >= at) {
+            *i += 1;
+        }
+        self.search_stale = true;
+        at
+    }
+
+    /// What closing again does with what couldn't be saved.
+    fn close_message(&self) -> String {
+        let kept = |f: &PathBuf| self.index_of(f).is_some_and(|i| self.meetings[i].is_kept());
+        if self.unsaved.iter().all(kept) {
+            let copies = tilde(&crate::config::unsaved_dir());
+            // Phrases still in the queue are in no file.
+            if matches!(self.rec, Rec::Idle) { format!("{CLOSE_KEPT}{copies}. Close again to quit.") } else { format!("{CLOSE_KEPT_PART}{copies}") }
+        } else {
+            CLOSE_UNSAVED.into()
+        }
     }
 
     fn index_of(&self, file: &Path) -> Option<usize> {
@@ -787,9 +928,13 @@ impl Ui {
             return;
         }
         let Some(m) = self.meetings.get_mut(i) else { return };
-        let (notes, subject) = (m.notes.clone(), m.subject.clone());
+        let (notes, subject, copy) = (m.notes.clone(), m.subject.clone(), m.rescued.clone());
         let result = m.save();
         let file = m.file.clone();
+        if copy.is_some() && copy != m.rescued {
+            self.look_for_kept(); // left behind if the person edited it
+            self.kept_problem = None;
+        }
         // The boxes must show what was taken in, or typing would bring the old text back.
         if self.selected == Some(i) {
             let m = &self.meetings[i];
@@ -807,10 +952,14 @@ impl Ui {
             Ok(saved) => {
                 self.unsaved.remove(&file);
                 if self.unsaved.is_empty() {
-                    self.status.take_if(|s| s.0.starts_with(SAVE_FAILED) || s.0 == CLOSE_UNSAVED); // no longer true
+                    self.status.take_if(|s| s.0.starts_with(SAVE_FAILED) || says_close(&s.0)); // no longer true
                 }
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match saved {
+                    // The path goes first: the footer cuts what doesn't fit.
+                    Saved::Conflict(copy) if copy.parent() != file.parent() => {
+                        self.warn(format!("{} was edited, so it stays there. {} was saved without that edit.", tilde(&copy), name(&file)))
+                    }
                     Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
                     Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
                     Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
@@ -818,6 +967,7 @@ impl Ui {
             }
             Err(e) => {
                 self.unsaved.insert(file);
+                self.dirty.get_or_insert(self.now);
                 self.warn(format!("{SAVE_FAILED}: {e}"));
             }
         }
@@ -843,7 +993,8 @@ impl Ui {
                 self.try_relocate(&file);
             }
         }
-        self.dirty = None;
+        // What couldn't be saved is tried again, also from Home or another session.
+        self.dirty = (!self.unsaved.is_empty()).then_some(self.now);
     }
 
     /// Saves what changed once it has waited long enough (longer while recording). Returns how
@@ -864,12 +1015,14 @@ impl Ui {
             // Any other message (a failed move, a different error) is shown.
             let repeat = self.unsaved == before
                 && self.status.as_ref().is_some_and(|s| s.0.starts_with(SAVE_FAILED))
-                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref() || s.0 == CLOSE_UNSAVED);
+                && status.as_ref().is_none_or(|s| Some(s) == self.status.as_ref() || says_close(&s.0));
             if repeat {
-                self.status = status;
+                // Whether there is a copy may have changed since.
+                self.status = status.map(|s| if says_close(&s.0) { (self.close_message(), true) } else { s });
             }
             return Some(wait);
         }
+        self.dirty = None;
         None
     }
 
@@ -883,14 +1036,16 @@ impl Ui {
             self.relocate_pending.remove(file);
             return;
         };
-        let busy = [self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
-        if !store::may_relocate(file, &busy) {
+        let mut busy = vec![self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
+        busy.extend(self.titling.iter().map(|(file, _)| Some(file.as_path())));
+        if !store::may_relocate(file, &busy) || self.unsaved.contains(file) {
             self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         self.relocate_pending.remove(file);
         self.save(i); // take in outside edits before the file moves
         if self.unsaved.contains(file) {
+            self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         let taken: Vec<PathBuf> = self.meetings.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.file.clone()).collect();
@@ -906,8 +1061,19 @@ impl Ui {
                 if self.waiting.remove(&old) {
                     self.waiting.insert(new.clone());
                 }
+                if let Some((file, ..)) = self.failure.as_mut().filter(|f| f.0 == old) {
+                    *file = new.clone();
+                }
                 if self.warned.remove(&old) {
-                    self.warned.insert(new);
+                    self.warned.insert(new.clone());
+                }
+                if let Some(job) = self.title_job.remove(&old) {
+                    self.title_job.insert(new.clone(), job);
+                }
+                for (path, _) in &mut self.titling {
+                    if *path == old {
+                        *path = new.clone();
+                    }
                 }
             }
             Ok(None) => {}
@@ -931,6 +1097,7 @@ impl Ui {
         self.selected = None;
         self.notebook = None;
         self.nb_review = false;
+        self.clearing = false;
     }
 
     /// Shows the cover of the notebook `key` (`store::Group::key`).
@@ -940,6 +1107,7 @@ impl Ui {
         self.notebook = Some(key.to_string());
         self.nb_review = false;
         self.reset_review();
+        self.clearing = false;
     }
 
     /// The group on the cover on screen, if it still has sessions.
@@ -974,6 +1142,7 @@ impl Ui {
         self.reset_review();
         self.ask_all = false;
         self.ask_input = TextEdit::new("");
+        self.clearing = false;
         let file = self.meetings[i].file.clone();
         self.unseen.remove(&file);
     }
@@ -1050,14 +1219,13 @@ impl Ui {
             Ok(handle) => {
                 self.lost.clear();
                 self.muted = false;
+                self.model_ready = false;
                 self.closing = None; // the user stayed: a close left waiting must not cut this short
                 self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
                 self.clear_status();
-                if let Some(c) = &self.capsule {
-                    c.show();
-                }
+                self.place_capsule(FOCUSED.load(Ordering::Relaxed));
             }
             Err(e) => self.warn(e),
         }
@@ -1078,7 +1246,7 @@ impl Ui {
                 self.save(i);
             }
             self.rec = Rec::Finishing { offset_ms, end_ms, file };
-            self.inform("Finishing the transcript…");
+            self.inform(if self.model_ready { "Finishing the transcript…" } else { "Loading the speech model…" });
         }
         set_meter(&self.meters.me, 0.0);
         set_meter(&self.meters.them, 0.0);
@@ -1108,6 +1276,14 @@ impl Ui {
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.summary_draft.clear();
         self.summarizing = Some(file.clone());
+        // A rewrite: the title of the summary it replaces must not land afterwards.
+        for (path, job) in &self.titling {
+            if *path == file {
+                job.cancel();
+            }
+        }
+        self.summary_job = llm.job.clone();
+        self.failure = None;
         self.view = View::Summary;
         std::thread::spawn(move || {
             let send = |msg: LlmMsg| {
@@ -1115,10 +1291,11 @@ impl Ui {
                 wake();
             };
             let result = llm.summarize(&notes, &lines, |delta| send(LlmMsg::Delta(file.clone(), delta.to_string())));
-            let title = result.as_ref().ok().and_then(|s| llm.title(s).ok()).filter(|t| !t.is_empty());
+            let summary = result.clone().ok();
             send(LlmMsg::Done(file.clone(), result, by));
-            if let Some(t) = title {
-                send(LlmMsg::Title(file, t));
+            // The summary is safe by now: a title that takes long, or fails, costs nothing.
+            if let Some(summary) = summary {
+                send(LlmMsg::Title(file, llm.job.clone(), llm.title(&summary).ok().filter(|t| !t.is_empty())));
             }
         });
     }
@@ -1160,6 +1337,8 @@ impl Ui {
         let file = m.file.clone();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.asking = Some(Asking { file: file.clone(), question: question.clone(), scope, partial: String::new() });
+        self.ask_job = llm.job.clone();
+        self.failure = None;
         self.ask_input = TextEdit::new("");
         self.view = View::Ask;
         std::thread::spawn(move || {
@@ -1172,7 +1351,29 @@ impl Ui {
         });
     }
 
+    /// Asks before deleting the saved questions. Nothing is written until the person says yes.
     fn clear_questions(&mut self) {
+        let Some(i) = self.selected else { return };
+        if self.asking.is_some() || self.meetings[i].questions.is_empty() {
+            return;
+        }
+        self.clearing = true;
+    }
+
+    /// Whether the Ask view is waiting for an answer to Clear.
+    fn asks_to_clear(&self) -> bool {
+        self.clearing && self.asking.is_none() && self.current().is_some_and(|m| !m.questions.is_empty())
+    }
+
+    /// "Delete", or anything else, which leaves the questions as they were.
+    fn answer_clear(&mut self, yes: bool) {
+        if !self.clearing {
+            return;
+        }
+        self.clearing = false;
+        if !yes {
+            return;
+        }
         let Some(i) = self.selected else { return };
         if self.asking.is_some() || self.meetings[i].questions.is_empty() {
             return;
@@ -1212,6 +1413,8 @@ impl Ui {
         let llm = self.llm_for(m.mode);
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.reviewing = Some(file.clone());
+        self.review_job = llm.job.clone();
+        self.failure = None;
         self.reset_review();
         self.view = View::Review;
         std::thread::spawn(move || {
@@ -1339,7 +1542,11 @@ impl Ui {
 
     /// Where the text goes with the settings as they are.
     fn destination(&self) -> Destination {
-        Destination::of(self.config.summaries, &self.config)
+        if self.llm_runs_elsewhere {
+            Destination::of_cloud(self.config.summaries, &self.config, true)
+        } else {
+            Destination::of(self.config.summaries, &self.config)
+        }
     }
 
     fn accepted(&self) -> bool {
@@ -1360,6 +1567,10 @@ impl Ui {
         let accepted = self.accepted();
         if !accepted {
             self.question = Some(Question { provider: self.config.summaries, to: self.destination(), then });
+        } else if self.config.summaries == Summaries::Local {
+            // Ollama may have started or changed since it was last asked. If `Llm` finds out that
+            // the model runs elsewhere, the next try has to ask.
+            self.refresh_llm();
         }
         accepted
     }
@@ -1374,7 +1585,7 @@ impl Ui {
     fn pick_summaries(&mut self, provider: Summaries) {
         self.menu = None;
         self.drop_revoked();
-        let to = Destination::of(provider, &self.config);
+        let to = Destination::of_cloud(provider, &self.config, provider == Summaries::Local && self.llm_runs_elsewhere);
         if !to.accepted(&self.config.accepted_destinations) {
             self.question = Some(Question { provider, to, then: Then::Switch });
         } else if provider != self.config.summaries {
@@ -1384,12 +1595,11 @@ impl Ui {
 
     fn use_summaries(&mut self, provider: Summaries) {
         self.config.summaries = provider;
-        let saved = self.save_config();
+        if self.save_config() {
+            self.status = Some((format!("{}. {}", summaries_label(self), sending(self)), false));
+        }
         if provider == Summaries::Local {
             self.check_llm();
-        }
-        if saved {
-            self.status = Some((format!("{}. {}", summaries_label(self), self.destination().sentence()), false));
         }
     }
 
@@ -1457,8 +1667,21 @@ impl Ui {
             };
             let target = self.rec_file().and_then(|f| self.index_of(f));
             match event {
+                Event::Ready => {
+                    self.model_ready = true;
+                    let waiting = self.closing.as_mut().map(|c| {
+                        c.heard = None; // the wait for a phrase starts now
+                        c.waiting
+                    });
+                    if waiting == Some(true) {
+                        self.warn(CLOSE_FINISHING);
+                    } else if waiting.is_none() && matches!(self.rec, Rec::Finishing { .. }) {
+                        self.inform("Finishing the transcript…");
+                    }
+                }
                 Event::Line(mut line) => {
                     line.t_ms += offset;
+                    self.model_ready = true;
                     if let Some(c) = &mut self.closing {
                         c.heard = None;
                     }
@@ -1491,11 +1714,15 @@ impl Ui {
                     }
                 }
                 Event::Failed(e) => {
+                    self.model_ready = true; // it will not load: don't keep waiting as if it were
                     if let Some(f) = self.rec_file().map(Path::to_path_buf) {
                         self.warned.insert(f);
                     }
                     // Don't let the user talk to a recording that keeps nothing.
                     self.stop_recording();
+                    if self.closing.is_some() {
+                        self.mark_untranscribed(); // the app may end before anyone reads why
+                    }
                     self.warn(e);
                 }
                 Event::Error(e) => {
@@ -1506,6 +1733,7 @@ impl Ui {
                 }
                 Event::Finished => {
                     self.rec = Rec::Idle;
+                    self.model_ready = true;
                     self.awake.set(false);
                     if !self.status.as_ref().is_some_and(|s| s.1) {
                         self.status = None;
@@ -1602,7 +1830,13 @@ impl Ui {
                     self.summary_draft.clear();
                     let i = self.index_of(&file);
                     match result {
+                        // Even if it was done by then: they asked for it not to be written.
+                        _ if self.summary_job.canceled() => self.status = Some(("Summary canceled.".into(), false)),
                         Ok(summary) => {
+                            if let Some(prev) = self.title_job.insert(file.clone(), self.summary_job.clone()) {
+                                prev.cancel();
+                            }
+                            self.titling.push((file.clone(), self.summary_job.clone()));
                             self.warned.remove(&file);
                             if let Some(i) = i {
                                 self.meetings[i].summary = summary;
@@ -1614,6 +1848,7 @@ impl Ui {
                             }
                         }
                         Err(e) => {
+                            self.failure = Some((file.clone(), View::Summary, e.clone()));
                             self.warned.insert(file);
                             self.warn(e);
                         }
@@ -1622,7 +1857,9 @@ impl Ui {
                 LlmMsg::Review(file, result) => {
                     self.reviewing = None;
                     let i = self.index_of(&file);
+                    let canceled = self.review_job.canceled();
                     match result {
+                        _ if canceled => self.status = Some(("Review canceled.".into(), false)),
                         Ok(cards) => {
                             self.warned.remove(&file);
                             if let Some(i) = i {
@@ -1636,13 +1873,15 @@ impl Ui {
                             }
                         }
                         Err(e) => {
+                            let empty = i.is_some_and(|i| self.meetings[i].review.is_empty());
+                            self.failure = Some((file.clone(), if empty { View::Summary } else { View::Review }, e.clone()));
                             self.warned.insert(file);
                             self.warn(e);
-                            // Nothing to show on the review screen: go back to the summary.
-                            if self.view == View::Review && self.current().is_some_and(|m| m.review.is_empty()) {
-                                self.view = View::Summary;
-                            }
                         }
+                    }
+                    // Nothing to show on the review screen: go back to the summary.
+                    if self.view == View::Review && self.current().is_some_and(|m| m.review.is_empty()) {
+                        self.view = View::Summary;
                     }
                 }
                 LlmMsg::AskDelta(file, delta) => {
@@ -1652,8 +1891,9 @@ impl Ui {
                 }
                 LlmMsg::Asked(file, result) => {
                     let Some(a) = self.asking.take().filter(|a| a.file == file) else { continue };
+                    let canceled = self.ask_job.canceled();
                     match result {
-                        Ok(answer) => {
+                        Ok(answer) if !canceled => {
                             if let Some(i) = self.index_of(&file) {
                                 self.meetings[i].questions.push(Turn { question: a.question, answer, scope: a.scope });
                                 self.save(i);
@@ -1662,18 +1902,37 @@ impl Ui {
                                 }
                             }
                         }
-                        Err(e) => {
+                        result => {
                             // Nothing is lost: the question goes back in the box to try again.
                             if self.selected == self.index_of(&file) && self.ask_input.text.trim().is_empty() {
                                 self.ask_input = TextEdit::new(a.question);
                             }
-                            self.warn(e);
+                            match result {
+                                Err(e) if !canceled => {
+                                    self.failure = Some((file, View::Ask, e.clone()));
+                                    self.warn(e);
+                                }
+                                _ => self.status = Some(("Answer canceled.".into(), false)),
+                            }
                         }
                     }
                 }
-                LlmMsg::State(state) => self.llm_state = Some(state),
-                LlmMsg::Title(file, title) => {
-                    if let Some(i) = self.index_of(&file) {
+                LlmMsg::State(state, elsewhere) => {
+                    if state != ollama::State::NotRunning {
+                        self.llm_runs_elsewhere = elsewhere; // without an answer, what was known stays
+                    }
+                    self.llm_state = Some(state);
+                }
+                LlmMsg::Title(file, job, title) => {
+                    let Some(at) = self.titling.iter().position(|(_, live)| live.same(&job)) else { continue };
+                    self.titling.remove(at);
+                    // Only the title of the latest accepted summary, and only if that job is still wanted.
+                    let latest = self.title_job.get(&file).is_some_and(|live| live.same(&job));
+                    if !latest || job.canceled() || self.summarizing.as_ref() == Some(&file) {
+                        continue;
+                    }
+                    self.title_job.remove(&file);
+                    if let (Some(i), Some(title)) = (self.index_of(&file), title) {
                         if self.meetings[i].title.starts_with("Meeting on") || self.meetings[i].title.starts_with("Class on") {
                             self.meetings[i].title = title;
                             self.save(i);
@@ -1741,6 +2000,22 @@ impl Ui {
         if self.capsule_shown != now {
             self.capsule_shown = now.clone();
             c.update(move |cap, _| *cap = now);
+        }
+    }
+
+    /// The capsule is for when the person is looking at something else: over the focused window it
+    /// would only cover the title.
+    fn wants_capsule(&self, focused: bool) -> bool {
+        !focused && matches!(self.rec, Rec::Live { .. })
+    }
+
+    fn place_capsule(&mut self, focused: bool) {
+        self.update_capsule(); // what it said when it was last seen is old
+        let Some(c) = &self.capsule else { return };
+        if self.wants_capsule(focused) {
+            c.show();
+        } else {
+            c.hide();
         }
     }
 
@@ -1860,9 +2135,9 @@ impl Ui {
             self.dirty.get_or_insert(self.now); // the autosave keeps trying
         }
         self.warn(if pending {
-            "Finishing the transcript; Hushnote closes when it is done. Close again to quit now and lose the rest."
+            if self.model_ready { CLOSE_FINISHING.into() } else { CLOSE_LOADING.into() }
         } else {
-            CLOSE_UNSAVED
+            self.close_message()
         });
         if let Some(app) = &self.app {
             app.open();
@@ -1884,6 +2159,7 @@ impl Ui {
     /// save keeps the app open until it is closed again.
     fn close_due(&mut self, t: f64) -> bool {
         let idle = matches!(self.rec, Rec::Idle);
+        let model_ready = self.model_ready;
         let Some(c) = &mut self.closing else { return false };
         if !c.waiting {
             if self.unsaved.is_empty() {
@@ -1892,9 +2168,14 @@ impl Ui {
             return false;
         }
         let since = *c.since.get_or_insert(t);
-        let heard = *c.heard.get_or_insert(t);
-        if !idle && t - heard < CLOSE_STALL_S && t - since < CLOSE_MAX_S {
-            return false;
+        if !idle && t - since < CLOSE_MAX_S {
+            if !model_ready {
+                return false; // still loading: the phrase wait has not started
+            }
+            let heard = *c.heard.get_or_insert(t);
+            if t - heard < CLOSE_STALL_S {
+                return false;
+            }
         }
         c.waiting = false;
         c.skip_wait = true;
@@ -1902,7 +2183,7 @@ impl Ui {
         self.retry_unsaved();
         if !self.unsaved.is_empty() {
             self.dirty.get_or_insert(self.now);
-            self.warn(CLOSE_UNSAVED);
+            self.warn(self.close_message());
             return false;
         }
         true
@@ -1918,21 +2199,49 @@ impl Ui {
         // Set, no summary starts on the way out.
         let skip_wait = self.closing.get_or_insert_default().skip_wait;
         self.drain();
+        for job in [&self.summary_job, &self.review_job, &self.ask_job].into_iter().chain(self.titling.iter().map(|(_, job)| job)) {
+            job.cancel();
+        }
         self.save_current();
         self.retry_unsaved();
         self.stop_recording();
-        let deadline = Instant::now() + limit;
-        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline {
+        let (deadline, stopped) = (Instant::now() + limit, Instant::now() + CANCEL_WAIT.min(limit));
+        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline
+            || self.writing() && Instant::now() < stopped
+        {
             if self.drain() {
                 self.save_current();
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.drain() {
+            self.save_current(); // what arrived during the last sleep
+        }
         self.retry_unsaved();
+        // Only here: until now the app could still stay open and get the rest.
+        if !matches!(self.rec, Rec::Idle) {
+            self.mark_untranscribed();
+        }
         for file in &self.unsaved {
             eprintln!("hushnote: {SAVE_FAILED}: {}", file.display());
         }
     }
+
+    /// The recording ended with phrases still in the queue: say so in the session.
+    fn mark_untranscribed(&mut self) {
+        let Some(file) = self.rec_file().map(Path::to_path_buf) else { return };
+        let Some(i) = self.index_of(&file) else { return };
+        if self.meetings[i].incomplete {
+            return;
+        }
+        self.meetings[i].incomplete = true;
+        self.warned.insert(file);
+        self.save(i);
+    }
+}
+
+fn says_close(status: &str) -> bool {
+    status == CLOSE_UNSAVED || status.starts_with(CLOSE_KEPT) || status.starts_with(CLOSE_KEPT_PART)
 }
 
 fn default_view(m: &Meeting) -> View {
@@ -1983,13 +2292,15 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
 
 /// Keys no control took: Ctrl+F searches, Escape closes the search.
 fn on_key(s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('f') {
+    // Not behind a question or a menu, which would lose the keys to it.
+    if ev.is_command('f') && s.question.is_none() && s.menu.is_none() && !s.asks_to_clear() {
         s.open_search();
         tx.focus("search-input", false);
         return true;
     }
     if matches!(ev.key, rune::Key::Escape) && s.search.is_some() {
         s.close_search();
+        tx.focus("nav-search", true);
         return true;
     }
     false
@@ -2010,8 +2321,27 @@ fn on_quit(s: &mut Ui, _: &mut Tx) {
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
 
+/// What every control of the window uses instead of `on_press`, but for menus and questions: those
+/// give the focus back to what opened them.
+trait Pressable {
+    /// `on` runs when it is pressed. If the control goes away with the focus, by itself or because
+    /// it was pressed, the page takes the focus. Rune would hand it to the next control, and a
+    /// second Enter would press what nobody chose.
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El;
+}
+
+impl Pressable for El {
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El {
+        self.on_press(on).focus_return("body")
+    }
+}
+
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let narrow = cx.layout_with("panel", |r| r[2] < DATE_MIN_PANEL).unwrap_or(false);
+    // Tab reaches everything with a role and an `on_press`; Enter and Space press it. A control
+    // that does nothing now says `disabled`, and Tab skips it.
+    cx.web_focus();
+    cx.focus_ring(2.0, -2.0, P::accent()); // inside its edge, so that no scroll area cuts it
     row()
         .w_full()
         .h_full()
@@ -2020,6 +2350,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(main_panel(s, narrow))
         .children(s.menu.map(|at| summaries_menu(s, at)))
         .children(s.question.as_ref().map(send_question))
+        .children(s.asks_to_clear().then(clear_question))
 }
 
 fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl Fn(&mut Ui) + 'static) -> El {
@@ -2035,7 +2366,7 @@ fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl
         .hover(P::raised())
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(icon(glyph, 17.0).color(P::secondary()))
         .child(text(label.to_string()).font(sans(14.5, 400.0)).color(P::text()))
 }
@@ -2092,12 +2423,12 @@ fn sidebar(s: &Ui) -> El {
                         }),
                 ),
         ),
-        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| s.open_search()).focusable(true).help("Search all sessions (Ctrl+F)")),
+        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| s.open_search()).help("Search all sessions (Ctrl+F)")),
     };
     let recording = !matches!(s.rec, Rec::Idle);
     let mut new = nav_item("nav-new", &NEW, "New session", false, |s: &mut Ui| s.new_meeting());
     if recording {
-        new = new.opacity(0.45);
+        new = new.disabled(true).opacity(0.45);
     }
     nav = nav.child(new);
     nav = nav.child(
@@ -2121,6 +2452,7 @@ fn sidebar(s: &Ui) -> El {
                 .child(icon(&BOOK, 17.0).color(P::secondary()))
                 .child(
                     text_input(edit, sans(14.5, 400.0))
+                        .focus_return("body")
                         .key("notebook-input")
                         .grow(1.0)
                         .min_w(0.0)
@@ -2150,7 +2482,7 @@ fn sidebar(s: &Ui) -> El {
                 }
             });
             if recording {
-                item = item.opacity(0.45);
+                item = item.disabled(true).opacity(0.45);
             }
             nav.child(item)
         }
@@ -2163,6 +2495,7 @@ fn sidebar(s: &Ui) -> El {
 
     col()
         .key("sidebar")
+        .role("navigation")
         .w(272.0)
         .h_full()
         .min_h(0.0)
@@ -2174,12 +2507,14 @@ fn sidebar(s: &Ui) -> El {
         .child(nav)
         .child(list.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0))
         .children(config_notice(s))
+        .children(kept_notice(s))
         .children(update_notice(s))
 }
 
 /// The sidebar's sessions, grouped into notebooks.
 fn notebook_list(s: &Ui) -> El {
-    let mut list = col().key("meetings").w_full().gap(2.0);
+    // One Tab stop: the arrows move inside.
+    let mut list = col().key("meetings").w_full().gap(2.0).focus_group();
     for g in &store::notebooks(&s.meetings) {
         let holds_selected = s.selected.is_some_and(|i| g.indices.contains(&i));
         let open = holds_selected || !s.closed.contains(&g.key);
@@ -2199,7 +2534,7 @@ fn notebook_list(s: &Ui) -> El {
 /// What the search found, in place of the notebooks.
 fn result_list(s: &Ui, search: &Search) -> El {
     let note = |t: String| text(t).font(sans(13.0, 400.0)).color(P::dim()).wrap().px(10.0).py(8.0);
-    let mut list = col().key("results").w_full().gap(2.0);
+    let mut list = col().key("results").w_full().gap(2.0).focus_group();
     let n = search.hits.len();
     list = list.child(note(match n {
         0 if search.pending => "Searching…".to_string(),
@@ -2239,7 +2574,8 @@ fn result_row(m: &Meeting, hit: &search::Hit, n: usize, highlighted: bool) -> El
         .hover(P::raised())
         .role("button")
         .label(format!("{}, {}. {fragment}", m.title, short_date(&m.date)))
-        .on_press(move |s: &mut Ui| s.open_result(n))
+        .focus_selected(highlighted)
+        .pressable(move |s: &mut Ui| s.open_result(n))
         .child(
             row()
                 .w_full()
@@ -2264,7 +2600,7 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .hover(P::raised())
         .role("button")
         .label(format!("{} {}", if open { "Collapse" } else { "Expand" }, g.title))
-        .on_press(move |s: &mut Ui| {
+        .pressable(move |s: &mut Ui| {
             if !s.closed.remove(&key) {
                 s.closed.insert(key.clone());
             }
@@ -2285,7 +2621,8 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .hover(P::raised())
         .role("button")
         .label(format!("{} ({count})", g.title))
-        .on_press(move |s: &mut Ui| s.open_notebook(&open_key))
+        .focus_selected(on_cover)
+        .pressable(move |s: &mut Ui| s.open_notebook(&open_key))
         .child(text(g.title.clone()).font(sans(13.5, 550.0)).color(P::text()).truncate().min_w(0.0).shrink())
         .child(text(format!("({count})")).font(sans(12.5, 400.0)).color(P::dim()));
     let mut r = row().key(format!("group-row-{}", g.key)).w_full().gap(0.0).center_y().child(chevron).child(name);
@@ -2300,10 +2637,10 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
             .role("button")
             .label(format!("New class in {}", g.title))
             .help("New class in this notebook")
-            .on_press(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
+            .pressable(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
             .child(icon(&PLUS, 15.0).color(P::dim()));
         if !matches!(s.rec, Rec::Idle) {
-            plus = plus.opacity(0.45);
+            plus = plus.disabled(true).opacity(0.45);
         }
         r = r.child(el().w(2.0)).child(plus);
     }
@@ -2316,7 +2653,7 @@ fn session_row(s: &Ui, i: usize) -> El {
     let selected = s.selected == Some(i);
     let marker = if s.rec_file() == Some(m.file.as_path()) {
         Some(P::rec())
-    } else if s.warned.contains(&m.file) {
+    } else if s.warned.contains(&m.file) || m.incomplete {
         Some(P::warn())
     } else if s.unseen.contains(&m.file) {
         Some(P::accent())
@@ -2336,7 +2673,8 @@ fn session_row(s: &Ui, i: usize) -> El {
         .hover(P::raised())
         .role("button")
         .label(m.title.clone())
-        .on_press(move |s: &mut Ui| s.select(i))
+        .focus_selected(selected)
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(
             text(m.title.clone())
                 .font(sans(14.5, if selected { 500.0 } else { 400.0 }))
@@ -2376,6 +2714,7 @@ fn main_panel(s: &Ui, narrow: bool) -> El {
     };
     col()
         .key("panel")
+        .role("main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -2384,7 +2723,8 @@ fn main_panel(s: &Ui, narrow: bool) -> El {
         .border(1.0, P::line())
         .radius(12.0)
         .child(header(s, &title, narrow))
-        .child(body)
+        // Takes the focus when what had it goes away ([`Pressable`]). Tab goes on from here.
+        .child(col().key("body").w_full().grow(1.0).min_h(0.0).focusable(true).tab_index(-1).no_focus_ring().child(body))
         .child(footer)
         .wrap_in_margin()
 }
@@ -2447,6 +2787,7 @@ fn header(s: &Ui, title: &str, narrow: bool) -> El {
 fn subject_input(s: &Ui) -> El {
     row().key("subject-box").w(190.0).h(28.0).px(8.0).center_y().radius(6.0).fill(P::raised()).border(1.0, P::line()).child(
         text_input(&s.subject, sans(13.0, 400.0))
+            .focus_return("body")
             .key("subject-input")
             .single_line()
             .grow(1.0)
@@ -2478,7 +2819,7 @@ fn view_switch(s: &Ui) -> El {
             .radius(5.0)
             .fill(if on { P::raised() } else { P::clear() })
             .role("tab")
-            .on_press(move |s: &mut Ui| s.view = v)
+            .pressable(move |s: &mut Ui| s.view = v)
     };
     let mut r = row().gap(2.0).child(item("view-transcript", "Transcript", View::Transcript)).child(item("view-summary", "Summary", View::Summary));
     if s.current().is_some_and(|m| !m.review.is_empty()) || s.reviewing.is_some() && s.view == View::Review {
@@ -2492,7 +2833,8 @@ fn view_switch(s: &Ui) -> El {
 
 /// A scrolling area whose content sits in a centred column at most 720 points wide.
 fn column(key: &str, content: El, follow_end: bool) -> El {
-    column_of(key, content, follow_end, COLUMN)
+    // A Tab stop, to scroll what is read with the arrows, Space and Page Down.
+    column_of(key, content, follow_end, COLUMN).focusable(true).focus_return("body")
 }
 
 /// [`column`] with its own maximum width (Home and the notebook covers are wider, for the grids).
@@ -2510,7 +2852,9 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
     if m.lines.is_empty() {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
-        let hint = if s.is_live(m) && s.muted {
+        let hint = if m.incomplete && !s.is_live(m) {
+            INCOMPLETE
+        } else if s.is_live(m) && s.muted {
             "Your microphone seems muted: only silence comes from it. Unmute it on the microphone or in your sound settings, and recording picks up your voice by itself."
         } else if s.is_live(m) && s.lost.contains(&Speaker::Me) {
             "No audio from the microphone. Connect one, or check your sound settings and that PipeWire is running: recording picks it up by itself."
@@ -2521,11 +2865,15 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         } else {
             "No transcript yet. Press Record to start."
         };
-        let color = if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
+        let color = if m.incomplete && !s.is_live(m) { P::warn() } else if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
         lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(color).wrap().pl(84.0));
     }
     for (i, l) in m.lines.iter().enumerate() {
         lines = lines.child(line_view(i, l));
+    }
+    // After the lines: the transcript sticks to the bottom, so this stays in view.
+    if m.incomplete && !m.lines.is_empty() {
+        lines = lines.child(text(INCOMPLETE).font(sans(14.5, 400.0)).color(P::warn()).wrap().pl(84.0));
     }
     let centred_composer = row()
         .w_full()
@@ -2572,7 +2920,7 @@ fn chip_button(key: &str, label: String, chevron: bool, on: impl Fn(&mut Ui) + '
         .hover(P::line())
         .role("button")
         .label(label.clone())
-        .on_press(on)
+        .pressable(on)
         .child(text(label).font(sans(14.0, 400.0)).color(P::secondary()));
     if chevron {
         r = r.child(icon(&CHEVRON, 14.0).color(P::dim()));
@@ -2592,13 +2940,14 @@ fn action_button(key: &str, label: &str, mark: El, on: impl Fn(&mut Ui) + 'stati
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(mark)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
 fn composer(s: &Ui, m: &Meeting) -> El {
     let field = text_input(&s.notes, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("notes-input")
         .w_full()
         .color(P::text())
@@ -2736,7 +3085,7 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
         .role("checkbox")
         .checked(done)
         .label(label.to_string())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(text(label.to_string()).font(sans(15.0, 400.0)).color(if done { P::secondary() } else { P::text() }).wrap().grow(1.0).min_w(0.0));
     if let Some(d) = due {
@@ -2745,24 +3094,33 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
     r
 }
 
+/// What is being written, and Cancel. The command may take a moment to stop.
+fn working(what: &str, key: &'static str, job: &Job) -> El {
+    let label = |t: &str| text(t.to_string()).font(sans(13.5, 400.0)).color(P::secondary());
+    if job.canceled() {
+        return row().key("working").center_y().child(label("Canceling…"));
+    }
+    let job = job.clone();
+    row().key("working").gap(6.0).center_y().child(label(what)).child(chip_button(key, "Cancel".into(), false, move |_: &mut Ui| job.cancel()))
+}
+
+/// Why the last try didn't work, next to the button to try again.
+fn failure(s: &Ui, m: &Meeting, view: View) -> Option<El> {
+    let (_, _, why) = s.failure.as_ref().filter(|(file, at, _)| *file == m.file && *at == view)?;
+    Some(text(why.clone()).font(sans(14.5, 400.0)).color(P::warn()).wrap().key("failure"))
+}
+
 fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
     let running = s.summarizing.as_deref() == Some(m.file.as_path());
     let mut c = col().w_full().gap(12.0).pt(6.0).pb(28.0);
     if m.summary.trim().is_empty() && !running {
-        let how = match s.config.summaries {
-            Summaries::Local if s.destination().is_here() => format!(
-                "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this computer.",
-                s.config.llm_model, s.config.llm_url
-            ),
-            Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
-            p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
-        };
         if s.asks_in_summary() {
             return column("summary", c.child(waiting_question(s, m)), false);
         }
         c = c
             .child(text("No summary yet").font(sans(17.0, 600.0)).color(P::text()))
-            .child(text(how).font(sans(15.0, 400.0)).color(P::secondary()).wrap());
+            .child(text(summary_intro(s)).font(sans(15.0, 400.0)).color(P::secondary()).wrap())
+            .children(failure(s, m, View::Summary));
         if s.summaries_need_setup() {
             c = c.child(llm_row(s));
         } else if !m.lines.is_empty() || !m.notes.trim().is_empty() {
@@ -2786,9 +3144,9 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
         });
     }
     if running {
-        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(text("Writing the summary…").font(sans(13.5, 400.0)).color(P::secondary())));
+        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(working("Writing the summary…", "cancel-summary", &s.summary_job)));
     } else {
-        c = c.child(summary_actions(s, m));
+        c = c.children(failure(s, m, View::Summary)).child(summary_actions(s, m));
     }
     column("summary", c, running)
 }
@@ -2842,6 +3200,9 @@ fn export_row(s: &Ui, m: &Meeting, markdown: bool) -> El {
 fn review_button(s: &Ui, m: &Meeting) -> El {
     let label = if m.review.is_empty() { "Generate review" } else { "Regenerate review" };
     let key = if m.review.is_empty() { "generate-review" } else { "regenerate-review" };
+    if s.reviewing.as_deref() == Some(m.file.as_path()) {
+        return working("Writing review questions…", "cancel-review", &s.review_job);
+    }
     if s.reviewing.is_some() {
         return text("Writing review questions…").font(sans(13.5, 400.0)).color(P::secondary());
     }
@@ -2913,6 +3274,8 @@ fn ask_view(s: &Ui, m: &Meeting) -> El {
             row().w_full().child(Markdown::new(a.partial.clone()).render(&style).key("answer-live"))
         };
         c = c.child(turn_view("turn-live", &a.question, &a.scope, answer));
+    } else if let Some(why) = failure(s, m, View::Ask) {
+        c = c.child(why);
     } else if !m.questions.is_empty() {
         c = c.children(ask_note(s));
     }
@@ -2924,6 +3287,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     let thing = if m.mode == Mode::Class { "class" } else { "meeting" };
     let busy = s.asking.is_some();
     let field = text_input(&s.ask_input, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("ask-input")
         .w_full()
         .color(P::text())
@@ -2950,10 +3314,12 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     }
     bar = bar.child(summaries_chip(s));
     if !m.questions.is_empty() && !busy {
-        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Delete the questions and answers saved in this session."));
+        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Asks before deleting the questions and answers saved in this session."));
     }
     bar = bar.child(el().grow(1.0));
-    bar = bar.child(if busy {
+    bar = bar.child(if s.asking.as_ref().is_some_and(|a| a.file == m.file) {
+        working("Thinking…", "cancel-ask", &s.ask_job)
+    } else if busy {
         text("Thinking…").font(sans(13.5, 400.0)).color(P::secondary())
     } else {
         action_button("ask-send", "Ask", el(), |s: &mut Ui| s.ask())
@@ -2975,7 +3341,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
 fn review_view(s: &Ui, m: &Meeting) -> El {
     let mut c = col().w_full().gap(16.0).pt(6.0).pb(28.0);
     if s.reviewing.as_deref() == Some(m.file.as_path()) {
-        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(text("Writing review questions…").font(sans(13.5, 400.0)).color(P::secondary())));
+        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(review_button(s, m)));
         return column("review", c, false);
     }
     let Some(card) = m.review.get(s.card) else {
@@ -2987,7 +3353,7 @@ fn review_view(s: &Ui, m: &Meeting) -> El {
         }
         return column("review", c.children(review_note(s)), false);
     };
-    c = c.child(flashcard(card, s.card, m.review.len(), s.revealed, None)).child(row().pt(10.0).child(review_button(s, m))).child(export_row(s, m, false));
+    c = c.child(flashcard(card, s.card, m.review.len(), s.revealed, None)).children(failure(s, m, View::Review)).child(row().pt(10.0).child(review_button(s, m))).child(export_row(s, m, false));
     column("review", c.children(review_note(s)), false)
 }
 
@@ -3009,7 +3375,7 @@ fn flashcard(card: &Card, at: usize, len: usize, revealed: bool, source: Option<
         .border(1.0, P::line())
         .role("button")
         .label(if revealed { "Hide the answer" } else { "Show the answer" })
-        .on_press(|s: &mut Ui| s.revealed = !s.revealed);
+        .pressable(|s: &mut Ui| s.revealed = !s.revealed);
     if let Some(from) = source {
         face = face.child(text(from.to_string()).font(sans(13.0, 500.0)).color(P::secondary()).truncate().min_w(0.0));
     }
@@ -3075,12 +3441,7 @@ fn home_view(s: &Ui) -> El {
         .center_y()
         .child(action_button("home-new", "New session", dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.new_meeting()))
         .child(chip_button("home-mode", format!("Mode · {}", s.new_mode.label()), true, |s: &mut Ui| s.new_mode = s.new_mode.next()));
-    let intro = if s.destination().is_here() {
-        "Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.".to_string()
-    } else {
-        format!("Meeting notes saved as Markdown, transcribed live on this computer with Parakeet. {}", sending(s))
-    };
-    let intro = text(intro)
+    let intro = text(home_intro(s))
         .font(sans(15.0, 400.0))
         .color(P::secondary())
         .wrap()
@@ -3166,7 +3527,7 @@ fn folder_card(s: &Ui, g: &store::Group) -> El {
         .hover_group()
         .role("button")
         .label(format!("{}, {}", g.title, summary))
-        .on_press(move |s: &mut Ui| s.open_notebook(&key))
+        .pressable(move |s: &mut Ui| s.open_notebook(&key))
         .child(el().absolute(0.0, 0.0).size(92.0, 34.0).radius(11.0).fill(back))
         .child(el().absolute(0.0, 16.0).size(w, h - 16.0).radius(13.0).fill(back));
     // (x, y, width, tilt in radians) of the newest sheet and of the two behind it.
@@ -3200,7 +3561,9 @@ fn folder_card(s: &Ui, g: &store::Group) -> El {
                 .child(text(g.title.clone()).font(sans(14.5, 600.0)).color(P::text()).truncate().min_w(0.0).w_full())
                 .child(text(summary).font(sans(12.5, 400.0)).color(P::secondary()).truncate().min_w(0.0).w_full()),
         )
-        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).border(1.5, Color { a: 0.55, ..P::accent() }).group_opacity(0.0, 1.0));
+        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).border(1.5, Color { a: 0.55, ..P::accent() }).group_opacity(0.0, 1.0))
+        // The focus ring, over the sheets; the card's own would go under them.
+        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).focus_ring(2.0, -2.0, P::accent()));
     card
 }
 
@@ -3231,7 +3594,7 @@ fn session_sheet(s: &Ui, i: usize) -> El {
         .clip_rounded(8.0)
         .role("button")
         .label(m.title.clone())
-        .on_press(move |s: &mut Ui| s.select(i))
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(text(short_date(&m.date)).font(mono(11.0)).color(look.faint))
         .child(sheet_text(m, &look, true, 5))
         .child(el().grow(1.0))
@@ -3242,6 +3605,15 @@ fn session_sheet(s: &Ui, i: usize) -> El {
 
 /// An [`action_button`] with no mark, so its label sits centred.
 fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).pressable(on)
+}
+
+/// A button of a question over the window, which gives the focus back to what opened it.
+fn answer_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).on_press(on)
+}
+
+fn plain_look(key: &str, label: &str) -> El {
     row()
         .key(key.to_string())
         .h(34.0)
@@ -3252,12 +3624,11 @@ fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
 fn disabled_button(key: &str, label: &str, tip: &str) -> El {
-    plain_button(key, label, |_: &mut Ui| {}).opacity(0.45).help(tip.to_string())
+    plain_button(key, label, |_: &mut Ui| {}).disabled(true).opacity(0.45).help(tip.to_string())
 }
 
 fn notebook_view(s: &Ui, g: &store::Group) -> El {
@@ -3278,7 +3649,7 @@ fn notebook_view(s: &Ui, g: &store::Group) -> El {
     let new_label = if g.kind == store::GroupKind::Meetings { "New session" } else { "New class" };
     let mut new = action_button("nb-new", new_label, dot(P::rec()).size(9.0, 9.0).radius(4.5), move |s: &mut Ui| s.new_in(&group));
     if !idle {
-        new = new.opacity(0.45);
+        new = new.disabled(true).opacity(0.45);
     }
     actions = actions.child(new);
     actions = actions.child(if cards > 0 {
@@ -3347,7 +3718,7 @@ fn cover_task_row(t: &store::OpenTask, source: &str) -> El {
         .role("checkbox")
         .checked(false)
         .label(t.text.clone())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(
             row()
@@ -3444,6 +3815,54 @@ fn config_notice(s: &Ui) -> Option<El> {
                         }
                     }))
                     .child(chip_button("config-replace", "Start over".into(), false, |s: &mut Ui| s.replace_config()).help("Writes a new settings file. The damaged one is kept in a copy.")),
+            ),
+    )
+}
+
+/// The sidebar's notice while there are copies in `unsaved/` that aren't in the notes folder. Not
+/// with settings that can't be read: the folder in use may not be the person's.
+fn kept_notice(s: &Ui) -> Option<El> {
+    if s.kept.is_empty() || s.config_problem.is_some() {
+        return None;
+    }
+    let n = s.kept.len();
+    let name = |k: &store::Kept| {
+        let cut: String = k.name.chars().take(40).collect();
+        format!("\"{cut}{}\"", if cut.len() < k.name.len() { "…" } else { "" })
+    };
+    let names = match s.kept.as_slice() {
+        [a] => name(a),
+        [a, b] => format!("{} and {}", name(a), name(b)),
+        [a, ..] => format!("{} and {} more", name(a), n - 1),
+        [] => return None,
+    };
+    let detail = |key: &str, t: String, color: Color| text(t).key(key.to_string()).font(sans(12.5, 400.0)).color(color).wrap();
+    let title = if n == 1 { "1 session was kept apart".to_string() } else { format!("{n} sessions were kept apart") };
+    Some(
+        col()
+            .key("kept-notice")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(9.0)
+            .fill(P::raised())
+            .border(1.0, P::line())
+            .child(row().gap(8.0).center_y().child(dot(P::warn())).child(text(title).font(sans(13.5, 500.0)).color(P::text()).wrap().min_w(0.0)))
+            .child(match &s.kept_problem {
+                Some(why) => detail("kept-problem", why.clone(), P::warn()),
+                None => detail(
+                    "kept-detail",
+                    format!("{names} couldn't be saved in your notes folder. Adding {} doesn't change the sessions you have.", if n == 1 { "it" } else { "them" }),
+                    P::secondary(),
+                ),
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(plain_button("kept-add", "Add to notes", |s: &mut Ui| s.add_kept()))
+                    .child(chip_button("kept-folder", "Open folder".into(), false, |s: &mut Ui| s.open_file(&crate::config::unsaved_dir())).help(tilde(&crate::config::unsaved_dir()))),
             ),
     )
 }
@@ -3601,7 +4020,7 @@ fn speech_row(s: &Ui) -> El {
     let a = s.speech_artifact();
     let with_language = |action: El| {
         let next = |s: &mut Ui| s.cycle_language();
-        let language = with_keys(chip_button("setup-language", language_label(&s.config.language), true, next), next)
+        let language = chip_button("setup-language", language_label(&s.config.language), true, next)
             .help("The language of your sessions. Each one downloads its own model once.");
         row().gap(6.0).center_y().child(action).child(language)
     };
@@ -3643,46 +4062,60 @@ fn summaries_note(s: &Ui) -> String {
     }
 }
 
+/// Whether Ollama hasn't said yet where the local model runs. It can run one on its own servers
+/// under any name, so until then nothing here may say that the text stays.
+fn place_unknown(s: &Ui, provider: Summaries, to: &Destination) -> bool {
+    provider == Summaries::Local && to.is_here() && !matches!(s.llm_state, Some(ollama::State::Ready | ollama::State::Missing))
+}
+
+/// Whether what the settings send is known to stay on this computer.
+fn stays_here(s: &Ui) -> bool {
+    let to = s.destination();
+    to.is_here() && !place_unknown(s, s.config.summaries, &to)
+}
+
+/// For the menu: where the text goes with `provider`.
+fn place_label(s: &Ui, provider: Summaries, to: &Destination) -> String {
+    if place_unknown(s, provider, to) { "Asks Ollama first where the model runs".into() } else { to.label() }
+}
+
+/// What Home says about the app, and about where the notes go.
+fn home_intro(s: &Ui) -> String {
+    if stays_here(s) {
+        "Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.".into()
+    } else {
+        format!("Meeting notes saved as Markdown, transcribed live on this computer with Parakeet. {}", sending(s))
+    }
+}
+
+/// What the Summary view says before there is a summary.
+fn summary_intro(s: &Ui) -> String {
+    match s.config.summaries {
+        Summaries::Local if stays_here(s) => format!(
+            "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this computer.",
+            s.config.llm_model, s.config.llm_url
+        ),
+        Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
+        p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
+    }
+}
+
 /// What the settings send, in a sentence.
 fn sending(s: &Ui) -> String {
     let to = s.destination();
-    if s.accepted() {
+    if place_unknown(s, s.config.summaries, &to) {
+        "Before it sends anything, Hushnote asks Ollama whether the model runs on this computer.".into()
+    } else if s.accepted() {
         to.sentence()
     } else {
         format!("Summaries need your transcript and notes to be sent to {}. Hushnote asks you before the first time.", to.name())
     }
 }
 
-/// A button that Tab reaches and Enter presses too (Rune presses a focused button with Space).
-fn with_keys(button: El, on: impl Fn(&mut Ui) + Clone + 'static) -> El {
-    let press = on.clone();
-    button
-        .focusable(true)
-        .focus_ring(2.0, 1.0, P::accent())
-        .on_press_tx(move |s: &mut Ui, tx: &mut Tx| answering(s, tx, &press))
-        .on_key(move |s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let enter = matches!(ev.key, rune::Key::Enter);
-            if enter {
-                answering(s, tx, &on);
-            }
-            enter
-        })
-}
-
-/// Runs `on`, and drops the focus if that took the question off the Summary view. Rune would hand
-/// it to the subject field, where what is typed next moves the session to another notebook.
-fn answering(s: &mut Ui, tx: &mut Tx, on: impl Fn(&mut Ui)) {
-    let asked = s.asks_in_summary();
-    on(s);
-    if asked && !s.asks_in_summary() {
-        tx.blur();
-    }
-}
-
 /// A chip that opens the menu of places that write the summary.
 fn menu_chip(s: &Ui, key: &'static str, label: String) -> El {
     let open = move |s: &mut Ui| s.menu = Some(key);
-    with_keys(chip_button(key, label, true, open), open).expanded(s.menu == Some(key))
+    chip_button(key, label, true, open).expanded(s.menu == Some(key))
 }
 
 fn summaries_chip(s: &Ui) -> El {
@@ -3708,9 +4141,9 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         .fill(P::raised())
         .border(1.0, P::line());
     for p in Summaries::ALL {
-        let to = Destination::of(p, &s.config);
+        let to = Destination::of_cloud(p, &s.config, p == Summaries::Local && s.llm_runs_elsewhere);
         let (name, current, on) = (summaries_name(p, &to), p == s.config.summaries, usable(p));
-        let detail = if on { to.label() } else { "Not installed".into() };
+        let detail = if on { place_label(s, p, &to) } else { "Not installed".into() };
         let mark = el().size(16.0, 16.0).children(current.then(|| icon(&CHECK, 16.0).color(P::accent())));
         let mut item = row()
             .key(format!("summaries-{}", p.label().to_lowercase()))
@@ -3735,6 +4168,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         item = if let Some(n) = options.iter().position(|o| *o == p) {
             let near = |by: usize| format!("summaries-{}", options[(n + by) % options.len()].label().to_lowercase());
             let (next, before) = (near(1), near(options.len() - 1));
+            item = if current { item.autofocus() } else { item };
             item.focusable(true)
                 .focus_selected(current)
                 .focus_highlight(P::line())
@@ -3776,8 +4210,8 @@ fn send_question(q: &Question) -> El {
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
-        .child(with_keys(plain_button("send-no", "Not now", no), no).autofocus())
-        .child(with_keys(plain_button("send-yes", "Allow", yes), yes));
+        .child(answer_button("send-no", "Not now", no).autofocus())
+        .child(answer_button("send-yes", "Allow", yes));
     let panel = col()
         .key("send-question")
         .role("dialog")
@@ -3793,6 +4227,40 @@ fn send_question(q: &Question) -> El {
         .child(question_text(&q.to))
         .child(buttons);
     el().key("send-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
+}
+
+/// The question before Clear deletes the saved questions, over the window.
+fn clear_question() -> El {
+    let (yes, no) = (|s: &mut Ui| s.answer_clear(true), |s: &mut Ui| s.answer_clear(false));
+    let buttons = row()
+        .w_full()
+        .pt(6.0)
+        .gap(10.0)
+        .child(el().grow(1.0))
+        .child(answer_button("clear-no", "Keep", no).autofocus())
+        .child(plain_button("clear-yes", "Delete", yes)); // "Clear" goes away with the questions
+    let panel = col()
+        .key("clear-question")
+        .role("dialog")
+        .label("Delete the saved questions?")
+        .modal(true, no)
+        .w(460.0)
+        .px(22.0)
+        .py(22.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(P::raised())
+        .border(1.0, P::line())
+        .child(text("Delete the saved questions?").font(sans(17.0, 600.0)).color(P::text()).wrap().w_full())
+        .child(
+            text("The questions and answers in this session will be taken out of its notes.")
+                .font(sans(14.0, 400.0).lh(21.0))
+                .color(P::secondary())
+                .wrap()
+                .w_full(),
+        )
+        .child(buttons);
+    el().key("clear-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
 }
 
 /// The same question on the Summary view, when the recording ended and the summary waits for it.
@@ -3822,8 +4290,8 @@ fn waiting_question(s: &Ui, m: &Meeting) -> El {
                 .pt(6.0)
                 .gap(10.0)
                 .center_y()
-                .child(with_keys(plain_button("waiting-yes", "Allow and write summary", yes.clone()), yes))
-                .child(with_keys(plain_button("waiting-no", "Not now", no.clone()), no))
+                .child(plain_button("waiting-yes", "Allow and write summary", yes))
+                .child(plain_button("waiting-no", "Not now", no))
                 .child(summaries_chip(s)),
         )
 }
@@ -3840,34 +4308,41 @@ fn llm_row(s: &Ui) -> El {
         return setup_row("setup-llm-row", format!("Summaries · {}", provider.label()), detail, row().gap(6.0).center_y().child(right).child(switch));
     }
     let model = s.config.llm_model.clone();
-    let to = s.destination();
     let size = if model == ollama::DEFAULT_MODEL { " · 2.5 GB" } else { "" };
-    let (detail, right) = match (&s.llm_state, &s.download) {
-        (_, Some(d)) if d.what == Fetch::Llm => ("Downloading through Ollama.".to_string(), download_progress(d, 140.0)),
-        (Some(ollama::State::Ready), _) if to.is_here() => ("Writes the summary on this computer.".to_string(), ready()),
-        (Some(ollama::State::Ready), _) => (sending(s), ready()),
-        (Some(ollama::State::Missing), _) => (
-            if to.is_here() {
-                "Writes the summary on this computer, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string()
-            } else if to.is_other_computer() {
-                format!("{} doesn't have this model yet. {}", to.name(), sending(s))
-            } else {
-                sending(s)
-            },
-            action_button("setup-llm", &format!("Download{size}"), el(), |s: &mut Ui| s.download_llm()),
-        ),
-        (Some(ollama::State::NotRunning), _) => (
-            if to.is_other_computer() {
-                format!("{} doesn't answer. Its address is llm_url in the settings file. Or switch to Claude, Codex or OpenCode.", to.name())
-            } else {
-                "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string()
-            },
-            chip_button("setup-llm-check", "Check again".into(), false, |s: &mut Ui| s.check_llm()),
-        ),
-        (None, _) if to.is_other_computer() => (format!("Checking {}…", to.name()), el()),
-        (None, _) => ("Checking Ollama…".to_string(), el()),
+    let detail = llm_setup_detail(s);
+    let right = match (&s.llm_state, &s.download) {
+        (_, Some(d)) if d.what == Fetch::Llm => download_progress(d, 140.0),
+        (Some(ollama::State::Ready), _) => ready(),
+        (Some(ollama::State::Missing), _) => action_button("setup-llm", &format!("Download{size}"), el(), |s: &mut Ui| s.download_llm()),
+        (Some(ollama::State::NotRunning), _) => chip_button("setup-llm-check", "Check again".into(), false, |s: &mut Ui| s.check_llm()),
+        (None, _) => el(),
     };
     setup_row("setup-llm-row", format!("Summaries · {}", ollama_name(&model)), detail, row().gap(6.0).center_y().child(right).child(switch))
+}
+
+/// The sentence under "Summaries · …" on Home.
+fn llm_setup_detail(s: &Ui) -> String {
+    let to = s.destination();
+    match (&s.llm_state, &s.download) {
+        (_, Some(d)) if d.what == Fetch::Llm => "Downloading through Ollama.".to_string(),
+        (Some(ollama::State::Ready), _) if to.is_here() => "Writes the summary on this computer.".to_string(),
+        (Some(ollama::State::Ready), _) => sending(s),
+        (Some(ollama::State::Missing), _) if to.is_here() => {
+            "Writes the summary on this computer, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+        }
+        (Some(ollama::State::Missing), _) if to.is_other_computer() => {
+            format!("{} doesn't have this model yet. {}", to.computer(), sending(s))
+        }
+        (Some(ollama::State::Missing), _) => sending(s),
+        (Some(ollama::State::NotRunning), _) if to.is_other_computer() => {
+            format!("{} doesn't answer. Its address is llm_url in the settings file. Or switch to Claude, Codex or OpenCode.", to.name())
+        }
+        (Some(ollama::State::NotRunning), _) => {
+            "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+        }
+        (None, _) if to.is_other_computer() => format!("Checking {}…", to.name()),
+        (None, _) => "Checking Ollama…".to_string(),
+    }
 }
 
 /// `qwen3:4b-instruct-2507-q4_K_M` → `qwen3:4b-instruct-2507`, for display.
@@ -3896,6 +4371,8 @@ fn footer(s: &Ui, m: Option<&Meeting>) -> El {
         None => row().child(text(tilde(&s.config.notes_dir)).font(mono(12.5)).color(P::secondary())),
     };
     let right = match m {
+        // What closing again does, and where the copy is, needs the whole line in a small window.
+        _ if shown.as_ref().is_some_and(|(msg, _)| says_close(msg)) => row(),
         Some(m) if s.is_live(m) => row().key("meters").gap(22.0).center_y().child(meter("You", &s.meters.me)).child(meter("Them", &s.meters.them)),
         Some(m) if s.view == View::Summary && !m.summary.trim().is_empty() => {
             let mut r = row().gap(22.0);
@@ -4099,6 +4576,7 @@ fn scene_demo(s: &mut Ui) {
     s.subject = TextEdit::new(s.meetings[0].subject.clone());
     s.view = View::Summary;
     s.status = None;
+    s.kept.clear();
     s.unseen.insert(s.meetings[2].file.clone());
     s.warned.insert(s.meetings[4].file.clone());
 }
@@ -4133,6 +4611,12 @@ fn scene_search(s: &mut Ui) {
 fn scene_transcript(s: &mut Ui) {
     scene_demo(s);
     s.view = View::Transcript;
+}
+
+/// A session whose recording ended before every phrase was transcribed.
+fn scene_transcript_incomplete(s: &mut Ui) {
+    scene_transcript(s);
+    s.meetings[0].incomplete = true;
 }
 
 fn scene_recording(s: &mut Ui) {
@@ -4189,6 +4673,12 @@ fn scene_ask(s: &mut Ui) {
     s.view = View::Ask;
 }
 
+/// Clear asked to delete the saved questions of the Ask view.
+fn scene_ask_clear(s: &mut Ui) {
+    scene_ask(s);
+    s.clear_questions();
+}
+
 /// The notebooks sidebar: Calculus I open with a class selected, Biology 101 closed, Meetings open.
 fn scene_notebooks(s: &mut Ui) {
     scene_class(s);
@@ -4232,10 +4722,17 @@ fn scene_setup_language(s: &mut Ui) {
     s.status = None;
 }
 
+/// Newer than any version built, so the update scenes keep offering it.
+const SCENE_NEWER: &str = "99.0.0";
+
+fn scene_newer() -> Version {
+    Version::parse(SCENE_NEWER).expect(SCENE_NEWER)
+}
+
 /// A newer release is known: the notice in the sidebar and the Updates row on Home.
 fn scene_update(s: &mut Ui) {
     scene_home(s);
-    s.updates.state = update::State { checked_at: 1, available: Some("0.2.2".into()), dismissed: None };
+    s.updates.state = update::State { checked_at: 1, available: Some(SCENE_NEWER.into()), dismissed: None };
     s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
 }
 
@@ -4246,24 +4743,22 @@ fn scene_damaged_config(s: &mut Ui) {
 
 fn scene_updating(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Downloading { version: Version(0, 2, 2), have: 9_300_000, total: 17_700_000 };
+    s.updates.phase = Upgrade::Downloading { version: scene_newer(), have: 9_300_000, total: 17_700_000 };
 }
 
 fn scene_updated(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Ready(Version(0, 2, 2));
+    s.updates.phase = Upgrade::Ready(scene_newer());
 }
 
 fn scene_update_failed(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Failed(Version(0, 2, 2), "The update didn't match its checksum, so it was not installed.".into());
+    s.updates.phase = Upgrade::Failed(scene_newer(), "The update didn't match its checksum, so it was not installed.".into());
 }
 
 fn scene_update_busy(s: &mut Ui) {
     scene_update(s);
     scene_recording(s);
-    s.updates.state = update::State { checked_at: 1, available: Some("0.2.2".into()), dismissed: None };
-    s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
 }
 
 fn scene_update_manual(s: &mut Ui) {
@@ -4319,6 +4814,45 @@ fn scene_summary_waiting_host(s: &mut Ui) {
     s.config.llm_url = DEMO_HOST.into();
 }
 
+/// A summary halfway, over the one there was.
+fn scene_summary_writing(s: &mut Ui) {
+    scene_demo(s);
+    s.summarizing = Some(s.meetings[0].file.clone());
+    let half = s.meetings[0].summary.len() / 2;
+    s.summary_draft = s.meetings[0].summary.chars().take(half).collect();
+}
+
+fn scene_summary_canceling(s: &mut Ui) {
+    scene_summary_writing(s);
+    s.summary_job.cancel();
+}
+
+/// The first summary didn't work.
+fn scene_summary_failed(s: &mut Ui) {
+    scene_no_summary_cloud(s);
+    let why = "Claude couldn't write the summary: it said nothing for 10 minutes. Try again later.";
+    s.failure = Some((s.meetings[0].file.clone(), View::Summary, why.into()));
+    s.warn(why);
+}
+
+/// Rewriting it didn't, and the old one is there.
+fn scene_summary_rewrite_failed(s: &mut Ui) {
+    let summary = demo_meetings().swap_remove(0).summary;
+    scene_summary_failed(s);
+    s.meetings[0].summary = summary;
+}
+
+fn scene_asking(s: &mut Ui) {
+    scene_ask(s);
+    let file = s.current().map(|m| m.file.clone()).unwrap_or_default();
+    s.asking = Some(Asking { file, question: "What does continuity mean?".into(), scope: String::new(), partial: String::new() });
+}
+
+fn scene_reviewing(s: &mut Ui) {
+    scene_class(s);
+    s.reviewing = s.current().map(|m| m.file.clone());
+}
+
 /// No summary yet, with each kind of destination.
 fn scene_no_summary(s: &mut Ui) {
     scene_demo(s);
@@ -4358,10 +4892,85 @@ fn scene_empty(s: &mut Ui) {
     s.meetings.clear();
     s.selected = None;
     s.status = None;
+    s.kept.clear();
 }
+
+/// Two copies that couldn't be saved in the notes folder, and a close that waits because of one.
+fn scene_kept(s: &mut Ui) {
+    scene_transcript(s);
+    s.kept = ["Budget review", "Limits and continuity, with the exercises of the second chapter"].map(|name| store::Kept { file: PathBuf::new(), name: name.into() }).into();
+    s.status = Some((format!("{CLOSE_KEPT}~/.local/share/hushnote/unsaved. Close again to quit."), true));
+}
+
+/// Adding them with the notes folder missing, and an update out: the most the sidebar holds. The
+/// close waits with phrases still to transcribe.
+fn scene_kept_no_folder(s: &mut Ui) {
+    scene_update(s);
+    s.kept = vec![store::Kept { file: PathBuf::new(), name: "Budget review".into() }];
+    s.status = Some((format!("{CLOSE_KEPT_PART}~/.local/share/hushnote/unsaved"), true));
+    s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
+}
+
+/// Each screen by name, for pictures and tests.
+const SCENES: &[(&str, fn(&mut Ui))] = &[
+    ("demo", scene_demo),
+    ("summary", scene_demo),
+    ("transcript", scene_transcript),
+    ("transcript-incomplete", scene_transcript_incomplete),
+    ("recording", scene_recording),
+    ("recording-muted", scene_recording_muted),
+    ("recording-muted-empty", scene_recording_muted_empty),
+    ("recording-long-title", scene_recording_long_title),
+    ("long-title", scene_long_title),
+    ("home", scene_home),
+    ("class", scene_class),
+    ("review", scene_review),
+    ("review-revealed", scene_review_revealed),
+    ("ask", scene_ask),
+    ("ask-clear", scene_ask_clear),
+    ("notebooks", scene_notebooks),
+    ("notebook", scene_notebook),
+    ("notebook-review", scene_notebook_review),
+    ("empty", scene_empty),
+    ("search", scene_search),
+    ("setup", scene_setup),
+    ("setup-language", scene_setup_language),
+    ("damaged-config", scene_damaged_config),
+    ("kept", scene_kept),
+    ("kept-no-folder", scene_kept_no_folder),
+    ("summaries-menu", scene_summaries_menu),
+    ("summaries-menu-host", scene_summaries_menu_host),
+    ("summary-writing", scene_summary_writing),
+    ("summary-canceling", scene_summary_canceling),
+    ("summary-failed", scene_summary_failed),
+    ("summary-rewrite-failed", scene_summary_rewrite_failed),
+    ("asking", scene_asking),
+    ("reviewing", scene_reviewing),
+    ("send-question", scene_send_question),
+    ("send-question-provider", scene_send_question_provider),
+    ("send-question-host", scene_send_question_host),
+    ("summary-waiting", scene_summary_waiting),
+    ("summary-waiting-host", scene_summary_waiting_host),
+    ("no-summary", scene_no_summary),
+    ("no-summary-cloud", scene_no_summary_cloud),
+    ("no-summary-host", scene_no_summary_host),
+    ("home-cloud", scene_home_cloud),
+    ("home-host", scene_home_host),
+    ("update", scene_update),
+    ("updating", scene_updating),
+    ("updated", scene_updated),
+    ("update-failed", scene_update_failed),
+    ("update-busy", scene_update_busy),
+    ("update-manual", scene_update_manual),
+];
 
 /// Whether the window has the keyboard.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+fn on_focus(s: &mut Ui, focused: bool, _: &mut Tx) {
+    FOCUSED.store(focused, Ordering::Relaxed);
+    s.place_capsule(focused);
+}
 
 /// Shows the window on the workspace the person is on. Compositors that accept the launcher's
 /// `token` focus it where it is; the others only mark it urgent, so then it is closed and opened
@@ -4412,50 +5021,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: &[
-            ("demo", scene_demo),
-            ("summary", scene_demo),
-            ("transcript", scene_transcript),
-            ("recording", scene_recording),
-            ("recording-muted", scene_recording_muted),
-            ("recording-muted-empty", scene_recording_muted_empty),
-            ("recording-long-title", scene_recording_long_title),
-            ("long-title", scene_long_title),
-            ("home", scene_home),
-            ("class", scene_class),
-            ("review", scene_review),
-            ("review-revealed", scene_review_revealed),
-            ("ask", scene_ask),
-            ("notebooks", scene_notebooks),
-            ("notebook", scene_notebook),
-            ("notebook-review", scene_notebook_review),
-            ("empty", scene_empty),
-            ("search", scene_search),
-            ("setup", scene_setup),
-            ("setup-language", scene_setup_language),
-            ("damaged-config", scene_damaged_config),
-            ("summaries-menu", scene_summaries_menu),
-            ("summaries-menu-host", scene_summaries_menu_host),
-            ("send-question", scene_send_question),
-            ("send-question-provider", scene_send_question_provider),
-            ("send-question-host", scene_send_question_host),
-            ("summary-waiting", scene_summary_waiting),
-            ("summary-waiting-host", scene_summary_waiting_host),
-            ("no-summary", scene_no_summary),
-            ("no-summary-cloud", scene_no_summary_cloud),
-            ("no-summary-host", scene_no_summary_host),
-            ("home-cloud", scene_home_cloud),
-            ("home-host", scene_home_host),
-            ("update", scene_update),
-            ("updating", scene_updating),
-            ("updated", scene_updated),
-            ("update-failed", scene_update_failed),
-            ("update-busy", scene_update_busy),
-            ("update-manual", scene_update_manual),
-        ],
+        scenes: SCENES,
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_focus(|_, on, _| FOCUSED.store(on, Ordering::Relaxed)).on_close(on_close).on_quit(on_quit).keep_running();
+    let mut app = App::new(spec).on_focus(on_focus).on_close(on_close).on_quit(on_quit).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
     let handle = app.handle();
     if let Some(listener) = first {
@@ -4547,6 +5116,462 @@ mod tests {
         rt.elements().into_iter().filter_map(|e| Some((e.key?, e.target))).collect()
     }
 
+    /// `scene` in a window of the size it opens with, to use from the keyboard.
+    fn window(scene: fn(&mut Ui)) -> rune::Runtime<Ui> {
+        let size = (1280.0, 840.0);
+        let spec = AppSpec { fonts: FONTS, families: FAMILIES, poll: Some(poll), on_key: Some(on_key), ..AppSpec::new("test", size, || Ui::new(None), view) };
+        let mut rt = App::new(spec).headless_runtime(size, rune::Env::default());
+        scene(&mut rt.state);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// A frame a little later. What a key changes is on screen, and its focus settled, after it.
+    fn later(rt: &mut rune::Runtime<Ui>) {
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+    }
+
+    /// Something changes without a key: work that ends, or starts.
+    fn change(rt: &mut rune::Runtime<Ui>, f: impl FnOnce(&mut Ui)) {
+        rt.update(|s, _| f(s));
+        later(rt);
+    }
+
+    /// Presses the key and keeps it down: [`release`] lets go of it.
+    fn hold(rt: &mut rune::Runtime<Ui>, key: &rune::Key) {
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        later(rt);
+    }
+
+    fn release(rt: &mut rune::Runtime<Ui>, key: &rune::Key) {
+        rt.key_up(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        later(rt);
+    }
+
+    fn press(rt: &mut rune::Runtime<Ui>, key: rune::Key) {
+        hold(rt, &key);
+        release(rt, &key);
+    }
+
+    fn write(rt: &mut rune::Runtime<Ui>, words: &str) {
+        for c in words.chars() {
+            press(rt, rune::Key::Text(c.into()));
+        }
+    }
+
+    fn space() -> rune::Key {
+        rune::Key::Text(" ".into())
+    }
+
+    fn focused(rt: &rune::Runtime<Ui>) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    }
+
+    /// Presses Tab until `key` has the focus.
+    fn tab_to(rt: &mut rune::Runtime<Ui>, key: &str) {
+        for _ in 0..40 {
+            if focused(rt).as_deref() == Some(key) {
+                return;
+            }
+            press(rt, rune::Key::Tab);
+        }
+        panic!("Tab doesn't reach {key}");
+    }
+
+    /// The controls that Tab goes through, in order.
+    fn tab_stops(rt: &mut rune::Runtime<Ui>) -> Vec<String> {
+        let mut stops = Vec::new();
+        for _ in 0..60 {
+            press(rt, rune::Key::Tab);
+            let at = focused(rt).expect("Tab leaves no control focused");
+            if stops.contains(&at) {
+                return stops;
+            }
+            stops.push(at);
+        }
+        panic!("Tab never comes back: {stops:?}");
+    }
+
+    #[test]
+    fn tab_reaches_the_controls_of_each_view_in_reading_order() {
+        let cases: [(fn(&mut Ui), &[&str]); 4] = [
+            (scene_home, &["nav-home", "nav-search", "nav-new", "new-mode", "nav-notebook", "home-new", "home-mode"]),
+            (scene_demo, &["nav-search", "subject-input", "view-transcript", "view-summary", "summary", "resummarize", "open-file"]),
+            (scene_recording, &["notes-input", "language", "summaries", "stop"]),
+            (scene_summary_waiting_host, &["view-summary", "waiting-yes", "waiting-no", "summaries"]),
+        ];
+        for (scene, wanted) in cases {
+            let stops = tab_stops(&mut window(scene));
+            // Where Tab starts depends on the view: what comes after what, going around.
+            let at = |key: &str| stops.iter().position(|s| s == key).unwrap_or_else(|| panic!("no {key} in {stops:?}"));
+            let turns = wanted.windows(2).filter(|w| at(w[0]) > at(w[1])).count();
+            assert!(turns <= usize::from(at(wanted[0]) > at(wanted[wanted.len() - 1])), "{wanted:?} in {stops:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_does_nothing_is_skipped_and_not_pressed() {
+        let cases: [(fn(&mut Ui), &[&str]); 3] = [
+            (scene_recording, &["nav-new", "nav-notebook"]),
+            (scene_update_busy, &["nav-new", "update-install"]),
+            (|s| (scene_home(s), s.updates.checking = true).1, &["update-check"]),
+        ];
+        for (scene, off) in cases {
+            let mut rt = window(scene);
+            let faded: Vec<_> = rt.elements().into_iter().filter(|e| (e.opacity - 0.45).abs() < 0.01 && e.role != "text").collect();
+            for e in faded {
+                assert!(!e.focusable, "{:?} looks off and takes the focus", e.key);
+            }
+            let stops = tab_stops(&mut rt);
+            for key in off {
+                assert!(!stops.iter().any(|s| s == key), "Tab stops at {key}: {stops:?}");
+            }
+        }
+        // With one of them on screen and nothing focused, the keys do nothing either.
+        let mut rt = window(scene_recording);
+        rt.state.notes.focused = false;
+        let sessions = rt.state.meetings.len();
+        for key in [rune::Key::Enter, space()] {
+            press(&mut rt, key);
+        }
+        assert_eq!(rt.state.meetings.len(), sessions);
+        assert!(matches!(rt.state.rec, Rec::Live { .. }));
+    }
+
+    #[test]
+    fn the_keys_that_stop_a_recording_do_not_answer_the_question_after_it() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(|s| {
+                scene_recording(s);
+                s.config.summaries = Summaries::Local;
+                s.config.llm_url = DEMO_HOST.into();
+            });
+            tab_to(&mut rt, "stop");
+            hold(&mut rt, &key);
+            assert!(matches!(rt.state.rec, Rec::Finishing { .. }), "{key:?} presses Stop");
+            // The key stays down while the transcript ends and the question comes up.
+            let held = |rt: &mut rune::Runtime<Ui>| {
+                for _ in 0..5 {
+                    rt.repeat_key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                    later(rt);
+                }
+            };
+            held(&mut rt);
+            rt.state.events.0.send(Event::Finished).unwrap();
+            later(&mut rt);
+            assert!(rt.state.asks_in_summary(), "the question is on screen");
+            held(&mut rt);
+            release(&mut rt, &key);
+            // And somebody who presses it again, without having gone to a button.
+            for again in [key.clone(), rune::Key::Enter, space()] {
+                press(&mut rt, again);
+            }
+            assert!(rt.state.asks_in_summary() && !rt.state.accepted(), "{key:?}: only the person answers");
+            assert!(rt.state.summarizing.is_none() && rt.state.question.is_none());
+            // Going to it, the key does answer.
+            tab_to(&mut rt, "waiting-no");
+            press(&mut rt, key.clone());
+            assert!(!rt.state.asks_in_summary() && !rt.state.accepted());
+        }
+    }
+
+    #[test]
+    fn what_is_typed_after_answering_does_not_move_the_session() {
+        for key in [rune::Key::Enter, space()] {
+            // "Not now" goes away with its question, and "Delete" takes "Clear" with it.
+            for (scene, buttons) in [(scene_summary_waiting_host as fn(&mut Ui), &["waiting-no"][..]), (scene_ask, &["ask-clear", "clear-yes"][..])] {
+                let mut rt = window(scene);
+                let (subject, view) = (rt.state.subject.text.clone(), rt.state.view);
+                for button in buttons {
+                    tab_to(&mut rt, button);
+                    press(&mut rt, key.clone());
+                }
+                assert!(!rt.state.asks_in_summary() && !rt.state.asks_to_clear());
+                assert_eq!(focused(&rt).as_deref(), Some("body"), "{buttons:?} with {key:?}");
+                write(&mut rt, "xy");
+                press(&mut rt, rune::Key::Enter);
+                assert_eq!(rt.state.subject.text, subject, "{buttons:?} with {key:?}: the focus is on {:?}", focused(&rt));
+                assert_ne!(focused(&rt).as_deref(), Some("subject-input"));
+                assert!(rt.state.view == view && rt.state.question.is_none(), "{buttons:?} with {key:?}: Enter pressed another control");
+            }
+        }
+    }
+
+    #[test]
+    fn opening_a_folder_leaves_the_keyboard_in_it() {
+        let mut rt = window(scene_home);
+        tab_to(&mut rt, "folder-calculus i");
+        press(&mut rt, rune::Key::Enter);
+        let cover = rt.state.notebook.clone();
+        assert!(cover.is_some());
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.notebook == cover && rt.state.selected.is_none(), "a second Enter pressed {:?}", focused(&rt));
+        press(&mut rt, rune::Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("nb-new"), "Tab goes on in the folder, not from the sidebar");
+    }
+
+    #[test]
+    fn a_menu_opens_on_what_is_chosen_and_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_transcript);
+            tab_to(&mut rt, "summaries");
+            press(&mut rt, key);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-local"));
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-claude"));
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.menu.is_none() && rt.state.config.summaries == Summaries::Local);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries"));
+        }
+    }
+
+    #[test]
+    fn a_question_keeps_the_keys_until_it_is_answered() {
+        let mut rt = window(scene_send_question_host);
+        assert_eq!(focused(&rt).as_deref(), Some("send-no"), "the answer that changes nothing");
+        assert_eq!(tab_stops(&mut rt), ["send-yes", "send-no"]);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { cmd: true, ..Default::default() } });
+        later(&mut rt);
+        assert!(rt.state.search.is_none(), "Ctrl+F opens the search behind the question");
+        tab_to(&mut rt, "send-no");
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.question.is_none() && !rt.state.accepted());
+    }
+
+    /// What a key pressed by mistake could change.
+    fn done(s: &Ui) -> String {
+        let summaries: Vec<_> = s.meetings.iter().map(|m| &m.summary).collect();
+        let busy = (s.summarizing.is_some(), s.reviewing.is_some(), s.download.is_some(), s.failure.is_some());
+        let idle = (matches!(s.rec, Rec::Idle), matches!(s.updates.phase, Upgrade::Idle), s.question.is_none(), s.menu);
+        format!("{summaries:?} {busy:?} {idle:?} {:?} {:?} {} {}", s.selected, s.notebook, s.kept.len(), s.search.is_some())
+    }
+
+    /// The control with the focus went away: the page has it, and more keys press nothing.
+    fn nothing_else_is_pressed(rt: &mut rune::Runtime<Ui>, after: &str) {
+        assert_eq!(focused(rt).as_deref(), Some("body"), "after {after}");
+        let before = done(&rt.state);
+        for again in [rune::Key::Enter, space()] {
+            press(rt, again.clone());
+            assert_eq!(done(&rt.state), before, "{again:?} pressed something after {after}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_goes_away_leaves_the_focus_in_the_page() {
+        // Every control of every screen, without pressing any: Home with nothing takes its place.
+        let (mut seen, mut gone) = (HashSet::new(), 0);
+        for &(name, scene) in SCENES {
+            let mut rt = window(scene);
+            if rt.state.menu.is_some() || rt.state.question.is_some() || rt.state.asks_to_clear() {
+                continue; // these give it back to what opened them
+            }
+            for key in tab_stops(&mut rt) {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut rt = window(scene);
+                rt.update(|_, tx| tx.focus(key.clone(), true));
+                later(&mut rt);
+                assert_eq!(focused(&rt).as_deref(), Some(key.as_str()), "{name}");
+                change(&mut rt, |s| {
+                    *s = Ui::new(None);
+                    scene_empty(s);
+                });
+                if !rt.elements().iter().any(|e| e.key.as_deref() == Some(key.as_str())) {
+                    gone += 1;
+                    let to = if key == "search-input" { "nav-search" } else { "body" };
+                    assert_eq!(focused(&rt).as_deref(), Some(to), "{key} of {name}");
+                }
+            }
+        }
+        assert!(gone > 50, "only {gone} went away of {seen:?}");
+    }
+
+    #[test]
+    fn a_task_ticked_on_a_cover_does_not_tick_the_next() {
+        let tasks = |rt: &rune::Runtime<Ui>| rt.elements().into_iter().filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with("due-")) && e.role == "checkbox").collect::<Vec<_>>();
+        for key in [Some(rune::Key::Enter), Some(space()), None] {
+            let mut rt = window(scene_notebook);
+            let before = tasks(&rt);
+            assert!(before.len() > 1);
+            match &key {
+                Some(key) => {
+                    tab_to(&mut rt, before[0].key.as_deref().unwrap());
+                    press(&mut rt, key.clone());
+                }
+                None => {
+                    let [x, y, w, h] = before[0].target;
+                    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                    later(&mut rt);
+                }
+            }
+            assert_eq!(tasks(&rt).len(), before.len() - 1);
+            nothing_else_is_pressed(&mut rt, &format!("a task with {key:?}"));
+        }
+    }
+
+    #[test]
+    fn canceling_a_summary_or_its_end_ticks_no_task() {
+        for key in [rune::Key::Enter, space()] {
+            for ends in [false, true] {
+                let mut rt = window(|s| {
+                    scene_summary_writing(s);
+                    s.summary_draft = "- [ ] One\n- [ ] Two\n".into();
+                });
+                tab_to(&mut rt, "cancel-summary");
+                if ends {
+                    change(&mut rt, |s| {
+                        let file = s.summarizing.take().unwrap();
+                        let i = s.index_of(&file).unwrap();
+                        s.meetings[i].summary = s.summary_draft.clone();
+                    });
+                } else {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.summary_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                    change(&mut rt, |s| s.summarizing = None); // the command stopped
+                }
+                nothing_else_is_pressed(&mut rt, "the end of the summary");
+            }
+        }
+    }
+
+    #[test]
+    fn asking_for_a_review_or_canceling_it_starts_no_summary() {
+        // Nobody listens there, and it is this computer: nothing asks before sending.
+        fn class(s: &mut Ui) {
+            scene_class(s);
+            let i = s.selected.unwrap();
+            s.meetings[i].summary.clear();
+            s.meetings[i].review.clear();
+            s.config.llm_url = "http://127.0.0.1:9/v1".into();
+        }
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(class);
+            assert!(rt.state.accepted());
+            tab_to(&mut rt, "generate-review");
+            let file = rt.state.current().unwrap().file.clone();
+            // As when it starts with the Summary view on screen.
+            change(&mut rt, |s| s.reviewing = Some(file.clone()));
+            nothing_else_is_pressed(&mut rt, "Generate review");
+            for ends in [false, true] {
+                let mut rt = window(class);
+                change(&mut rt, |s| s.reviewing = Some(file.clone()));
+                tab_to(&mut rt, "cancel-review");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.review_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                }
+                change(&mut rt, |s| s.reviewing = None);
+                nothing_else_is_pressed(&mut rt, "the end of the review");
+            }
+        }
+    }
+
+    #[test]
+    fn escape_on_a_result_goes_back_to_search_and_presses_no_notice() {
+        for scene in [scene_kept as fn(&mut Ui), scene_kept_no_folder] {
+            let mut rt = window(scene_search);
+            let mut notices = Ui::new(None);
+            scene(&mut notices);
+            change(&mut rt, |s| (s.kept, s.updates.state, s.updates.target) = (notices.kept, notices.updates.state, notices.updates.target));
+            tab_to(&mut rt, "hit-0");
+            let before = done(&rt.state);
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.search.is_none());
+            assert_eq!(focused(&rt).as_deref(), Some("nav-search"));
+            for again in [space(), rune::Key::Enter] {
+                press(&mut rt, again);
+            }
+            assert_eq!(done(&rt.state), before, "only the search opens again");
+        }
+    }
+
+    #[test]
+    fn a_dismissed_update_starts_nothing() {
+        for key in [rune::Key::Enter, space()] {
+            for failed in [false, true] {
+                let mut rt = window(|s| {
+                    scene_notebooks(s);
+                    s.updates.state.available = Some("99.0.0".into());
+                    s.updates.state.dismissed = None;
+                    s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
+                });
+                if failed {
+                    change(&mut rt, |s| s.updates.phase = Upgrade::Failed(Version(99, 0, 0), "No.".into()));
+                }
+                tab_to(&mut rt, if failed { "update-dismiss" } else { "update-later" });
+                press(&mut rt, key.clone());
+                assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("update-notice")));
+                nothing_else_is_pressed(&mut rt, "Later");
+            }
+        }
+    }
+
+    #[test]
+    fn the_speech_download_does_not_start_the_other_one() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_setup);
+            let mut download = None;
+            change(&mut rt, |s| download = s.download.take());
+            tab_to(&mut rt, "setup-speech");
+            press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
+            change(&mut rt, |s| s.download = download);
+            nothing_else_is_pressed(&mut rt, "Download");
+            for ends in [false, true] {
+                let mut rt = window(scene_setup);
+                tab_to(&mut rt, "cancel-download");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+                }
+                change(&mut rt, |s| s.download = None);
+                nothing_else_is_pressed(&mut rt, "the end of the download");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_one_stop_and_the_arrows_move_inside() {
+        for (scene, row) in [(scene_demo as fn(&mut Ui), "meeting-"), (scene_search, "hit-")] {
+            let mut rt = window(scene);
+            let stops: Vec<_> = tab_stops(&mut rt).into_iter().filter(|k| k.starts_with(row)).collect();
+            assert_eq!(stops, [format!("{row}0")]);
+            tab_to(&mut rt, &stops[0]);
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt), Some(format!("{row}1")));
+        }
+    }
+
+    #[test]
+    fn clear_opens_on_keep_and_keep_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_ask);
+            tab_to(&mut rt, "ask-clear");
+            press(&mut rt, key.clone());
+            assert_eq!(focused(&rt).as_deref(), Some("clear-no"));
+            press(&mut rt, key.clone());
+            assert!(!rt.state.asks_to_clear() && !rt.state.current().unwrap().questions.is_empty());
+            assert_eq!(focused(&rt).as_deref(), Some("ask-clear"));
+        }
+    }
+
+    #[test]
+    fn the_capsule_shows_only_while_recording_out_of_focus() {
+        let mut ui = Ui::new(None);
+        scene_transcript(&mut ui);
+        assert!(!ui.wants_capsule(false), "nothing is being recorded");
+        scene_recording(&mut ui);
+        assert!(ui.wants_capsule(false), "the person is in another window");
+        assert!(!ui.wants_capsule(true), "it would cover the title of the focused window");
+        ui.stop_recording();
+        assert!(!ui.wants_capsule(false), "the recording ended");
+    }
+
     #[test]
     fn nothing_covers_the_title_nor_leaves_the_header() {
         let scenes: [(&str, fn(&mut Ui)); 6] = [
@@ -4592,8 +5617,10 @@ mod tests {
 
     /// A UI over one saved session in a scratch folder.
     fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut m = Meeting::new(&dir, Mode::Meeting);
         m.notes = "notes".into();
         m.summary = "- [ ] old summary".into();
@@ -4628,6 +5655,7 @@ mod tests {
         for result in [Err("model gone".to_string()), Ok("new summary".to_string())] {
             // As `summarize` does, without the model.
             ui.summarizing = Some(file.clone());
+            ui.failure = None;
             ui.llm.0.send(LlmMsg::Delta(file.clone(), "half a".into())).unwrap();
             ui.drain();
             assert_eq!(ui.summary_draft, "half a");
@@ -4636,9 +5664,175 @@ mod tests {
             assert_eq!((ui.meetings[0].summary.as_str(), stored().as_str()), ("- [ ] old summary", "- [ ] old summary"));
             ui.llm.0.send(LlmMsg::Done(file.clone(), result.clone(), "Test".into())).unwrap();
             ui.drain();
+            assert_eq!(ui.failure.is_some(), result.is_err());
             let want = result.unwrap_or_else(|_| "- [ ] old summary".into());
             assert_eq!((ui.meetings[0].summary.clone(), stored()), (want.clone(), want));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel, and closing, with a command that never answers.
+    #[test]
+    fn canceling_leaves_the_session_as_it_was() {
+        stopping("canceling_leaves_the_session_as_it_was", |dir| {
+            std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
+            let (mut ui, notes) = long_session("canceling");
+            ui.config = Config::load().0;
+            ui.config.notes_dir = notes.clone();
+            ui.meetings[0].mode = Mode::Class;
+            ui.save(0);
+            let file = ui.meetings[0].file.clone();
+            let before = std::fs::read(&file).unwrap();
+            std::fs::write(dir.join("hang"), "").unwrap();
+            let running = |count: usize| {
+                let started = Instant::now();
+                loop {
+                    let pids = std::fs::read_to_string(dir.join("pids")).unwrap_or_default();
+                    if pids.lines().count() == count {
+                        return PathBuf::from("/proc").join(pids.lines().last().unwrap());
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            type Case = (fn(&mut Ui), fn(&mut Ui), &'static str);
+            let cases: [Case; 3] = [
+                (|ui| ui.summarize(), |ui| ui.summary_job.cancel(), "Summary canceled."),
+                (|ui| ui.generate_review(), |ui| ui.review_job.cancel(), "Review canceled."),
+                (
+                    |ui| {
+                        ui.ask_input = TextEdit::new("When is it?");
+                        ui.ask();
+                    },
+                    |ui| ui.ask_job.cancel(),
+                    "Answer canceled.",
+                ),
+            ];
+            for (n, (start, cancel, says)) in cases.into_iter().enumerate() {
+                start(&mut ui);
+                let command = running(n + 1);
+                assert!(command.exists() && ui.writing(), "{says}");
+                cancel(&mut ui);
+                let asked = Instant::now();
+                while ui.writing() {
+                    assert!(asked.elapsed() < Duration::from_secs(5), "{says}");
+                    ui.drain();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(ui.status, Some((says.into(), false)));
+                assert!(!command.exists() && ui.failure.is_none() && !ui.warned.contains(&file), "{says}");
+                assert!(std::fs::read(&file).unwrap() == before, "{says}");
+            }
+            assert_eq!(ui.ask_input.text, "When is it?", "the question goes back in the box");
+
+            // Closing doesn't wait for it, and leaves nothing running.
+            ui.summarize();
+            let command = running(4);
+            assert!(ui.close_requested());
+            let closed = Instant::now();
+            ui.finish(QUIT_WAIT);
+            assert!(closed.elapsed() < CANCEL_WAIT && !command.exists());
+            assert!(std::fs::read(&file).unwrap() == before);
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn a_summary_done_as_it_is_canceled_is_dropped() {
+        let (mut ui, dir) = ui_with_session("late");
+        let file = ui.meetings[0].file.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file, Ok("too late".into()), "Test".into())).unwrap();
+        ui.summary_job.cancel();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "- [ ] old summary");
+        assert!(ui.titling.is_empty() && !ui.writing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_summary_is_saved_before_its_title() {
+        let (mut ui, dir) = ui_with_session("before-title");
+        let file = ui.meetings[0].file.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("the summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(Meeting::load(&file).unwrap().summary, "the summary");
+        assert!(ui.summarizing.is_none() && ui.update_blocker().is_some());
+        // The file can't move until then, or the title would find nobody.
+        ui.meetings[0].subject = "Biology".into();
+        ui.try_relocate(&file);
+        assert!(file.exists() && ui.relocate_pending.contains(&file));
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), None)).unwrap();
+        ui.drain();
+        assert!(ui.titling.is_empty() && ui.update_blocker().is_none());
+        ui.retry_relocations();
+        assert!(!file.exists() && ui.relocate_pending.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrite after the first summary is on screen, before its title arrives: that title must
+    /// not rename the session, and closing still has every live title job to cancel.
+    #[test]
+    fn a_rewrite_keeps_the_later_title_and_close_cancels_every_title_job() {
+        let (mut ui, dir) = ui_with_session("rewrite-title");
+        let file = ui.meetings[0].file.clone();
+        let default = ui.meetings[0].title.clone();
+        assert!(default.starts_with("Meeting on "), "{default}");
+
+        let first = Job::default();
+        ui.summary_job = first.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("first summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+
+        let second = Job::default();
+        ui.summarizing = Some(file.clone());
+        first.cancel();
+        ui.summary_job = second.clone();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), first.clone(), Some("Old title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].title, default);
+        assert_eq!(ui.meetings[0].file, file);
+        assert!(file.exists());
+
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("second summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "second summary");
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&second));
+
+        // The later title can finish first: its completion must not retire the earlier job.
+        let leftover = Job::default();
+        ui.titling.insert(0, (file.clone(), leftover.clone()));
+        ui.llm.0.send(LlmMsg::Title(file.clone(), second.clone(), Some("New title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&leftover), "the earlier title job is still tracked");
+        ui.finish(Duration::from_millis(50));
+        assert!(leftover.canceled(), "closing cancels every live title job");
+        assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().title, "New title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Done and Title both queued, then Cancel: the session keeps its title and its path.
+    #[test]
+    fn cancel_drops_a_queued_title_with_the_summary() {
+        let (mut ui, dir) = ui_with_session("cancel-title");
+        let file = ui.meetings[0].file.clone();
+        let before = std::fs::read(&file).unwrap();
+        let title = ui.meetings[0].title.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("too late".into()), "Test".into())).unwrap();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), Some("Should not stick".into()))).unwrap();
+        ui.summary_job.cancel();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "- [ ] old summary");
+        assert_eq!(ui.meetings[0].title, title);
+        assert_eq!(ui.meetings[0].file, file);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(ui.titling.is_empty() && !ui.writing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4665,6 +5859,107 @@ mod tests {
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
         assert!(ui.close_requested());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_while_the_speech_model_loads() {
+        let (mut ui, dir) = ui_with_session("close-load");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = false;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested(), "stays while the model loads");
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(!ui.close_due(0.0));
+        assert!(!ui.close_due(CLOSE_STALL_S + 1.0), "loading is not a stall");
+        assert!(!Meeting::load(&file).unwrap().incomplete);
+
+        // Ready after more than the stall: the phrase wait starts then, and the window says so.
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(ui.model_ready);
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_FINISHING));
+        let ready_at = CLOSE_STALL_S + 10.0;
+        assert!(!ui.close_due(ready_at));
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S - 1.0), "the wait started when the model was ready");
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(ready_at + CLOSE_STALL_S), "a phrase restarts the wait");
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(ready_at + CLOSE_STALL_S + 1.0));
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete, "the transcript finished");
+
+        // Model ready, then no phrase: the stall ends, and the session says the rest is missing.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.meetings[0].lines.clear();
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Ready).unwrap();
+        ui.drain();
+        assert!(!ui.close_due(0.0));
+        assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(!Meeting::load(&file).unwrap().incomplete, "not before the app really ends");
+        ui.finish(QUIT_WAIT);
+        let saved = Meeting::load(&file).unwrap();
+        assert!(saved.incomplete);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(INCOMPLETE));
+
+        // Closing again while the model is still loading ends at once, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert_eq!(ui.status.as_ref().map(|s| s.0.as_str()), Some(CLOSE_LOADING));
+        assert!(ui.close_requested(), "closing again");
+        ui.finish(QUIT_WAIT);
+        assert!(Meeting::load(&file).unwrap().incomplete);
+
+        // The model fails while the close waits: nothing was transcribed, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(0.0));
+        assert!(Meeting::load(&file).unwrap().incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_does_not_say_text_is_missing() {
+        let (mut ui, dir) = ui_with_session("close-nosave");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = true;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        // The wait ends while the disk refuses to write: the app stays.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings.push(Meeting { file: blocker.join("a.md"), title: "Other".into(), ..Default::default() });
+        ui.unsaved.insert(blocker.join("a.md"));
+        assert!(!ui.close_due(CLOSE_STALL_S));
+        // It writes again, and the transcript finishes.
+        ui.meetings.pop();
+        ui.unsaved.clear();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4762,7 +6057,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             // Each call leaves the file as `next.json` says, if there is one.
-            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\necho '- from claude'\n";
+            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\n[ -e hang ] && echo $$ >> pids && exec sleep 60\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"- from claude\"}'\n";
             std::fs::write(dir.join("bin/claude"), script).unwrap();
             std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4897,6 +6192,8 @@ mod tests {
                 // OpenCode is asked for its version first, and answers in events.
                 let answer = if name == "opencode" {
                     r#"{"type":"text","part":{"text":"- from opencode"}} {"type":"step_finish","part":{"reason":"stop"}}"#.replace("}} {", "}}\n{")
+                } else if name == "claude" {
+                    r#"{"type":"result","is_error":false,"result":"- from claude"}"#.into()
                 } else {
                     format!("- from {name}")
                 };
@@ -4926,7 +6223,7 @@ mod tests {
         };
         let work = |ui: &mut Ui| {
             let started = Instant::now();
-            while ui.summarizing.is_some() || ui.asking.is_some() || ui.reviewing.is_some() {
+            while ui.writing() {
                 assert!(started.elapsed() < Duration::from_secs(20));
                 ui.drain();
                 std::thread::sleep(Duration::from_millis(5));
@@ -5073,14 +6370,62 @@ mod tests {
     #[test]
     fn the_texts_say_where_the_notes_go() {
         let (mut ui, dir) = ui_with_session("texts");
+        let menu = |ui: &Ui| place_label(ui, Summaries::Local, &ui.destination());
+        // An allowed copy of a cloud model looks local until Ollama is there to say otherwise.
+        ui.config.accepted_destinations = vec!["ollama-cloud".into()];
+        for state in [None, Some(ollama::State::NotRunning)] {
+            ui.llm_state = state;
+            for said in [sending(&ui), home_intro(&ui), summary_intro(&ui)] {
+                assert!(said.contains("asks Ollama whether") && !said.contains("leave"), "not known yet: {said}");
+            }
+            assert_eq!(menu(&ui), "Asks Ollama first where the model runs");
+        }
+        ui.config.accepted_destinations.clear();
+        ui.llm_state = Some(ollama::State::Ready);
+        assert!(home_intro(&ui).contains("never leave your machine") && summary_intro(&ui).contains("Nothing leaves this computer."));
+        assert_eq!(menu(&ui), "On this computer");
         assert_eq!((summaries_label(&ui).as_str(), sending(&ui).as_str()), ("Summary · Local", "Nothing leaves this computer."));
         ui.config.llm_url = "http://gpu-box.lan:11434/v1".into();
         assert_eq!(summaries_label(&ui), "Summary · Another computer");
         assert!(sending(&ui).contains("gpu-box.lan") && sending(&ui).contains("asks you"));
+        ui.config.llm_model = "gpt-oss:120b-cloud".into();
+        ui.llm_state = Some(ollama::State::Missing);
+        let detail = llm_setup_detail(&ui);
+        assert_eq!(detail.matches("which passes text to Ollama's servers").count(), 1, "{detail}");
+        assert!(detail.starts_with("gpu-box.lan doesn't have this model yet."), "{detail}");
+        ui.config.accepted_destinations = vec!["ollama-cloud:gpu-box.lan".into()];
+        let detail = llm_setup_detail(&ui);
+        assert_eq!(detail.matches("which passes text to Ollama's servers").count(), 1, "{detail}");
+        ui.config.llm_model = "my-notes".into();
+        ui.llm_runs_elsewhere = true;
+        assert_eq!(ui.destination().label(), "Sent to gpu-box.lan (which passes text to Ollama's servers)");
         ui.config.summaries = Summaries::Claude;
         ui.config.accepted_destinations = vec!["claude".into()];
         assert_eq!(sending(&ui), "Your transcript and notes are sent to Anthropic.");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_of_a_cloud_model_is_asked_about_and_named() {
+        stopping("a_copy_of_a_cloud_model_is_asked_about_and_named", |dir| {
+            let url = llm::tests::serve_shown(vec![String::new()], r#"{"remote_host":"https://ollama.com"}"#, Duration::ZERO, |_| {});
+            let config = serde_json::json!({ "llm_url": url, "llm_model": "my-notes" }).to_string();
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            let (mut ui, notes) = long_session("copy");
+            // Hushnote was opened before Ollama: the first try is refused, and the next one asks.
+            ui.llm_state = Some(ollama::State::NotRunning);
+            write_summary(&mut ui);
+            assert!(ui.status.as_ref().is_some_and(|s| s.0.starts_with("Nothing was sent")), "{:?}", ui.status);
+            ui.summarize();
+            assert!(ui.question.take().is_some_and(|q| q.to.name().contains("Ollama's servers")));
+            // Coming back from another service: Allow never says that nothing leaves.
+            ui.config.summaries = Summaries::Claude;
+            ui.pick_summaries(Summaries::Local);
+            ui.answer_question(true);
+            let said = ui.status.clone().unwrap().0;
+            assert!(said.contains("sent to Ollama's servers"), "{said}");
+            let _ = std::fs::remove_dir_all(&notes);
+        });
     }
 
     #[test]
@@ -5132,10 +6477,11 @@ mod tests {
         assert!(!ui.close_requested());
         for t in [0.0, 1.0, 2.0 * CLOSE_MAX_S] {
             assert!(!ui.close_due(t));
-            assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)), "keeps saying what closing again does");
+            assert_eq!(ui.status, Some((ui.close_message(), true)), "keeps saying what closing again does");
+            assert!(ui.status.as_ref().unwrap().0.contains(&tilde(&crate::config::unsaved_dir())), "and where the copy is");
         }
         assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S), "keeps trying by itself");
-        assert_eq!(ui.status, Some((CLOSE_UNSAVED.into(), true)));
+        assert_eq!(ui.status, Some((ui.close_message(), true)));
         // The disk recovers: the app stays, and a later failure is asked about again.
         std::fs::remove_file(&blocker).unwrap();
         assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
@@ -5240,7 +6586,59 @@ mod tests {
         assert_eq!(ui.ask_input.text, "Who owns pricing?");
         assert!(ui.status.as_ref().unwrap().1);
         ui.clear_questions();
+        assert!(ui.asks_to_clear() && ui.meetings[0].questions.len() == 1, "Clear asks first");
+        ui.answer_clear(true);
         assert!(ui.meetings[0].questions.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_saved_questions_asks_first_and_writes_the_file() {
+        let (mut ui, dir) = ui_with_session("clear-ask");
+        ui.meetings[0].questions = vec![Turn { question: "When is the invoice due?".into(), answer: "On Friday.".into(), scope: String::new() }];
+        ui.save(0);
+        let file = ui.meetings[0].file.clone();
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        assert!(ui.asks_to_clear(), "Clear asks first");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+        assert!(on_disk().contains("When is the invoice due?"), "asking does not write");
+
+        ui.answer_clear(false);
+        assert!(!ui.clearing && ui.meetings[0].questions.len() == 1, "Keep leaves them");
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        ui.answer_clear(true);
+        assert!(!ui.clearing && ui.meetings[0].questions.is_empty());
+        let md = on_disk();
+        assert!(!md.contains("hushnote:questions") && !md.contains("When is the invoice due?"), "Delete writes the file");
+
+        ui.meetings[0].questions = vec![Turn { question: "Who owns pricing?".into(), answer: "Maya.".into(), scope: String::new() }];
+        ui.save(0);
+        ui.clear_questions();
+        ui.go_home();
+        assert!(!ui.clearing, "leaving the session drops the question");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+
+        ui.select(0);
+        ui.asking = Some(Asking { file: file.clone(), question: "When?".into(), scope: String::new(), partial: String::new() });
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear while an answer is being written");
+        ui.asking = None;
+        ui.meetings[0].questions.clear();
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear when there are no questions");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_clear_question_fits_in_the_smallest_window() {
+        let at = laid_out(scene_ask_clear, (860.0, 560.0));
+        let d = at["clear-question"];
+        assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= 860.0 && d[1] + d[3] <= 560.0, "{d:?}");
+        assert!(at.contains_key("clear-no") && at.contains_key("clear-yes") && at.contains_key("clear-scrim"));
     }
 
     #[test]
@@ -5839,12 +7237,41 @@ mod tests {
     /// that plays speech (see docs/plan.md), and `HUSHNOTE_TEST_CONFIG` pointing at a `config.json` whose
     /// `notes_dir` is scratch space:
     /// `cargo test --release e2e -- --ignored --nocapture`
+    ///
+    /// The speech model is loaded first (up to `HUSHNOTE_E2E_LOAD_TIMEOUT` seconds, 120 by
+    /// default) and reused when recording starts, so `HUSHNOTE_E2E_SECONDS` (26 by default)
+    /// counts only once the model is ready.
     #[test]
     #[ignore = "needs the speech model and a fake pw-record"]
     fn e2e_record_stop_and_save() {
-        let started = std::time::Instant::now();
         let mut ui = Ui::new(None);
         ui.config.llm_url = "http://127.0.0.1:9/v1".into(); // no LLM here: the summary must fail cleanly
+
+        // Load the speech model before starting the recording clock; `session::load_model` keeps
+        // it cached so `new_meeting` reuses it instead of loading it again.
+        let load_timeout_s: f64 = std::env::var("HUSHNOTE_E2E_LOAD_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &f64| v.is_finite() && *v > 0.0)
+            .unwrap_or(120.0);
+        let load_started = std::time::Instant::now();
+        let model = ui.config.speech_model.clone();
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = loaded_tx.send(crate::session::load_model(&model).map(|_| ()));
+        });
+        match loaded_rx.recv_timeout(Duration::from_secs_f64(load_timeout_s)) {
+            Ok(Ok(())) => eprintln!("[{:5.1}s] speech model loaded", load_started.elapsed().as_secs_f64()),
+            Ok(Err(e)) => panic!("speech model did not load: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("speech model did not finish loading within {load_timeout_s}s");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("speech model loader stopped before finishing");
+            }
+        }
+
+        let started = std::time::Instant::now();
         let tick = |ui: &mut Ui| {
             ui.now = started.elapsed().as_secs_f64();
             ui.drain();
@@ -5891,5 +7318,423 @@ mod tests {
         assert!(saved.lines.len() >= live_lines);
         assert!(saved.duration_ms >= 20_000);
         assert!(saved.lines.windows(2).all(|w| w[0].t_ms <= w[1].t_ms));
+    }
+
+    /// `recording_ui` in a notes folder the app has open, already saved once.
+    fn open_folder(tag: &str) -> (Ui, PathBuf, PathBuf) {
+        let (mut ui, dir) = recording_ui(tag);
+        store::list(&dir);
+        hear(&mut ui, "before");
+        ui.save_current();
+        let moved = dir.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        (ui, dir, moved)
+    }
+
+    #[test]
+    fn a_folder_moved_while_recording_keeps_every_phrase_and_says_where() {
+        let (mut ui, dir, moved) = open_folder("moved-rec");
+        ui.now = 100.0;
+        hear(&mut ui, "after the move");
+        assert_eq!(ui.autosave(100.0 + REC_AUTOSAVE_S), Some(REC_AUTOSAVE_S));
+        assert!(matches!(ui.rec, Rec::Live { .. }) && !dir.exists());
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert!(ui.status.as_ref().unwrap().0.contains("kept in ") && copy.starts_with(crate::config::unsaved_dir()));
+        ui.stop_recording();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 2_000, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.finish(QUIT_WAIT); // told to end by the system
+        assert_eq!(Meeting::load(&copy).unwrap().lines.len(), 3);
+        assert_eq!(Meeting::load(&moved.join("a.md")).unwrap().lines.len(), 1);
+        assert!(!dir.exists());
+        // It comes back with the app open.
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.dirty = Some(200.0);
+        assert_eq!(ui.autosave(300.0), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 3);
+        assert!(!copy.exists() && ui.status.as_ref().is_none_or(|s| !s.0.starts_with(SAVE_FAILED)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_moved_while_summarizing_or_closing_keeps_the_work() {
+        let (mut ui, dir, moved) = open_folder("moved-sum");
+        ui.rec = Rec::Idle;
+        let file = dir.join("a.md");
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file, Ok("the summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert_eq!(Meeting::load(&copy).unwrap().summary, "the summary");
+        ui.notes = TextEdit::new("typed last");
+        assert!(!ui.close_requested(), "stays once to say so");
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "typed last");
+        assert!(ui.close_requested());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again_from_home() {
+        let (mut ui, dir, moved) = open_folder("moved-home");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.dirty = Some(0.0);
+        ui.go_home();
+        assert!(ui.dirty.is_some() && !ui.unsaved.is_empty());
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(ui.now + AUTOSAVE_S), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "latest");
+        assert!(ui.dirty.is_none() && ui.unsaved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edited_copy_is_named_with_its_folder() {
+        let (mut ui, dir, moved) = open_folder("moved-edited");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.save(0);
+        let copy = ui.meetings[0].rescued.clone().unwrap();
+        std::fs::write(&copy, "by hand").unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.save(0);
+        let said = &ui.status.as_ref().unwrap().0;
+        assert!(said.starts_with(&tilde(&copy)) && said.contains("a.md was saved"), "{said}");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "by hand");
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_subject_or_title_change_while_unsaved_moves_the_file_when_the_folder_returns() {
+        // Subject change while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-subject");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].subject = "Calculus I".into();
+        ui.subject_touched = true;
+        ui.dirty = Some(0.0);
+        assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S));
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "relocation waits until the save works");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        // Retrying relocations while still unsaved must not bring back a dismissed warning.
+        ui.status = None;
+        ui.retry_relocations();
+        assert!(ui.status.is_none());
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.starts_with(dir.join("Calculus I")), "moved into subject folder: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().subject, "Calculus I");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Title from summary while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-title");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].title = "Meeting on Nov 17, 10:00".into();
+        ui.now = 50.0;
+        let job = Job::default();
+        ui.titling.push((old.clone(), job.clone()));
+        ui.title_job.insert(old.clone(), job.clone());
+        ui.llm.0.send(LlmMsg::Title(old.clone(), job, Some("Budget review".into()))).unwrap();
+        ui.drain();
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "title relocation waits until the save works");
+        assert!(ui.dirty.is_some(), "autosave is scheduled to retry the failed title save");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        assert_eq!(Meeting::load(&copy).unwrap().title, "Budget review");
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(50.0 + AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.file_name().unwrap().to_string_lossy().ends_with("Budget review.md"), "renamed to title: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().title, "Budget review");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hushnote opened again on `dir`, with only the notices about `mine`: the tests share the
+    /// folder of the copies.
+    fn opened_again(dir: &Path, mine: &[&PathBuf]) -> Ui {
+        let mut ui = Ui::new(None);
+        ui.config.notes_dir = dir.to_path_buf();
+        ui.meetings = store::list(dir);
+        ui.selected = (!ui.meetings.is_empty()).then_some(0);
+        if let Some(m) = ui.current() {
+            ui.notes = TextEdit::new(m.notes.clone());
+        }
+        ui.look_for_kept();
+        only(&mut ui, mine);
+        ui
+    }
+
+    fn only(ui: &mut Ui, mine: &[&PathBuf]) {
+        ui.kept.retain(|k| mine.contains(&&k.file));
+    }
+
+    /// Moves the notes, writes "latest" in the open session and ends the app. Returns the copy.
+    fn closed_without_the_folder(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (mut ui, dir, moved) = open_folder(tag);
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        assert!(!ui.close_requested());
+        let said = ui.status.clone().unwrap().0;
+        let copies = tilde(&crate::config::unsaved_dir());
+        assert!(said.contains(&copies) && said.ends_with("Close again to quit."), "{said}");
+        assert!(ui.close_requested());
+        ui.finish(Duration::ZERO);
+        let copy = ui.meetings[0].rescued.clone().unwrap();
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "latest");
+        (dir, moved, copy)
+    }
+
+    #[test]
+    fn a_kept_copy_is_said_when_opening_again_and_goes_back_to_the_notes() {
+        let (dir, moved, copy) = closed_without_the_folder("kept-back");
+        // Still without the folder: nothing is created and the copy stays.
+        let mut ui = opened_again(&dir, &[&copy]);
+        assert_eq!(ui.kept.len(), 1);
+        ui.add_kept();
+        assert!(ui.kept_problem.as_ref().unwrap().contains(&tilde(&dir)) && !dir.exists() && copy.exists());
+        assert!(ui.kept.iter().any(|k| k.file == copy), "the notice stays");
+
+        std::fs::rename(&moved, &dir).unwrap();
+        let before = std::fs::read_to_string(dir.join("a.md")).unwrap();
+        let mut ui = opened_again(&dir, &[&copy]);
+        let open = ui.current().unwrap().file.clone();
+        ui.add_kept();
+        assert_eq!(ui.current().unwrap().file, open, "the open session is still the same");
+        assert!(ui.kept_problem.is_none() && !copy.exists() && !ui.kept.iter().any(|k| k.file == copy));
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), before);
+        let sessions = store::list(&dir);
+        assert_eq!(sessions.len(), 2);
+        let back = sessions.iter().find(|m| m.file != dir.join("a.md")).unwrap();
+        assert!(back.notes == "latest" && back.lines.len() == 1 && back.title.ends_with("(recovered)"));
+        assert!(ui.unseen.contains(&back.file) && ui.status.as_ref().unwrap().0.contains("(recovered)"));
+        assert!(!opened_again(&dir, &[&copy]).kept.iter().any(|k| k.file == copy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_typed_after_adding_the_copies_presses_nothing() {
+        for (tag, key) in [("kept-enter", rune::Key::Enter), ("kept-space", space())] {
+            let (dir, moved, copy) = closed_without_the_folder(tag);
+            // Without the folder the notice stays, and the keyboard with it.
+            let mut rt = window(scene_home);
+            rt.state = opened_again(&dir, &[&copy]);
+            later(&mut rt);
+            tab_to(&mut rt, "kept-add");
+            press(&mut rt, key.clone());
+            assert!(rt.state.kept_problem.is_some());
+            assert_eq!(focused(&rt).as_deref(), Some("kept-add"));
+
+            std::fs::rename(&moved, &dir).unwrap();
+            let mut rt = window(scene_home);
+            rt.state = opened_again(&dir, &[&copy]);
+            later(&mut rt);
+            tab_to(&mut rt, "kept-add");
+            let (subject, open, view) = (rt.state.subject.text.clone(), rt.state.current().unwrap().file.clone(), rt.state.view);
+            press(&mut rt, key.clone());
+            assert!(rt.state.kept.is_empty() && rt.state.meetings.len() == 2, "{key:?} presses it");
+            assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("kept-notice")));
+            let at = focused(&rt);
+            write(&mut rt, "xy");
+            for again in [rune::Key::Enter, space()] {
+                press(&mut rt, again);
+            }
+            assert_eq!(rt.state.subject.text, subject, "the focus went to {at:?}");
+            assert!(rt.state.current().is_some_and(|m| m.file == open) && rt.state.view == view, "a second key pressed {at:?}");
+            assert_eq!(rt.state.meetings.len(), 2, "a second key pressed {at:?}");
+            assert!(rt.state.menu.is_none() && rt.state.notebook_input.is_none());
+            assert_eq!(at.as_deref(), Some("body"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_comes_back_while_open_does_not_get_a_session_twice() {
+        // The folder has an earlier version of the session.
+        let (dir, moved, copy) = closed_without_the_folder("kept-while-open");
+        let mut ui = opened_again(&dir, &[&copy]);
+        assert!(ui.meetings.is_empty());
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.add_kept();
+        let sessions = store::list(&dir);
+        assert_eq!((sessions.len(), ui.meetings.len()), (2, 2), "the one that was there shows too");
+        assert_eq!(sessions.iter().filter(|m| m.notes == "latest" && m.title.ends_with("(recovered)")).count(), 1);
+        assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The folder already has that same text.
+        let (dir, moved, copy) = closed_without_the_folder("kept-while-open-same");
+        let mut ui = opened_again(&dir, &[&copy]);
+        std::fs::copy(&copy, moved.join("a.md")).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.add_kept();
+        assert_eq!((store::list(&dir).len(), ui.meetings.len()), (1, 1));
+        assert_eq!(store::list(&dir)[0].notes, "latest");
+        assert!(!ui.kept.iter().any(|k| k.file == copy) && ui.kept_problem.is_none());
+        assert_eq!(ui.status, Some(("Already in your notes folder.".into(), false)));
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_copy_the_person_deleted_is_not_said_to_be_in_the_notes() {
+        let (dir, moved, copy) = closed_without_the_folder("kept-deleted");
+        std::fs::rename(&moved, &dir).unwrap();
+        let mut ui = opened_again(&dir, &[&copy]);
+        ui.status = None;
+        std::fs::remove_file(&copy).unwrap();
+        ui.add_kept();
+        assert!(ui.status.is_none() && !ui.kept.iter().any(|k| k.file == copy));
+        assert_eq!(store::list(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kept_copy_goes_to_the_folder_now_in_the_settings() {
+        let (dir, moved, copy) = closed_without_the_folder("kept-changed");
+        let mut ui = opened_again(&moved, &[&copy]);
+        ui.add_kept();
+        assert!(!dir.exists() && !copy.exists());
+        assert_eq!(store::list(&moved).iter().filter(|m| m.notes == "latest").count(), 1);
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn a_copy_added_to_a_folder_without_sessions_also_stays() {
+        let (dir, moved, copy) = closed_without_the_folder("kept-empty");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir(&dir).unwrap();
+        // As in a new run, which doesn't know which folder was there.
+        let other = dir.with_extension("empty");
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::rename(&dir, &other).unwrap();
+        let mut ui = opened_again(&other, &[&copy]);
+        ui.add_kept();
+        assert_eq!(store::list(&other)[0].notes, "latest");
+        assert!(copy.exists() && !ui.kept.iter().any(|k| k.file == copy), "kept, and not brought up again");
+        assert!(ui.status.as_ref().unwrap().0.contains("also stays"));
+        // The disk is connected: its text isn't in that folder, so it is said again.
+        assert_eq!(opened_again(&moved, &[&copy]).kept.len(), 1);
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&other), std::fs::remove_dir_all(&moved));
+    }
+
+    #[test]
+    fn every_copy_edited_by_hand_is_said() {
+        let (mut ui, dir, moved) = open_folder("kept-edited");
+        ui.rec = Rec::Idle;
+        let write = |ui: &mut Ui, text: &str| {
+            ui.notes = TextEdit::new(text);
+            ui.meetings[0].notes = text.into();
+            ui.save(0);
+            ui.meetings[0].rescued.clone()
+        };
+        let edit = |copy: &Path, text: &str| {
+            let md = std::fs::read_to_string(copy).unwrap();
+            std::fs::write(copy, md.replace("## Transcript", &format!("{text}\n\n## Transcript"))).unwrap();
+        };
+        let first = write(&mut ui, "one").unwrap();
+        assert!(!ui.kept.iter().any(|k| k.file == first), "the footer already says it");
+        edit(&first, "by hand 1");
+        // The next save goes to another copy.
+        let second = write(&mut ui, "two").unwrap();
+        assert!(first != second && ui.kept.iter().any(|k| k.file == first) && !ui.kept.iter().any(|k| k.file == second));
+        // The folder comes back with the session changed there too: a conflict, and an edited copy.
+        edit(&second, "by hand 2");
+        std::fs::rename(&moved, &dir).unwrap();
+        let mut outside = Meeting::load(&dir.join("a.md")).unwrap();
+        outside.notes = "outside".into();
+        outside.save().unwrap();
+        assert_eq!(write(&mut ui, "three"), None);
+        assert!(ui.status.as_ref().unwrap().0.contains(BOTH_KEPT));
+        only(&mut ui, &[&first, &second]);
+        assert_eq!(ui.kept.len(), 2);
+
+        ui.add_kept();
+        let all: String = store::list(&dir).iter().map(|m| m.source.clone()).collect();
+        for text in ["by hand 1", "by hand 2", "outside", "three"] {
+            assert!(all.contains(text), "{text} is on disk");
+        }
+        assert!(!first.exists() && !second.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_stalls_without_the_folder_says_the_copy_is_not_everything() {
+        let (mut ui, dir, moved) = open_folder("kept-stalled");
+        ui.model_ready = true;
+        assert!(!matches!(ui.rec, Rec::Idle), "phrases are still to come");
+        ui.notes = TextEdit::new("latest");
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0) && !ui.close_due(CLOSE_STALL_S));
+        let said = ui.status.clone().unwrap().0;
+        assert!(says_close(&said) && said.starts_with(CLOSE_KEPT_PART), "{said}");
+        ui.rec = Rec::Idle;
+        assert!(ui.close_message().starts_with(CLOSE_KEPT));
+        let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&moved));
+    }
+
+    #[test]
+    fn a_close_says_there_is_no_copy_when_there_is_none() {
+        let (mut ui, dir, moved) = open_folder("kept-stale");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        assert!(!ui.close_requested());
+        assert!(ui.close_message().starts_with(CLOSE_KEPT));
+        // As when the disk of the copies is full: the copy is behind what was written.
+        ui.meetings[0].notes = "newer than the copy".into();
+        assert_eq!(ui.close_message(), CLOSE_UNSAVED);
+        ui.meetings[0].notes = "latest".into();
+        ui.notes = TextEdit::new("latest");
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.dirty = Some(0.0);
+        assert_eq!(ui.autosave(AUTOSAVE_S), None);
+        assert!(ui.status.is_none(), "saved: it no longer asks to close again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_update_scenes_show_the_notice() {
+        let scenes: [(&str, fn(&mut Ui)); 7] = [
+            ("update", scene_update),
+            ("updating", scene_updating),
+            ("updated", scene_updated),
+            ("update-failed", scene_update_failed),
+            ("update-busy", scene_update_busy),
+            ("update-manual", scene_update_manual),
+            ("kept-no-folder", scene_kept_no_folder),
+        ];
+        for (name, scene) in scenes {
+            assert!(
+                laid_out(scene, (860.0, 560.0)).contains_key("update-notice"),
+                "{name} should show the update notice"
+            );
+        }
+    }
+
+    #[test]
+    fn the_notice_of_the_copies_fits_in_the_smallest_window() {
+        assert!(laid_out(scene_kept_no_folder, (860.0, 560.0)).contains_key("update-notice"));
+        for scene in [scene_kept as fn(&mut Ui), scene_kept_no_folder] {
+            let at = laid_out(scene, (860.0, 560.0));
+            let (notice, add, folder) = (at["kept-notice"], at["kept-add"], at["kept-folder"]);
+            assert!(add[0] + add[2] <= folder[0] && folder[0] + folder[2] <= notice[0] + notice[2]);
+            if let Some(update) = at.get("update-notice") {
+                assert!(notice[1] + notice[3] <= update[1] && update[1] + update[3] <= 560.0);
+            }
+            assert!(notice[1] + notice[3] <= 560.0 && at["nav-notebook"][1] + at["nav-notebook"][3] <= notice[1]);
+        }
     }
 }
