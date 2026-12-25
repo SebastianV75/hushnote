@@ -232,10 +232,10 @@ pub fn export_notebook_anki_csv(sessions: &[&Meeting]) -> String {
     csv
 }
 
-/// Writes through a temporary file and renames it, like `Meeting::save`.
+/// Writes through a temporary file and renames it. Never brings back a notes folder that is gone.
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::store::make_folder(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");

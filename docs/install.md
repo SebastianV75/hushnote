@@ -45,6 +45,7 @@ always update by hand by running the new release's `install.sh`, or, in a clone,
 | Speech models (Parakeet, ~740 MB per language; Silero VAD, 1 MB) | `~/.local/share/hushnote/` | `--uninstall --purge` |
 | Settings | `~/.config/hushnote/` | `--uninstall --purge` |
 | Your meetings (Markdown) | `~/Documents/Hushnote/` (or the `notes_dir` in the settings) | `--uninstall --purge`, only if you say yes: just the session files; other files and `exports/` stay |
+| Sessions that could not be saved in the notes folder, because it was moved or its disk was disconnected | `~/.local/share/hushnote/unsaved/`, until the folder is back with Hushnote still open | stays, and `--purge` then keeps all of `~/.local/share/hushnote/` |
 | What you export | `exports/` in the notes folder: a session in the folder of its subject (`exports/Calculus/`), a notebook or a session without a subject in `exports/` itself | stays |
 | Summary model in Ollama (if downloaded), 2.5 GB | Ollama's store | `--uninstall --purge`, only if you say yes |
 | Ollama itself (if you installed it for Hushnote) | system package | `sudo pacman -Rns ollama` |
