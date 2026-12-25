@@ -67,6 +67,7 @@ Smaller text exists only on the sheets, as a preview.
 - Radius: 12 the panel, bubbles and composer; 13–14 folders and flashcards; 9 rows and buttons; 5–7 small controls. What is inside has a smaller radius than what holds it.
 - Surfaces go up by color. Only sheets of paper have a shadow.
 - A menu opens next to its button, and a question over a darkened window with the answer that changes nothing focused. Both are `raised` with a `line` border and close with Escape. When nobody asked for anything, as when a recording ends, the question goes in the view instead, so it doesn't interrupt.
+- **The keyboard does what the mouse does.** Tab goes through every control in reading order, Enter and Space press it, and a blue ring inside its edge shows where the person is. The sessions in the sidebar are a single Tab stop, and the arrows move inside: with a year of classes, Tab would never get to the panel. Tab skips what does nothing now (`disabled`, at 0.45). When a control goes away, the page takes the focus, never the next control: a second Enter must not press what nobody chose. Menus and questions give it back to what opened them.
 - Almost nothing moves: hover and the sound levels. Motion has to explain where something went.
 
 It has to work at 860x560, the smallest window. When space runs out, first drop dates and durations, then move what goes with the title to a second line of the header (the subject and the views), then shorten labels. The title of the session and the main action stay: a long title takes two lines before it is cut.
@@ -77,7 +78,7 @@ Short sentences in English, in plain words. An empty view says what will appear 
 
 ## Before adding a piece
 
-Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `plain_button` (without one), `chip_button`, `menu_chip` (opens a menu), `with_keys` (Tab reaches it, Enter presses it), `setup_row`, `task_row`, `flashcard`, `folder_card`, `session_sheet`, `column`. Every control has a `role` and a `label`.
+Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `plain_button` (without one), `chip_button`, `menu_chip` (opens a menu), `disabled_button` (says why it does nothing), `setup_row`, `task_row`, `flashcard`, `folder_card`, `session_sheet`, `column`. Every control has a `role`, a `label` and a `pressable`, which is `on_press` plus where the focus goes afterwards: with those three the keyboard reaches it.
 
 ## Avoid
 

@@ -434,6 +434,10 @@ app_flow() {
   shows search hit-0 "Budget call"
   focuses search search-input
 
+  # The same from the keyboard: Tab to Search, past Home, and Enter.
+  drive keyboard 2 '[{"t":0.3,"type":"key","name":"Tab"},{"t":0.6,"type":"key","name":"Tab"},{"t":0.9,"type":"key","name":"Enter"}]'
+  focuses keyboard search-input
+
   # Open the result, add to the notes, and tick the task in the summary.
   drive edit 7 "[$find,
     {\"t\":2,\"type\":\"key\",\"name\":\"Enter\"},
