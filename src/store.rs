@@ -88,6 +88,8 @@ pub struct Meeting {
     pub source: String,
     /// The copy kept while the session can't be written to its own file.
     pub rescued: Option<PathBuf>,
+    /// What was last written in that copy: with anything else in it, somebody edited it.
+    pub rescued_text: String,
 }
 
 /// What [`Meeting::save`] did.
@@ -258,21 +260,26 @@ impl Meeting {
     /// When it can't be written, what it holds is kept in [`unsaved_dir`] and the error says where.
     /// The copy goes away once the session is in its own file.
     pub fn save(&mut self) -> Result<Saved, String> {
-        let rescued = self.rescued.take(); // `write_changes` may replace the whole session
+        // `write_changes` may replace the whole session
+        let (rescued, text) = (self.rescued.take(), std::mem::take(&mut self.rescued_text));
         let result = self.write_changes();
-        self.rescued = rescued;
+        (self.rescued, self.rescued_text) = (rescued, text);
         match result {
             Ok(saved) => {
-                if self.rescued.is_some() {
-                    let on_disk = match &saved {
-                        Saved::Unchanged => !self.source.is_empty() && std::fs::read_to_string(&self.file).is_ok_and(|d| d == self.source),
-                        Saved::Written | Saved::Recreated | Saved::Conflict(_) | Saved::Reloaded => true,
-                    };
-                    if on_disk {
-                        if let Some(copy) = self.rescued.take() {
-                            let _ = std::fs::remove_file(copy);
-                        }
-                    }
+                let on_disk = match &saved {
+                    Saved::Unchanged => !self.source.is_empty() && std::fs::read_to_string(&self.file).is_ok_and(|d| d == self.source),
+                    Saved::Written | Saved::Recreated | Saved::Conflict(_) | Saved::Reloaded => true,
+                };
+                let Some(copy) = self.rescued.take_if(|_| on_disk) else { return Ok(saved) };
+                if !self.copy_is_ours(&copy) {
+                    // It has text that is nowhere else: it stays, and the person is told.
+                    return Ok(if matches!(saved, Saved::Conflict(_)) { saved } else { Saved::Conflict(copy) });
+                }
+                // The file wasn't in this folder, which may be another one in the place of the
+                // person's: then this copy is what is left when theirs comes back.
+                let written = std::fs::File::open(&self.file).and_then(|f| f.sync_all());
+                if saved != Saved::Recreated && written.is_ok() {
+                    let _ = std::fs::remove_file(copy);
                 }
                 Ok(saved)
             }
@@ -290,12 +297,22 @@ impl Meeting {
         self.source.is_empty() || self.canonical() != Meeting::parse(&self.file, &self.source).canonical()
     }
 
-    /// Writes the session where Hushnote keeps its own data, always to the same file.
+    /// Whether nobody changed the copy since it was written.
+    fn copy_is_ours(&self, copy: &Path) -> bool {
+        match std::fs::read(copy) {
+            Ok(text) => text == self.rescued_text.as_bytes(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Writes the session where Hushnote keeps its own data, always to the same file. If the
+    /// person edited it, that one stays and this goes to another.
     fn rescue(&mut self) -> Result<PathBuf, String> {
         let md = self.to_markdown();
-        if let Some(copy) = &self.rescued {
-            write_atomic(copy, &md)?;
-            return Ok(copy.clone());
+        if let Some(copy) = self.rescued.clone().filter(|copy| self.copy_is_ours(copy)) {
+            write_atomic(&copy, &md)?;
+            self.rescued_text = md;
+            return Ok(copy);
         }
         let dir = unsaved_dir();
         make_folder(&dir)?;
@@ -310,6 +327,7 @@ impl Meeting {
                         return Err(e);
                     }
                     self.rescued = Some(candidate.clone());
+                    self.rescued_text = md;
                     return Ok(candidate);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1141,6 +1159,7 @@ mod tests {
             ],
             source: String::new(),
             rescued: None,
+            rescued_text: String::new(),
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
         assert_eq!(back.title, "Planning 'Q1'");
@@ -1929,6 +1948,54 @@ mod tests {
         let mut fresh = Meeting::new(&notes, Mode::Meeting);
         fresh.notes = "brand new".into();
         assert_eq!(fresh.save(), Ok(Saved::Written));
+    }
+
+    #[test]
+    fn what_the_person_writes_in_the_rescued_copy_is_never_lost() {
+        let (tmp, notes, mut m) = opened("copy-edited");
+        let moved = tmp.0.join("elsewhere");
+        std::fs::rename(&notes, &moved).unwrap();
+        m.notes = "one".into();
+        m.save().unwrap_err();
+        let first = m.rescued.clone().unwrap();
+        let edited = read(&first).replace("one", "one, and more by hand");
+        std::fs::write(&first, &edited).unwrap();
+        // The next try goes to another copy, which is kept up to date as usual.
+        for text in ["two", "three"] {
+            m.notes = text.into();
+            m.save().unwrap_err();
+        }
+        let second = m.rescued.clone().unwrap();
+        assert_ne!(first, second);
+        assert_eq!((read(&first), Meeting::load(&second).unwrap().notes.as_str()), (edited.clone(), "three"));
+
+        // The folder is back: a copy as it was left goes away, an edited one stays and is named.
+        let edited_too = read(&second).replace("three", "three, and more by hand");
+        std::fs::write(&second, &edited_too).unwrap();
+        std::fs::rename(&moved, &notes).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Conflict(second.clone())));
+        assert_eq!(Meeting::load(&m.file).unwrap().notes, "three");
+        assert_eq!((read(&first), read(&second)), (edited, edited_too));
+        assert!(m.rescued.is_none());
+        assert_eq!(m.save(), Ok(Saved::Unchanged), "said once");
+        for copy in [first, second] {
+            let _ = std::fs::remove_file(copy);
+        }
+    }
+
+    #[test]
+    fn the_copy_stays_when_another_folder_took_the_place_of_the_notes() {
+        let (tmp, notes, mut m) = opened("another-folder");
+        let moved = tmp.0.join("elsewhere");
+        std::fs::rename(&notes, &moved).unwrap();
+        m.notes = "latest".into();
+        m.save().unwrap_err();
+        let copy = m.rescued.clone().unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("something"), "x").unwrap();
+        assert_eq!(m.save(), Ok(Saved::Recreated));
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "latest");
+        let _ = std::fs::remove_file(copy);
     }
 
     #[test]

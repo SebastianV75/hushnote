@@ -865,7 +865,8 @@ impl Ui {
                 self.try_relocate(&file);
             }
         }
-        self.dirty = None;
+        // What couldn't be saved is tried again, also from Home or another session.
+        self.dirty = (!self.unsaved.is_empty()).then_some(self.now);
     }
 
     /// Saves what changed once it has waited long enough (longer while recording). Returns how
@@ -892,6 +893,7 @@ impl Ui {
             }
             return Some(wait);
         }
+        self.dirty = None;
         None
     }
 
@@ -6438,6 +6440,22 @@ mod tests {
         assert!(ui.close_requested());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again_from_home() {
+        let (mut ui, dir, moved) = open_folder("moved-home");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.dirty = Some(0.0);
+        ui.go_home();
+        assert!(ui.dirty.is_some() && !ui.unsaved.is_empty());
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(ui.now + AUTOSAVE_S), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "latest");
+        assert!(ui.dirty.is_none() && ui.unsaved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
