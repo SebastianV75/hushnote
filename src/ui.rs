@@ -2310,7 +2310,8 @@ fn on_quit(s: &mut Ui, _: &mut Tx) {
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
 
-/// What every control of the window uses instead of `on_press`.
+/// What every control of the window uses instead of `on_press`, but for menus and questions: those
+/// give the focus back to what opened them.
 trait Pressable {
     /// `on` runs when it is pressed. If the control goes away with the focus, by itself or because
     /// it was pressed, the page takes the focus. Rune would hand it to the next control, and a
@@ -3593,6 +3594,15 @@ fn session_sheet(s: &Ui, i: usize) -> El {
 
 /// An [`action_button`] with no mark, so its label sits centred.
 fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).pressable(on)
+}
+
+/// A button of a question over the window, which gives the focus back to what opened it.
+fn answer_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).on_press(on)
+}
+
+fn plain_look(key: &str, label: &str) -> El {
     row()
         .key(key.to_string())
         .h(34.0)
@@ -3603,7 +3613,6 @@ fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .pressable(on)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
@@ -4184,8 +4193,8 @@ fn send_question(q: &Question) -> El {
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
-        .child(plain_button("send-no", "Not now", no).autofocus())
-        .child(plain_button("send-yes", "Allow", yes));
+        .child(answer_button("send-no", "Not now", no).autofocus())
+        .child(answer_button("send-yes", "Allow", yes));
     let panel = col()
         .key("send-question")
         .role("dialog")
@@ -4211,8 +4220,8 @@ fn clear_question() -> El {
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
-        .child(plain_button("clear-no", "Keep", no).autofocus())
-        .child(plain_button("clear-yes", "Delete", yes));
+        .child(answer_button("clear-no", "Keep", no).autofocus())
+        .child(plain_button("clear-yes", "Delete", yes)); // "Clear" goes away with the questions
     let panel = col()
         .key("clear-question")
         .role("dialog")
@@ -4881,6 +4890,59 @@ fn scene_kept_no_folder(s: &mut Ui) {
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
 }
 
+/// Each screen by name, for pictures and tests.
+const SCENES: &[(&str, fn(&mut Ui))] = &[
+    ("demo", scene_demo),
+    ("summary", scene_demo),
+    ("transcript", scene_transcript),
+    ("transcript-incomplete", scene_transcript_incomplete),
+    ("recording", scene_recording),
+    ("recording-muted", scene_recording_muted),
+    ("recording-muted-empty", scene_recording_muted_empty),
+    ("recording-long-title", scene_recording_long_title),
+    ("long-title", scene_long_title),
+    ("home", scene_home),
+    ("class", scene_class),
+    ("review", scene_review),
+    ("review-revealed", scene_review_revealed),
+    ("ask", scene_ask),
+    ("ask-clear", scene_ask_clear),
+    ("notebooks", scene_notebooks),
+    ("notebook", scene_notebook),
+    ("notebook-review", scene_notebook_review),
+    ("empty", scene_empty),
+    ("search", scene_search),
+    ("setup", scene_setup),
+    ("setup-language", scene_setup_language),
+    ("damaged-config", scene_damaged_config),
+    ("kept", scene_kept),
+    ("kept-no-folder", scene_kept_no_folder),
+    ("summaries-menu", scene_summaries_menu),
+    ("summaries-menu-host", scene_summaries_menu_host),
+    ("summary-writing", scene_summary_writing),
+    ("summary-canceling", scene_summary_canceling),
+    ("summary-failed", scene_summary_failed),
+    ("summary-rewrite-failed", scene_summary_rewrite_failed),
+    ("asking", scene_asking),
+    ("reviewing", scene_reviewing),
+    ("send-question", scene_send_question),
+    ("send-question-provider", scene_send_question_provider),
+    ("send-question-host", scene_send_question_host),
+    ("summary-waiting", scene_summary_waiting),
+    ("summary-waiting-host", scene_summary_waiting_host),
+    ("no-summary", scene_no_summary),
+    ("no-summary-cloud", scene_no_summary_cloud),
+    ("no-summary-host", scene_no_summary_host),
+    ("home-cloud", scene_home_cloud),
+    ("home-host", scene_home_host),
+    ("update", scene_update),
+    ("updating", scene_updating),
+    ("updated", scene_updated),
+    ("update-failed", scene_update_failed),
+    ("update-busy", scene_update_busy),
+    ("update-manual", scene_update_manual),
+];
+
 /// Whether the window has the keyboard.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 
@@ -4938,57 +5000,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: &[
-            ("demo", scene_demo),
-            ("summary", scene_demo),
-            ("transcript", scene_transcript),
-            ("transcript-incomplete", scene_transcript_incomplete),
-            ("recording", scene_recording),
-            ("recording-muted", scene_recording_muted),
-            ("recording-muted-empty", scene_recording_muted_empty),
-            ("recording-long-title", scene_recording_long_title),
-            ("long-title", scene_long_title),
-            ("home", scene_home),
-            ("class", scene_class),
-            ("review", scene_review),
-            ("review-revealed", scene_review_revealed),
-            ("ask", scene_ask),
-            ("ask-clear", scene_ask_clear),
-            ("notebooks", scene_notebooks),
-            ("notebook", scene_notebook),
-            ("notebook-review", scene_notebook_review),
-            ("empty", scene_empty),
-            ("search", scene_search),
-            ("setup", scene_setup),
-            ("setup-language", scene_setup_language),
-            ("damaged-config", scene_damaged_config),
-            ("kept", scene_kept),
-            ("kept-no-folder", scene_kept_no_folder),
-            ("summaries-menu", scene_summaries_menu),
-            ("summaries-menu-host", scene_summaries_menu_host),
-            ("summary-writing", scene_summary_writing),
-            ("summary-canceling", scene_summary_canceling),
-            ("summary-failed", scene_summary_failed),
-            ("summary-rewrite-failed", scene_summary_rewrite_failed),
-            ("asking", scene_asking),
-            ("reviewing", scene_reviewing),
-            ("send-question", scene_send_question),
-            ("send-question-provider", scene_send_question_provider),
-            ("send-question-host", scene_send_question_host),
-            ("summary-waiting", scene_summary_waiting),
-            ("summary-waiting-host", scene_summary_waiting_host),
-            ("no-summary", scene_no_summary),
-            ("no-summary-cloud", scene_no_summary_cloud),
-            ("no-summary-host", scene_no_summary_host),
-            ("home-cloud", scene_home_cloud),
-            ("home-host", scene_home_host),
-            ("update", scene_update),
-            ("updating", scene_updating),
-            ("updated", scene_updated),
-            ("update-failed", scene_update_failed),
-            ("update-busy", scene_update_busy),
-            ("update-manual", scene_update_manual),
-        ],
+        scenes: SCENES,
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
     let mut app = App::new(spec).on_focus(on_focus).on_close(on_close).on_quit(on_quit).keep_running();
@@ -5098,6 +5110,12 @@ mod tests {
         for _ in 0..3 {
             rt.frame(0.1);
         }
+    }
+
+    /// Something changes without a key: work that ends, or starts.
+    fn change(rt: &mut rune::Runtime<Ui>, f: impl FnOnce(&mut Ui)) {
+        rt.update(|s, _| f(s));
+        later(rt);
     }
 
     /// Presses the key and keeps it down: [`release`] lets go of it.
@@ -5250,6 +5268,7 @@ mod tests {
                     press(&mut rt, key.clone());
                 }
                 assert!(!rt.state.asks_in_summary() && !rt.state.asks_to_clear());
+                assert_eq!(focused(&rt).as_deref(), Some("body"), "{buttons:?} with {key:?}");
                 write(&mut rt, "xy");
                 press(&mut rt, rune::Key::Enter);
                 assert_eq!(rt.state.subject.text, subject, "{buttons:?} with {key:?}: the focus is on {:?}", focused(&rt));
@@ -5298,6 +5317,226 @@ mod tests {
         tab_to(&mut rt, "send-no");
         press(&mut rt, rune::Key::Enter);
         assert!(rt.state.question.is_none() && !rt.state.accepted());
+    }
+
+    /// What a key pressed by mistake could change.
+    fn done(s: &Ui) -> String {
+        let summaries: Vec<_> = s.meetings.iter().map(|m| &m.summary).collect();
+        let busy = (s.summarizing.is_some(), s.reviewing.is_some(), s.download.is_some(), s.failure.is_some());
+        let idle = (matches!(s.rec, Rec::Idle), matches!(s.updates.phase, Upgrade::Idle), s.question.is_none(), s.menu);
+        format!("{summaries:?} {busy:?} {idle:?} {:?} {:?} {} {}", s.selected, s.notebook, s.kept.len(), s.search.is_some())
+    }
+
+    /// The control with the focus went away: the page has it, and more keys press nothing.
+    fn nothing_else_is_pressed(rt: &mut rune::Runtime<Ui>, after: &str) {
+        assert_eq!(focused(rt).as_deref(), Some("body"), "after {after}");
+        let before = done(&rt.state);
+        for again in [rune::Key::Enter, space()] {
+            press(rt, again.clone());
+            assert_eq!(done(&rt.state), before, "{again:?} pressed something after {after}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_goes_away_leaves_the_focus_in_the_page() {
+        // Every control of every screen, without pressing any: Home with nothing takes its place.
+        let (mut seen, mut gone) = (HashSet::new(), 0);
+        for &(name, scene) in SCENES {
+            let mut rt = window(scene);
+            if rt.state.menu.is_some() || rt.state.question.is_some() || rt.state.asks_to_clear() {
+                continue; // these give it back to what opened them
+            }
+            for key in tab_stops(&mut rt) {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut rt = window(scene);
+                rt.update(|_, tx| tx.focus(key.clone(), true));
+                later(&mut rt);
+                assert_eq!(focused(&rt).as_deref(), Some(key.as_str()), "{name}");
+                change(&mut rt, |s| {
+                    *s = Ui::new(None);
+                    scene_empty(s);
+                });
+                if !rt.elements().iter().any(|e| e.key.as_deref() == Some(key.as_str())) {
+                    gone += 1;
+                    let to = if key == "search-input" { "nav-search" } else { "body" };
+                    assert_eq!(focused(&rt).as_deref(), Some(to), "{key} of {name}");
+                }
+            }
+        }
+        assert!(gone > 50, "only {gone} went away of {seen:?}");
+    }
+
+    #[test]
+    fn a_task_ticked_on_a_cover_does_not_tick_the_next() {
+        let tasks = |rt: &rune::Runtime<Ui>| rt.elements().into_iter().filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with("due-")) && e.role == "checkbox").collect::<Vec<_>>();
+        for key in [Some(rune::Key::Enter), Some(space()), None] {
+            let mut rt = window(scene_notebook);
+            let before = tasks(&rt);
+            assert!(before.len() > 1);
+            match &key {
+                Some(key) => {
+                    tab_to(&mut rt, before[0].key.as_deref().unwrap());
+                    press(&mut rt, key.clone());
+                }
+                None => {
+                    let [x, y, w, h] = before[0].target;
+                    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                    later(&mut rt);
+                }
+            }
+            assert_eq!(tasks(&rt).len(), before.len() - 1);
+            nothing_else_is_pressed(&mut rt, &format!("a task with {key:?}"));
+        }
+    }
+
+    #[test]
+    fn canceling_a_summary_or_its_end_ticks_no_task() {
+        for key in [rune::Key::Enter, space()] {
+            for ends in [false, true] {
+                let mut rt = window(|s| {
+                    scene_summary_writing(s);
+                    s.summary_draft = "- [ ] One\n- [ ] Two\n".into();
+                });
+                tab_to(&mut rt, "cancel-summary");
+                if ends {
+                    change(&mut rt, |s| {
+                        let file = s.summarizing.take().unwrap();
+                        let i = s.index_of(&file).unwrap();
+                        s.meetings[i].summary = s.summary_draft.clone();
+                    });
+                } else {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.summary_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                    change(&mut rt, |s| s.summarizing = None); // the command stopped
+                }
+                nothing_else_is_pressed(&mut rt, "the end of the summary");
+            }
+        }
+    }
+
+    #[test]
+    fn asking_for_a_review_or_canceling_it_starts_no_summary() {
+        // Nobody listens there, and it is this computer: nothing asks before sending.
+        fn class(s: &mut Ui) {
+            scene_class(s);
+            let i = s.selected.unwrap();
+            s.meetings[i].summary.clear();
+            s.meetings[i].review.clear();
+            s.config.llm_url = "http://127.0.0.1:9/v1".into();
+        }
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(class);
+            assert!(rt.state.accepted());
+            tab_to(&mut rt, "generate-review");
+            let file = rt.state.current().unwrap().file.clone();
+            // As when it starts with the Summary view on screen.
+            change(&mut rt, |s| s.reviewing = Some(file.clone()));
+            nothing_else_is_pressed(&mut rt, "Generate review");
+            for ends in [false, true] {
+                let mut rt = window(class);
+                change(&mut rt, |s| s.reviewing = Some(file.clone()));
+                tab_to(&mut rt, "cancel-review");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.review_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                }
+                change(&mut rt, |s| s.reviewing = None);
+                nothing_else_is_pressed(&mut rt, "the end of the review");
+            }
+        }
+    }
+
+    #[test]
+    fn escape_on_a_result_goes_back_to_search_and_presses_no_notice() {
+        for scene in [scene_kept as fn(&mut Ui), scene_kept_no_folder] {
+            let mut rt = window(scene_search);
+            let mut notices = Ui::new(None);
+            scene(&mut notices);
+            change(&mut rt, |s| (s.kept, s.updates.state, s.updates.target) = (notices.kept, notices.updates.state, notices.updates.target));
+            tab_to(&mut rt, "hit-0");
+            let before = done(&rt.state);
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.search.is_none());
+            assert_eq!(focused(&rt).as_deref(), Some("nav-search"));
+            for again in [space(), rune::Key::Enter] {
+                press(&mut rt, again);
+            }
+            assert_eq!(done(&rt.state), before, "only the search opens again");
+        }
+    }
+
+    #[test]
+    fn a_dismissed_update_starts_nothing() {
+        for key in [rune::Key::Enter, space()] {
+            for failed in [false, true] {
+                let mut rt = window(|s| {
+                    scene_notebooks(s);
+                    s.updates.state.available = Some("99.0.0".into());
+                    s.updates.state.dismissed = None;
+                    s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
+                });
+                if failed {
+                    change(&mut rt, |s| s.updates.phase = Upgrade::Failed(Version(99, 0, 0), "No.".into()));
+                }
+                tab_to(&mut rt, if failed { "update-dismiss" } else { "update-later" });
+                press(&mut rt, key.clone());
+                assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("update-notice")));
+                nothing_else_is_pressed(&mut rt, "Later");
+            }
+        }
+    }
+
+    #[test]
+    fn the_speech_download_does_not_start_the_other_one() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_setup);
+            let mut download = None;
+            change(&mut rt, |s| download = s.download.take());
+            tab_to(&mut rt, "setup-speech");
+            press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
+            change(&mut rt, |s| s.download = download);
+            nothing_else_is_pressed(&mut rt, "Download");
+            for ends in [false, true] {
+                let mut rt = window(scene_setup);
+                tab_to(&mut rt, "cancel-download");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+                }
+                change(&mut rt, |s| s.download = None);
+                nothing_else_is_pressed(&mut rt, "the end of the download");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_one_stop_and_the_arrows_move_inside() {
+        for (scene, row) in [(scene_demo as fn(&mut Ui), "meeting-"), (scene_search, "hit-")] {
+            let mut rt = window(scene);
+            let stops: Vec<_> = tab_stops(&mut rt).into_iter().filter(|k| k.starts_with(row)).collect();
+            assert_eq!(stops, [format!("{row}0")]);
+            tab_to(&mut rt, &stops[0]);
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt), Some(format!("{row}1")));
+        }
+    }
+
+    #[test]
+    fn clear_opens_on_keep_and_keep_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_ask);
+            tab_to(&mut rt, "ask-clear");
+            press(&mut rt, key.clone());
+            assert_eq!(focused(&rt).as_deref(), Some("clear-no"));
+            press(&mut rt, key.clone());
+            assert!(!rt.state.asks_to_clear() && !rt.state.current().unwrap().questions.is_empty());
+            assert_eq!(focused(&rt).as_deref(), Some("ask-clear"));
+        }
     }
 
     #[test]
