@@ -361,6 +361,9 @@ struct Question {
 enum Then {
     Switch,
     Summarize,
+    /// Another service picked in the menu while the open session's summary waits: a yes
+    /// switches to it and writes that summary, and the button says so.
+    WriteWaiting,
     Ask,
     Review,
 }
@@ -1610,8 +1613,20 @@ impl Ui {
 
     /// Whether the Summary view shows the question, because the summary waits for its answer.
     fn asks_in_summary(&self) -> bool {
-        let waits = self.selected.is_some_and(|i| self.waiting.contains(&self.meetings[i].file));
-        self.view == View::Summary && waits && !self.accepted() && !self.summaries_need_setup()
+        self.view == View::Summary && self.waits_for_answer()
+    }
+
+    /// Whether the summary of the open session waits for a yes, whatever view is on screen.
+    fn waits_for_answer(&self) -> bool {
+        let waits = self.current().is_some_and(|m| self.waiting.contains(&m.file));
+        waits && !self.accepted() && !self.summaries_need_setup()
+    }
+
+    /// Whether a yes to another service can write the waiting summary now. Not over one there is,
+    /// next to one being written, or from half of a recording.
+    fn can_write_waiting(&self) -> bool {
+        let free = |m: &Meeting| m.summary.trim().is_empty() && self.rec_file() != Some(m.file.as_path());
+        self.summarizing.is_none() && self.waits_for_answer() && self.current().is_some_and(free)
     }
 
     /// A row of the menu. Nothing changes until its destination is accepted.
@@ -1620,7 +1635,8 @@ impl Ui {
         self.drop_revoked();
         let to = Destination::of_cloud(provider, &self.config, provider == Summaries::Local && self.llm_runs_elsewhere);
         if !to.accepted(&self.config.accepted_destinations) {
-            self.question = Some(Question { provider, to, then: Then::Switch });
+            let writes = provider != self.config.summaries && self.can_write_waiting();
+            self.question = Some(Question { provider, to, then: if writes { Then::WriteWaiting } else { Then::Switch } });
         } else if provider != self.config.summaries {
             self.use_summaries(provider);
         }
@@ -1647,7 +1663,7 @@ impl Ui {
         }
         match q.then {
             Then::Switch => {}
-            Then::Summarize => self.summarize(),
+            Then::Summarize | Then::WriteWaiting => self.summarize(),
             Then::Ask => self.ask(),
             Then::Review => self.generate_review(),
         }
@@ -2304,7 +2320,7 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
         s.relaunch();
         changed = true;
     }
-    let status = s.status.clone();
+    let (status, unsaved) = (s.status.clone(), s.unsaved.len());
     s.retry_relocations();
     if let Some(wait) = s.autosave(t) {
         tx.wake_after(Duration::from_secs_f64(wait));
@@ -2316,7 +2332,8 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_secs(1));
         }
     }
-    changed |= s.status != status;
+    // The warning may be gone by the time a session that failed gets saved.
+    changed |= s.status != status || s.unsaved.len() != unsaved;
     if matches!(s.rec, Rec::Live { .. }) {
         // The clock ticks once a second; the meters move on their own through `Live`.
         tx.wake_after(Duration::from_millis(250));
@@ -4253,16 +4270,20 @@ fn question_text(to: &Destination) -> El {
         .child(line("If you allow it, Hushnote won't ask again. It also sends them by itself when a recording ends, to write the summary.".into()))
 }
 
+/// The yes that also writes the summary that waits, in the question and on the Summary view.
+const ALLOW_AND_WRITE: &str = "Allow and write summary";
+
 /// The question before the first time something is sent, over the window.
 fn send_question(q: &Question) -> El {
     let (yes, no) = (|s: &mut Ui| s.answer_question(true), |s: &mut Ui| s.answer_question(false));
+    let allow = if q.then == Then::WriteWaiting { ALLOW_AND_WRITE } else { "Allow" };
     let buttons = row()
         .w_full()
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
         .child(answer_button("send-no", "Not now", no).autofocus())
-        .child(answer_button("send-yes", "Allow", yes));
+        .child(answer_button("send-yes", allow, yes));
     let panel = col()
         .key("send-question")
         .role("dialog")
@@ -4330,18 +4351,20 @@ fn waiting_question(s: &Ui, m: &Meeting) -> El {
             s.waiting.remove(&file);
         }
     };
+    // The footer says why it isn't saved.
+    let saved = if s.unsaved.contains(&m.file) { "" } else { "The transcript is saved. " };
     col()
         .key("waiting-question")
         .w_full()
         .gap(10.0)
-        .child(text("The transcript is saved. The summary is waiting for your answer.").font(sans(14.0, 400.0)).color(P::secondary()).wrap())
+        .child(text(format!("{saved}The summary is waiting for your answer.")).font(sans(14.0, 400.0)).color(P::secondary()).wrap())
         .child(question_text(&to))
         .child(
             row()
                 .pt(6.0)
                 .gap(10.0)
                 .center_y()
-                .child(plain_button("waiting-yes", "Allow and write summary", yes))
+                .child(plain_button("waiting-yes", ALLOW_AND_WRITE, yes))
                 .child(plain_button("waiting-no", "Not now", no))
                 .child(summaries_chip(s)),
         )
@@ -4865,6 +4888,19 @@ fn scene_summary_waiting_host(s: &mut Ui) {
     s.config.llm_url = DEMO_HOST.into();
 }
 
+/// Another service picked in the menu while the summary waits: a yes also writes it.
+fn scene_send_question_waiting(s: &mut Ui) {
+    scene_summary_waiting(s);
+    s.pick_summaries(Summaries::Codex);
+}
+
+/// The summary waits, and the session couldn't be saved.
+fn scene_summary_waiting_unsaved(s: &mut Ui) {
+    scene_summary_waiting(s);
+    s.unsaved.insert(s.meetings[0].file.clone());
+    s.status = Some((format!("{SAVE_FAILED}: No space left on device (os error 28)"), true));
+}
+
 /// A summary halfway, over the one there was.
 fn scene_summary_writing(s: &mut Ui) {
     scene_demo(s);
@@ -5002,6 +5038,8 @@ const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("send-question-host", scene_send_question_host),
     ("summary-waiting", scene_summary_waiting),
     ("summary-waiting-host", scene_summary_waiting_host),
+    ("summary-waiting-unsaved", scene_summary_waiting_unsaved),
+    ("send-question-waiting", scene_send_question_waiting),
     ("no-summary", scene_no_summary),
     ("no-summary-cloud", scene_no_summary_cloud),
     ("no-summary-host", scene_no_summary_host),
@@ -6393,9 +6431,11 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             // Each call leaves the file as `next.json` says, if there is one.
-            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\n[ -e hang ] && echo $$ >> pids && exec sleep 60\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"- from claude\"}'\n";
-            std::fs::write(dir.join("bin/claude"), script).unwrap();
-            std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\nbasename \"$0\" >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\n[ -e hang ] && echo $$ >> pids && exec sleep 60\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"- from claude\"}'\n";
+            for name in ["claude", "codex"] {
+                std::fs::write(dir.join("bin").join(name), script).unwrap();
+                std::fs::set_permissions(dir.join("bin").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([&format!("ui::tests::{test}"), "--exact"])
                 .env(DIR, &dir)
@@ -6474,6 +6514,181 @@ mod tests {
             assert_eq!(calls(dir), 1, "no title was asked for");
             assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().summary, "- from claude", "the summary was whole");
             let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    /// The text of the question on the Summary view, above the one about sending.
+    fn waiting_says(rt: &rune::Runtime<Ui>) -> String {
+        let mut texts = rt.elements().into_iter().filter_map(|e| e.text);
+        texts.find(|t| t.ends_with("waiting for your answer.")).expect("the question is on screen")
+    }
+
+    #[test]
+    fn the_waiting_summary_says_the_transcript_is_saved_only_when_it_is() {
+        let (mut ui, dir) = ui_with_session("waiting-unsaved");
+        (ui.config.summaries, ui.config.llm_url) = (Summaries::Local, DEMO_HOST.into());
+        ui.meetings[0].summary.clear();
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        let file = blocker.join("a.md");
+        ui.meetings[0].file = file.clone();
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
+        let line = Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() };
+        ui.events.0.send(Event::Line(line)).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        let mut rt = window(|_| ());
+        change(&mut rt, |s| *s = ui);
+        assert!(rt.state.asks_in_summary() && rt.state.unsaved.contains(&file));
+        assert_eq!(waiting_says(&rt), "The summary is waiting for your answer.");
+        assert!(rt.state.footer_message().unwrap().0.starts_with(SAVE_FAILED), "the footer says why");
+        // What counts is the save, not the warning: it can be dismissed.
+        change(&mut rt, |s| s.status = None);
+        assert_eq!(waiting_says(&rt), "The summary is waiting for your answer.");
+        // The next try works, without anybody touching the window.
+        std::fs::remove_file(&blocker).unwrap();
+        rt.frame(AUTOSAVE_S + 1.0);
+        later(&mut rt);
+        assert!(rt.state.unsaved.is_empty());
+        assert_eq!(Meeting::load(&file).unwrap().lines.len(), 1);
+        assert_eq!(waiting_says(&rt), "The transcript is saved. The summary is waiting for your answer.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording that ended while Codex was the service and wasn't accepted: the summary waits.
+    fn waiting_window(dir: &Path, accepted: &[&str]) -> (rune::Runtime<Ui>, PathBuf) {
+        let config = serde_json::json!({ "summaries": "codex", "accepted_destinations": accepted });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let _ = std::fs::remove_file(dir.join("calls"));
+        let (mut ui, notes) = ui_with_session("waiting-menu");
+        ui.meetings[0].summary.clear();
+        ui.meetings[0].lines = vec![Line { speaker: Speaker::Me, t_ms: 0, text: "said out loud".into() }];
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: ui.meetings[0].file.clone() };
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.asks_in_summary());
+        let mut rt = window(|_| ());
+        change(&mut rt, |s| *s = ui);
+        (rt, notes)
+    }
+
+    /// Picks the row of the menu as a person would, from the chip under the question.
+    fn pick_in_menu(rt: &mut rune::Runtime<Ui>, row: &str) {
+        tab_to(rt, "summaries");
+        press(rt, rune::Key::Enter);
+        for _ in 0..4 {
+            if focused(rt).as_deref() == Some(row) {
+                break;
+            }
+            press(rt, rune::Key::Down);
+        }
+        assert_eq!(focused(rt).as_deref(), Some(row));
+        press(rt, rune::Key::Enter);
+    }
+
+    fn yes_says(rt: &rune::Runtime<Ui>) -> String {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("send-yes")).and_then(|e| e.label).expect("a question is open")
+    }
+
+    #[test]
+    fn allowing_another_service_in_the_menu_writes_the_waiting_summary() {
+        stopping("allowing_another_service_in_the_menu_writes_the_waiting_summary", |dir| {
+            let (mut rt, notes) = waiting_window(dir, &[]);
+            pick_in_menu(&mut rt, "summaries-claude");
+            assert_eq!(yes_says(&rt), "Allow and write summary");
+            assert_eq!((focused(&rt).as_deref(), calls(dir)), (Some("send-no"), 0));
+            tab_to(&mut rt, "send-yes");
+            press(&mut rt, rune::Key::Enter);
+            let started = Instant::now();
+            while rt.state.writing() {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                later(&mut rt);
+            }
+            let by = std::fs::read_to_string(dir.join("calls")).unwrap();
+            assert!(!by.is_empty() && by.lines().all(|name| name == "claude"), "{by}");
+            assert_eq!(rt.state.config.summaries, Summaries::Claude);
+            assert_eq!(Meeting::load(&rt.state.meetings[0].file).unwrap().summary, "- from claude");
+            assert!(rt.state.waiting.is_empty());
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn closing_the_menu_question_without_a_yes_keeps_the_summary_waiting() {
+        stopping("closing_the_menu_question_without_a_yes_keeps_the_summary_waiting", |dir| {
+            let not_now: fn(&mut rune::Runtime<Ui>) = |rt| {
+                tab_to(rt, "send-no");
+                press(rt, rune::Key::Enter);
+            };
+            let escape: fn(&mut rune::Runtime<Ui>) = |rt| press(rt, rune::Key::Escape);
+            let outside: fn(&mut rune::Runtime<Ui>) = |rt| {
+                rt.pointer_move(5.0, 5.0);
+                rt.pointer_down(5.0, 5.0);
+                rt.pointer_up(5.0, 5.0);
+                later(rt);
+            };
+            for (how, close) in [("Not now", not_now), ("Escape", escape), ("a click outside", outside)] {
+                let (mut rt, notes) = waiting_window(dir, &[]);
+                pick_in_menu(&mut rt, "summaries-claude");
+                close(&mut rt);
+                let s = &rt.state;
+                assert!(s.question.is_none() && s.summarizing.is_none() && s.asks_in_summary(), "{how}");
+                assert!(s.config.summaries == Summaries::Codex && s.config.accepted_destinations.is_empty(), "{how}");
+                assert_eq!(calls(dir), 0, "{how}");
+                let _ = std::fs::remove_dir_all(&notes);
+            }
+        });
+    }
+
+    #[test]
+    fn an_accepted_service_picked_in_the_menu_sends_nothing() {
+        stopping("an_accepted_service_picked_in_the_menu_sends_nothing", |dir| {
+            let (mut rt, notes) = waiting_window(dir, &["claude"]);
+            pick_in_menu(&mut rt, "summaries-claude");
+            let s = &rt.state;
+            assert!(s.question.is_none() && s.summarizing.is_none() && s.config.summaries == Summaries::Claude);
+            assert_eq!(calls(dir), 0);
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn the_menu_question_only_writes_the_waiting_summary_of_the_open_session() {
+        stopping("the_menu_question_only_writes_the_waiting_summary_of_the_open_session", |dir| {
+            type Case = (&'static str, fn(&mut Ui), Summaries);
+            let cases: [Case; 7] = [
+                ("on Home", |s| s.go_home(), Summaries::Claude),
+                ("in another session", |s| {
+                    let mut other = Meeting::new(&s.config.notes_dir, Mode::Meeting);
+                    other.file = s.config.notes_dir.join("other.md");
+                    other.notes = "other notes".into();
+                    other.save().unwrap();
+                    s.meetings.push(other);
+                    s.select(1);
+                }, Summaries::Claude),
+                ("after Not now", |s| s.waiting.clear(), Summaries::Claude),
+                ("with a summary there already", |s| s.meetings[0].summary = "- written outside".into(), Summaries::Claude),
+                ("while another summary is written", |s| s.summarizing = Some("/elsewhere.md".into()), Summaries::Claude),
+                ("while it records again", |s| s.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file: s.meetings[0].file.clone() }, Summaries::Claude),
+                ("the service it waits for", |_| (), Summaries::Codex),
+            ];
+            for (name, arrange, picked) in cases {
+                let (mut rt, notes) = waiting_window(dir, &[]);
+                let file = rt.state.meetings[0].file.clone();
+                change(&mut rt, arrange);
+                let (waiting, summarizing) = (rt.state.waiting.contains(&file), rt.state.summarizing.clone());
+                change(&mut rt, |s| s.pick_summaries(picked));
+                assert_eq!(yes_says(&rt), "Allow", "{name}");
+                tab_to(&mut rt, "send-yes");
+                press(&mut rt, rune::Key::Enter);
+                let s = &rt.state;
+                assert!(s.question.is_none() && s.config.summaries == picked, "{name}: only the service changes");
+                assert_eq!((s.waiting.contains(&file), &s.summarizing), (waiting, &summarizing), "{name}");
+                assert_eq!(calls(dir), 0, "{name}");
+                let _ = std::fs::remove_dir_all(&notes);
+            }
         });
     }
 
