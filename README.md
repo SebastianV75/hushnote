@@ -164,8 +164,12 @@ Ollama says that they have a remote host, which a copy under another name still 
 doesn't say it in time, nothing is sent. On another computer the question names both. Behind a
 proxy that only lets `/v1` through, Hushnote can't tell whether a model runs on another server, so
 a copy of a cloud model under another name isn't recognised.
-If you use a proxy (`HTTP_PROXY`), what is for this computer never goes through it; what is for
-another computer does, unless it is in `NO_PROXY`, and the question doesn't name the proxy.
+If you use a proxy (`ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY`, the first one set in that order), what
+is for this computer never goes through it. What is for another computer does, unless `NO_PROXY` has
+that computer. If the address in `llm_url` starts with `http://`, the proxy can read the text, so
+the app names the proxy together with the computer and asks you again, also when the proxy changes.
+With `https://` the proxy sees which computer the text goes to, not the text, and the app doesn't
+name it. SOCKS proxies aren't used: the text goes straight to the computer.
 
 <br>
 

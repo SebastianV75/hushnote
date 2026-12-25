@@ -644,6 +644,9 @@ cmd_scenes() {
   mkdir -p "$out"
   for name in "$@"; do
     grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
+    # The password must not be in the picture.
+    SYSTEM=()
+    [[ $name != *-proxy ]] || SYSTEM=(HTTP_PROXY=http://ana:s3cret@web-proxy.engineering.example.com:3128)
     # 860x560 is the smallest window (`min_size` in src/ui.rs).
     for size in 1280x840 860x560; do
       hushnote --scene "$name" --snap "$out/$name-$size.png" --size "$size" --scale 1 >"$out/$name.log" 2>&1 ||
