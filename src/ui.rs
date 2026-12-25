@@ -2281,13 +2281,15 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
 
 /// Keys no control took: Ctrl+F searches, Escape closes the search.
 fn on_key(s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('f') {
+    // Not behind a question or a menu, which would lose the keys to it.
+    if ev.is_command('f') && s.question.is_none() && s.menu.is_none() && !s.asks_to_clear() {
         s.open_search();
         tx.focus("search-input", false);
         return true;
     }
     if matches!(ev.key, rune::Key::Escape) && s.search.is_some() {
         s.close_search();
+        tx.focus("nav-search", true);
         return true;
     }
     false
@@ -2308,8 +2310,27 @@ fn on_quit(s: &mut Ui, _: &mut Tx) {
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
 
+/// What every control of the window uses instead of `on_press`, but for menus and questions: those
+/// give the focus back to what opened them.
+trait Pressable {
+    /// `on` runs when it is pressed. If the control goes away with the focus, by itself or because
+    /// it was pressed, the page takes the focus. Rune would hand it to the next control, and a
+    /// second Enter would press what nobody chose.
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El;
+}
+
+impl Pressable for El {
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El {
+        self.on_press(on).focus_return("body")
+    }
+}
+
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let narrow = cx.layout_with("panel", |r| r[2] < DATE_MIN_PANEL).unwrap_or(false);
+    // Tab reaches everything with a role and an `on_press`; Enter and Space press it. A control
+    // that does nothing now says `disabled`, and Tab skips it.
+    cx.web_focus();
+    cx.focus_ring(2.0, -2.0, P::accent()); // inside its edge, so that no scroll area cuts it
     row()
         .w_full()
         .h_full()
@@ -2334,7 +2355,7 @@ fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl
         .hover(P::raised())
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(icon(glyph, 17.0).color(P::secondary()))
         .child(text(label.to_string()).font(sans(14.5, 400.0)).color(P::text()))
 }
@@ -2391,12 +2412,12 @@ fn sidebar(s: &Ui) -> El {
                         }),
                 ),
         ),
-        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| s.open_search()).focusable(true).help("Search all sessions (Ctrl+F)")),
+        None => nav.child(nav_item("nav-search", &SEARCH, "Search", false, |s: &mut Ui| s.open_search()).help("Search all sessions (Ctrl+F)")),
     };
     let recording = !matches!(s.rec, Rec::Idle);
     let mut new = nav_item("nav-new", &NEW, "New session", false, |s: &mut Ui| s.new_meeting());
     if recording {
-        new = new.opacity(0.45);
+        new = new.disabled(true).opacity(0.45);
     }
     nav = nav.child(new);
     nav = nav.child(
@@ -2420,6 +2441,7 @@ fn sidebar(s: &Ui) -> El {
                 .child(icon(&BOOK, 17.0).color(P::secondary()))
                 .child(
                     text_input(edit, sans(14.5, 400.0))
+                        .focus_return("body")
                         .key("notebook-input")
                         .grow(1.0)
                         .min_w(0.0)
@@ -2449,7 +2471,7 @@ fn sidebar(s: &Ui) -> El {
                 }
             });
             if recording {
-                item = item.opacity(0.45);
+                item = item.disabled(true).opacity(0.45);
             }
             nav.child(item)
         }
@@ -2462,6 +2484,7 @@ fn sidebar(s: &Ui) -> El {
 
     col()
         .key("sidebar")
+        .role("navigation")
         .w(272.0)
         .h_full()
         .min_h(0.0)
@@ -2479,7 +2502,8 @@ fn sidebar(s: &Ui) -> El {
 
 /// The sidebar's sessions, grouped into notebooks.
 fn notebook_list(s: &Ui) -> El {
-    let mut list = col().key("meetings").w_full().gap(2.0);
+    // One Tab stop: the arrows move inside.
+    let mut list = col().key("meetings").w_full().gap(2.0).focus_group();
     for g in &store::notebooks(&s.meetings) {
         let holds_selected = s.selected.is_some_and(|i| g.indices.contains(&i));
         let open = holds_selected || !s.closed.contains(&g.key);
@@ -2499,7 +2523,7 @@ fn notebook_list(s: &Ui) -> El {
 /// What the search found, in place of the notebooks.
 fn result_list(s: &Ui, search: &Search) -> El {
     let note = |t: String| text(t).font(sans(13.0, 400.0)).color(P::dim()).wrap().px(10.0).py(8.0);
-    let mut list = col().key("results").w_full().gap(2.0);
+    let mut list = col().key("results").w_full().gap(2.0).focus_group();
     let n = search.hits.len();
     list = list.child(note(match n {
         0 if search.pending => "Searching…".to_string(),
@@ -2539,7 +2563,8 @@ fn result_row(m: &Meeting, hit: &search::Hit, n: usize, highlighted: bool) -> El
         .hover(P::raised())
         .role("button")
         .label(format!("{}, {}. {fragment}", m.title, short_date(&m.date)))
-        .on_press(move |s: &mut Ui| s.open_result(n))
+        .focus_selected(highlighted)
+        .pressable(move |s: &mut Ui| s.open_result(n))
         .child(
             row()
                 .w_full()
@@ -2564,7 +2589,7 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .hover(P::raised())
         .role("button")
         .label(format!("{} {}", if open { "Collapse" } else { "Expand" }, g.title))
-        .on_press(move |s: &mut Ui| {
+        .pressable(move |s: &mut Ui| {
             if !s.closed.remove(&key) {
                 s.closed.insert(key.clone());
             }
@@ -2585,7 +2610,8 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .hover(P::raised())
         .role("button")
         .label(format!("{} ({count})", g.title))
-        .on_press(move |s: &mut Ui| s.open_notebook(&open_key))
+        .focus_selected(on_cover)
+        .pressable(move |s: &mut Ui| s.open_notebook(&open_key))
         .child(text(g.title.clone()).font(sans(13.5, 550.0)).color(P::text()).truncate().min_w(0.0).shrink())
         .child(text(format!("({count})")).font(sans(12.5, 400.0)).color(P::dim()));
     let mut r = row().key(format!("group-row-{}", g.key)).w_full().gap(0.0).center_y().child(chevron).child(name);
@@ -2600,10 +2626,10 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
             .role("button")
             .label(format!("New class in {}", g.title))
             .help("New class in this notebook")
-            .on_press(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
+            .pressable(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
             .child(icon(&PLUS, 15.0).color(P::dim()));
         if !matches!(s.rec, Rec::Idle) {
-            plus = plus.opacity(0.45);
+            plus = plus.disabled(true).opacity(0.45);
         }
         r = r.child(el().w(2.0)).child(plus);
     }
@@ -2636,7 +2662,8 @@ fn session_row(s: &Ui, i: usize) -> El {
         .hover(P::raised())
         .role("button")
         .label(m.title.clone())
-        .on_press(move |s: &mut Ui| s.select(i))
+        .focus_selected(selected)
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(
             text(m.title.clone())
                 .font(sans(14.5, if selected { 500.0 } else { 400.0 }))
@@ -2676,6 +2703,7 @@ fn main_panel(s: &Ui, narrow: bool) -> El {
     };
     col()
         .key("panel")
+        .role("main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -2684,7 +2712,8 @@ fn main_panel(s: &Ui, narrow: bool) -> El {
         .border(1.0, P::line())
         .radius(12.0)
         .child(header(s, &title, narrow))
-        .child(body)
+        // Takes the focus when what had it goes away ([`Pressable`]). Tab goes on from here.
+        .child(col().key("body").w_full().grow(1.0).min_h(0.0).focusable(true).tab_index(-1).no_focus_ring().child(body))
         .child(footer)
         .wrap_in_margin()
 }
@@ -2747,6 +2776,7 @@ fn header(s: &Ui, title: &str, narrow: bool) -> El {
 fn subject_input(s: &Ui) -> El {
     row().key("subject-box").w(190.0).h(28.0).px(8.0).center_y().radius(6.0).fill(P::raised()).border(1.0, P::line()).child(
         text_input(&s.subject, sans(13.0, 400.0))
+            .focus_return("body")
             .key("subject-input")
             .single_line()
             .grow(1.0)
@@ -2778,7 +2808,7 @@ fn view_switch(s: &Ui) -> El {
             .radius(5.0)
             .fill(if on { P::raised() } else { P::clear() })
             .role("tab")
-            .on_press(move |s: &mut Ui| s.view = v)
+            .pressable(move |s: &mut Ui| s.view = v)
     };
     let mut r = row().gap(2.0).child(item("view-transcript", "Transcript", View::Transcript)).child(item("view-summary", "Summary", View::Summary));
     if s.current().is_some_and(|m| !m.review.is_empty()) || s.reviewing.is_some() && s.view == View::Review {
@@ -2792,7 +2822,8 @@ fn view_switch(s: &Ui) -> El {
 
 /// A scrolling area whose content sits in a centred column at most 720 points wide.
 fn column(key: &str, content: El, follow_end: bool) -> El {
-    column_of(key, content, follow_end, COLUMN)
+    // A Tab stop, to scroll what is read with the arrows, Space and Page Down.
+    column_of(key, content, follow_end, COLUMN).focusable(true).focus_return("body")
 }
 
 /// [`column`] with its own maximum width (Home and the notebook covers are wider, for the grids).
@@ -2878,7 +2909,7 @@ fn chip_button(key: &str, label: String, chevron: bool, on: impl Fn(&mut Ui) + '
         .hover(P::line())
         .role("button")
         .label(label.clone())
-        .on_press(on)
+        .pressable(on)
         .child(text(label).font(sans(14.0, 400.0)).color(P::secondary()));
     if chevron {
         r = r.child(icon(&CHEVRON, 14.0).color(P::dim()));
@@ -2898,13 +2929,14 @@ fn action_button(key: &str, label: &str, mark: El, on: impl Fn(&mut Ui) + 'stati
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(mark)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
 fn composer(s: &Ui, m: &Meeting) -> El {
     let field = text_input(&s.notes, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("notes-input")
         .w_full()
         .color(P::text())
@@ -3042,7 +3074,7 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
         .role("checkbox")
         .checked(done)
         .label(label.to_string())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(text(label.to_string()).font(sans(15.0, 400.0)).color(if done { P::secondary() } else { P::text() }).wrap().grow(1.0).min_w(0.0));
     if let Some(d) = due {
@@ -3244,6 +3276,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     let thing = if m.mode == Mode::Class { "class" } else { "meeting" };
     let busy = s.asking.is_some();
     let field = text_input(&s.ask_input, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("ask-input")
         .w_full()
         .color(P::text())
@@ -3331,7 +3364,7 @@ fn flashcard(card: &Card, at: usize, len: usize, revealed: bool, source: Option<
         .border(1.0, P::line())
         .role("button")
         .label(if revealed { "Hide the answer" } else { "Show the answer" })
-        .on_press(|s: &mut Ui| s.revealed = !s.revealed);
+        .pressable(|s: &mut Ui| s.revealed = !s.revealed);
     if let Some(from) = source {
         face = face.child(text(from.to_string()).font(sans(13.0, 500.0)).color(P::secondary()).truncate().min_w(0.0));
     }
@@ -3483,7 +3516,7 @@ fn folder_card(s: &Ui, g: &store::Group) -> El {
         .hover_group()
         .role("button")
         .label(format!("{}, {}", g.title, summary))
-        .on_press(move |s: &mut Ui| s.open_notebook(&key))
+        .pressable(move |s: &mut Ui| s.open_notebook(&key))
         .child(el().absolute(0.0, 0.0).size(92.0, 34.0).radius(11.0).fill(back))
         .child(el().absolute(0.0, 16.0).size(w, h - 16.0).radius(13.0).fill(back));
     // (x, y, width, tilt in radians) of the newest sheet and of the two behind it.
@@ -3517,7 +3550,9 @@ fn folder_card(s: &Ui, g: &store::Group) -> El {
                 .child(text(g.title.clone()).font(sans(14.5, 600.0)).color(P::text()).truncate().min_w(0.0).w_full())
                 .child(text(summary).font(sans(12.5, 400.0)).color(P::secondary()).truncate().min_w(0.0).w_full()),
         )
-        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).border(1.5, Color { a: 0.55, ..P::accent() }).group_opacity(0.0, 1.0));
+        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).border(1.5, Color { a: 0.55, ..P::accent() }).group_opacity(0.0, 1.0))
+        // The focus ring, over the sheets; the card's own would go under them.
+        .child(el().absolute(0.0, 0.0).size(w, h).radius(13.0).focus_ring(2.0, -2.0, P::accent()));
     card
 }
 
@@ -3548,7 +3583,7 @@ fn session_sheet(s: &Ui, i: usize) -> El {
         .clip_rounded(8.0)
         .role("button")
         .label(m.title.clone())
-        .on_press(move |s: &mut Ui| s.select(i))
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(text(short_date(&m.date)).font(mono(11.0)).color(look.faint))
         .child(sheet_text(m, &look, true, 5))
         .child(el().grow(1.0))
@@ -3559,6 +3594,15 @@ fn session_sheet(s: &Ui, i: usize) -> El {
 
 /// An [`action_button`] with no mark, so its label sits centred.
 fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).pressable(on)
+}
+
+/// A button of a question over the window, which gives the focus back to what opened it.
+fn answer_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
+    plain_look(key, label).on_press(on)
+}
+
+fn plain_look(key: &str, label: &str) -> El {
     row()
         .key(key.to_string())
         .h(34.0)
@@ -3569,12 +3613,11 @@ fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
 fn disabled_button(key: &str, label: &str, tip: &str) -> El {
-    plain_button(key, label, |_: &mut Ui| {}).opacity(0.45).help(tip.to_string())
+    plain_button(key, label, |_: &mut Ui| {}).disabled(true).opacity(0.45).help(tip.to_string())
 }
 
 fn notebook_view(s: &Ui, g: &store::Group) -> El {
@@ -3595,7 +3638,7 @@ fn notebook_view(s: &Ui, g: &store::Group) -> El {
     let new_label = if g.kind == store::GroupKind::Meetings { "New session" } else { "New class" };
     let mut new = action_button("nb-new", new_label, dot(P::rec()).size(9.0, 9.0).radius(4.5), move |s: &mut Ui| s.new_in(&group));
     if !idle {
-        new = new.opacity(0.45);
+        new = new.disabled(true).opacity(0.45);
     }
     actions = actions.child(new);
     actions = actions.child(if cards > 0 {
@@ -3664,7 +3707,7 @@ fn cover_task_row(t: &store::OpenTask, source: &str) -> El {
         .role("checkbox")
         .checked(false)
         .label(t.text.clone())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(
             row()
@@ -3783,8 +3826,6 @@ fn kept_notice(s: &Ui) -> Option<El> {
         [] => return None,
     };
     let detail = |key: &str, t: String, color: Color| text(t).key(key.to_string()).font(sans(12.5, 400.0)).color(color).wrap();
-    let add = |s: &mut Ui| s.add_kept();
-    let folder = |s: &mut Ui| s.open_file(&crate::config::unsaved_dir());
     let title = if n == 1 { "1 session was kept apart".to_string() } else { format!("{n} sessions were kept apart") };
     Some(
         col()
@@ -3809,8 +3850,8 @@ fn kept_notice(s: &Ui) -> Option<El> {
                 row()
                     .gap(6.0)
                     .center_y()
-                    .child(with_keys(plain_button("kept-add", "Add to notes", add), add))
-                    .child(with_keys(chip_button("kept-folder", "Open folder".into(), false, folder), folder).help(tilde(&crate::config::unsaved_dir()))),
+                    .child(plain_button("kept-add", "Add to notes", |s: &mut Ui| s.add_kept()))
+                    .child(chip_button("kept-folder", "Open folder".into(), false, |s: &mut Ui| s.open_file(&crate::config::unsaved_dir())).help(tilde(&crate::config::unsaved_dir()))),
             ),
     )
 }
@@ -3968,7 +4009,7 @@ fn speech_row(s: &Ui) -> El {
     let a = s.speech_artifact();
     let with_language = |action: El| {
         let next = |s: &mut Ui| s.cycle_language();
-        let language = with_keys(chip_button("setup-language", language_label(&s.config.language), true, next), next)
+        let language = chip_button("setup-language", language_label(&s.config.language), true, next)
             .help("The language of your sessions. Each one downloads its own model once.");
         row().gap(6.0).center_y().child(action).child(language)
     };
@@ -4054,37 +4095,10 @@ fn sending(s: &Ui) -> String {
     }
 }
 
-/// A button that Tab reaches and Enter presses too (Rune presses a focused button with Space).
-fn with_keys(button: El, on: impl Fn(&mut Ui) + Clone + 'static) -> El {
-    let press = on.clone();
-    button
-        .focusable(true)
-        .focus_ring(2.0, 1.0, P::accent())
-        .on_press_tx(move |s: &mut Ui, tx: &mut Tx| answering(s, tx, &press))
-        .on_key(move |s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let enter = matches!(ev.key, rune::Key::Enter);
-            if enter {
-                answering(s, tx, &on);
-            }
-            enter
-        })
-}
-
-/// Runs `on`, and drops the focus if that took the question off the Summary view, or the notice of
-/// the kept copies off the sidebar. Rune would hand it to the subject field, where what is typed
-/// next moves the session to another notebook.
-fn answering(s: &mut Ui, tx: &mut Tx, on: impl Fn(&mut Ui)) {
-    let (asked, kept) = (s.asks_in_summary(), !s.kept.is_empty());
-    on(s);
-    if asked && !s.asks_in_summary() || kept && s.kept.is_empty() {
-        tx.blur();
-    }
-}
-
 /// A chip that opens the menu of places that write the summary.
 fn menu_chip(s: &Ui, key: &'static str, label: String) -> El {
     let open = move |s: &mut Ui| s.menu = Some(key);
-    with_keys(chip_button(key, label, true, open), open).expanded(s.menu == Some(key))
+    chip_button(key, label, true, open).expanded(s.menu == Some(key))
 }
 
 fn summaries_chip(s: &Ui) -> El {
@@ -4137,6 +4151,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         item = if let Some(n) = options.iter().position(|o| *o == p) {
             let near = |by: usize| format!("summaries-{}", options[(n + by) % options.len()].label().to_lowercase());
             let (next, before) = (near(1), near(options.len() - 1));
+            item = if current { item.autofocus() } else { item };
             item.focusable(true)
                 .focus_selected(current)
                 .focus_highlight(P::line())
@@ -4178,8 +4193,8 @@ fn send_question(q: &Question) -> El {
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
-        .child(with_keys(plain_button("send-no", "Not now", no), no).autofocus())
-        .child(with_keys(plain_button("send-yes", "Allow", yes), yes));
+        .child(answer_button("send-no", "Not now", no).autofocus())
+        .child(answer_button("send-yes", "Allow", yes));
     let panel = col()
         .key("send-question")
         .role("dialog")
@@ -4205,8 +4220,8 @@ fn clear_question() -> El {
         .pt(6.0)
         .gap(10.0)
         .child(el().grow(1.0))
-        .child(with_keys(plain_button("clear-no", "Keep", no), no).autofocus())
-        .child(with_keys(plain_button("clear-yes", "Delete", yes), yes));
+        .child(answer_button("clear-no", "Keep", no).autofocus())
+        .child(plain_button("clear-yes", "Delete", yes)); // "Clear" goes away with the questions
     let panel = col()
         .key("clear-question")
         .role("dialog")
@@ -4258,8 +4273,8 @@ fn waiting_question(s: &Ui, m: &Meeting) -> El {
                 .pt(6.0)
                 .gap(10.0)
                 .center_y()
-                .child(with_keys(plain_button("waiting-yes", "Allow and write summary", yes.clone()), yes))
-                .child(with_keys(plain_button("waiting-no", "Not now", no.clone()), no))
+                .child(plain_button("waiting-yes", "Allow and write summary", yes))
+                .child(plain_button("waiting-no", "Not now", no))
                 .child(summaries_chip(s)),
         )
 }
@@ -4879,6 +4894,59 @@ fn scene_kept_no_folder(s: &mut Ui) {
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
 }
 
+/// Each screen by name, for pictures and tests.
+const SCENES: &[(&str, fn(&mut Ui))] = &[
+    ("demo", scene_demo),
+    ("summary", scene_demo),
+    ("transcript", scene_transcript),
+    ("transcript-incomplete", scene_transcript_incomplete),
+    ("recording", scene_recording),
+    ("recording-muted", scene_recording_muted),
+    ("recording-muted-empty", scene_recording_muted_empty),
+    ("recording-long-title", scene_recording_long_title),
+    ("long-title", scene_long_title),
+    ("home", scene_home),
+    ("class", scene_class),
+    ("review", scene_review),
+    ("review-revealed", scene_review_revealed),
+    ("ask", scene_ask),
+    ("ask-clear", scene_ask_clear),
+    ("notebooks", scene_notebooks),
+    ("notebook", scene_notebook),
+    ("notebook-review", scene_notebook_review),
+    ("empty", scene_empty),
+    ("search", scene_search),
+    ("setup", scene_setup),
+    ("setup-language", scene_setup_language),
+    ("damaged-config", scene_damaged_config),
+    ("kept", scene_kept),
+    ("kept-no-folder", scene_kept_no_folder),
+    ("summaries-menu", scene_summaries_menu),
+    ("summaries-menu-host", scene_summaries_menu_host),
+    ("summary-writing", scene_summary_writing),
+    ("summary-canceling", scene_summary_canceling),
+    ("summary-failed", scene_summary_failed),
+    ("summary-rewrite-failed", scene_summary_rewrite_failed),
+    ("asking", scene_asking),
+    ("reviewing", scene_reviewing),
+    ("send-question", scene_send_question),
+    ("send-question-provider", scene_send_question_provider),
+    ("send-question-host", scene_send_question_host),
+    ("summary-waiting", scene_summary_waiting),
+    ("summary-waiting-host", scene_summary_waiting_host),
+    ("no-summary", scene_no_summary),
+    ("no-summary-cloud", scene_no_summary_cloud),
+    ("no-summary-host", scene_no_summary_host),
+    ("home-cloud", scene_home_cloud),
+    ("home-host", scene_home_host),
+    ("update", scene_update),
+    ("updating", scene_updating),
+    ("updated", scene_updated),
+    ("update-failed", scene_update_failed),
+    ("update-busy", scene_update_busy),
+    ("update-manual", scene_update_manual),
+];
+
 /// Whether the window has the keyboard.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 
@@ -4936,57 +5004,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: &[
-            ("demo", scene_demo),
-            ("summary", scene_demo),
-            ("transcript", scene_transcript),
-            ("transcript-incomplete", scene_transcript_incomplete),
-            ("recording", scene_recording),
-            ("recording-muted", scene_recording_muted),
-            ("recording-muted-empty", scene_recording_muted_empty),
-            ("recording-long-title", scene_recording_long_title),
-            ("long-title", scene_long_title),
-            ("home", scene_home),
-            ("class", scene_class),
-            ("review", scene_review),
-            ("review-revealed", scene_review_revealed),
-            ("ask", scene_ask),
-            ("ask-clear", scene_ask_clear),
-            ("notebooks", scene_notebooks),
-            ("notebook", scene_notebook),
-            ("notebook-review", scene_notebook_review),
-            ("empty", scene_empty),
-            ("search", scene_search),
-            ("setup", scene_setup),
-            ("setup-language", scene_setup_language),
-            ("damaged-config", scene_damaged_config),
-            ("kept", scene_kept),
-            ("kept-no-folder", scene_kept_no_folder),
-            ("summaries-menu", scene_summaries_menu),
-            ("summaries-menu-host", scene_summaries_menu_host),
-            ("summary-writing", scene_summary_writing),
-            ("summary-canceling", scene_summary_canceling),
-            ("summary-failed", scene_summary_failed),
-            ("summary-rewrite-failed", scene_summary_rewrite_failed),
-            ("asking", scene_asking),
-            ("reviewing", scene_reviewing),
-            ("send-question", scene_send_question),
-            ("send-question-provider", scene_send_question_provider),
-            ("send-question-host", scene_send_question_host),
-            ("summary-waiting", scene_summary_waiting),
-            ("summary-waiting-host", scene_summary_waiting_host),
-            ("no-summary", scene_no_summary),
-            ("no-summary-cloud", scene_no_summary_cloud),
-            ("no-summary-host", scene_no_summary_host),
-            ("home-cloud", scene_home_cloud),
-            ("home-host", scene_home_host),
-            ("update", scene_update),
-            ("updating", scene_updating),
-            ("updated", scene_updated),
-            ("update-failed", scene_update_failed),
-            ("update-busy", scene_update_busy),
-            ("update-manual", scene_update_manual),
-        ],
+        scenes: SCENES,
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
     let mut app = App::new(spec).on_focus(on_focus).on_close(on_close).on_quit(on_quit).keep_running();
@@ -5079,6 +5097,450 @@ mod tests {
         scene(&mut rt.state);
         rt.frame(0.0);
         rt.elements().into_iter().filter_map(|e| Some((e.key?, e.target))).collect()
+    }
+
+    /// `scene` in a window of the size it opens with, to use from the keyboard.
+    fn window(scene: fn(&mut Ui)) -> rune::Runtime<Ui> {
+        let size = (1280.0, 840.0);
+        let spec = AppSpec { fonts: FONTS, families: FAMILIES, poll: Some(poll), on_key: Some(on_key), ..AppSpec::new("test", size, || Ui::new(None), view) };
+        let mut rt = App::new(spec).headless_runtime(size, rune::Env::default());
+        scene(&mut rt.state);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// A frame a little later. What a key changes is on screen, and its focus settled, after it.
+    fn later(rt: &mut rune::Runtime<Ui>) {
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+    }
+
+    /// Something changes without a key: work that ends, or starts.
+    fn change(rt: &mut rune::Runtime<Ui>, f: impl FnOnce(&mut Ui)) {
+        rt.update(|s, _| f(s));
+        later(rt);
+    }
+
+    /// Presses the key and keeps it down: [`release`] lets go of it.
+    fn hold(rt: &mut rune::Runtime<Ui>, key: &rune::Key) {
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        later(rt);
+    }
+
+    fn release(rt: &mut rune::Runtime<Ui>, key: &rune::Key) {
+        rt.key_up(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        later(rt);
+    }
+
+    fn press(rt: &mut rune::Runtime<Ui>, key: rune::Key) {
+        hold(rt, &key);
+        release(rt, &key);
+    }
+
+    fn write(rt: &mut rune::Runtime<Ui>, words: &str) {
+        for c in words.chars() {
+            press(rt, rune::Key::Text(c.into()));
+        }
+    }
+
+    fn space() -> rune::Key {
+        rune::Key::Text(" ".into())
+    }
+
+    fn focused(rt: &rune::Runtime<Ui>) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    }
+
+    /// Presses Tab until `key` has the focus.
+    fn tab_to(rt: &mut rune::Runtime<Ui>, key: &str) {
+        for _ in 0..40 {
+            if focused(rt).as_deref() == Some(key) {
+                return;
+            }
+            press(rt, rune::Key::Tab);
+        }
+        panic!("Tab doesn't reach {key}");
+    }
+
+    /// The controls that Tab goes through, in order.
+    fn tab_stops(rt: &mut rune::Runtime<Ui>) -> Vec<String> {
+        let mut stops = Vec::new();
+        for _ in 0..60 {
+            press(rt, rune::Key::Tab);
+            let at = focused(rt).expect("Tab leaves no control focused");
+            if stops.contains(&at) {
+                return stops;
+            }
+            stops.push(at);
+        }
+        panic!("Tab never comes back: {stops:?}");
+    }
+
+    #[test]
+    fn tab_reaches_the_controls_of_each_view_in_reading_order() {
+        let cases: [(fn(&mut Ui), &[&str]); 4] = [
+            (scene_home, &["nav-home", "nav-search", "nav-new", "new-mode", "nav-notebook", "home-new", "home-mode"]),
+            (scene_demo, &["nav-search", "subject-input", "view-transcript", "view-summary", "summary", "resummarize", "open-file"]),
+            (scene_recording, &["notes-input", "language", "summaries", "stop"]),
+            (scene_summary_waiting_host, &["view-summary", "waiting-yes", "waiting-no", "summaries"]),
+        ];
+        for (scene, wanted) in cases {
+            let stops = tab_stops(&mut window(scene));
+            // Where Tab starts depends on the view: what comes after what, going around.
+            let at = |key: &str| stops.iter().position(|s| s == key).unwrap_or_else(|| panic!("no {key} in {stops:?}"));
+            let turns = wanted.windows(2).filter(|w| at(w[0]) > at(w[1])).count();
+            assert!(turns <= usize::from(at(wanted[0]) > at(wanted[wanted.len() - 1])), "{wanted:?} in {stops:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_does_nothing_is_skipped_and_not_pressed() {
+        let cases: [(fn(&mut Ui), &[&str]); 3] = [
+            (scene_recording, &["nav-new", "nav-notebook"]),
+            (scene_update_busy, &["nav-new", "update-install"]),
+            (|s| (scene_home(s), s.updates.checking = true).1, &["update-check"]),
+        ];
+        for (scene, off) in cases {
+            let mut rt = window(scene);
+            let faded: Vec<_> = rt.elements().into_iter().filter(|e| (e.opacity - 0.45).abs() < 0.01 && e.role != "text").collect();
+            for e in faded {
+                assert!(!e.focusable, "{:?} looks off and takes the focus", e.key);
+            }
+            let stops = tab_stops(&mut rt);
+            for key in off {
+                assert!(!stops.iter().any(|s| s == key), "Tab stops at {key}: {stops:?}");
+            }
+        }
+        // With one of them on screen and nothing focused, the keys do nothing either.
+        let mut rt = window(scene_recording);
+        rt.state.notes.focused = false;
+        let sessions = rt.state.meetings.len();
+        for key in [rune::Key::Enter, space()] {
+            press(&mut rt, key);
+        }
+        assert_eq!(rt.state.meetings.len(), sessions);
+        assert!(matches!(rt.state.rec, Rec::Live { .. }));
+    }
+
+    #[test]
+    fn the_keys_that_stop_a_recording_do_not_answer_the_question_after_it() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(|s| {
+                scene_recording(s);
+                s.config.summaries = Summaries::Local;
+                s.config.llm_url = DEMO_HOST.into();
+            });
+            tab_to(&mut rt, "stop");
+            hold(&mut rt, &key);
+            assert!(matches!(rt.state.rec, Rec::Finishing { .. }), "{key:?} presses Stop");
+            // The key stays down while the transcript ends and the question comes up.
+            let held = |rt: &mut rune::Runtime<Ui>| {
+                for _ in 0..5 {
+                    rt.repeat_key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                    later(rt);
+                }
+            };
+            held(&mut rt);
+            rt.state.events.0.send(Event::Finished).unwrap();
+            later(&mut rt);
+            assert!(rt.state.asks_in_summary(), "the question is on screen");
+            held(&mut rt);
+            release(&mut rt, &key);
+            // And somebody who presses it again, without having gone to a button.
+            for again in [key.clone(), rune::Key::Enter, space()] {
+                press(&mut rt, again);
+            }
+            assert!(rt.state.asks_in_summary() && !rt.state.accepted(), "{key:?}: only the person answers");
+            assert!(rt.state.summarizing.is_none() && rt.state.question.is_none());
+            // Going to it, the key does answer.
+            tab_to(&mut rt, "waiting-no");
+            press(&mut rt, key.clone());
+            assert!(!rt.state.asks_in_summary() && !rt.state.accepted());
+        }
+    }
+
+    #[test]
+    fn what_is_typed_after_answering_does_not_move_the_session() {
+        for key in [rune::Key::Enter, space()] {
+            // "Not now" goes away with its question, and "Delete" takes "Clear" with it.
+            for (scene, buttons) in [(scene_summary_waiting_host as fn(&mut Ui), &["waiting-no"][..]), (scene_ask, &["ask-clear", "clear-yes"][..])] {
+                let mut rt = window(scene);
+                let (subject, view) = (rt.state.subject.text.clone(), rt.state.view);
+                for button in buttons {
+                    tab_to(&mut rt, button);
+                    press(&mut rt, key.clone());
+                }
+                assert!(!rt.state.asks_in_summary() && !rt.state.asks_to_clear());
+                assert_eq!(focused(&rt).as_deref(), Some("body"), "{buttons:?} with {key:?}");
+                write(&mut rt, "xy");
+                press(&mut rt, rune::Key::Enter);
+                assert_eq!(rt.state.subject.text, subject, "{buttons:?} with {key:?}: the focus is on {:?}", focused(&rt));
+                assert_ne!(focused(&rt).as_deref(), Some("subject-input"));
+                assert!(rt.state.view == view && rt.state.question.is_none(), "{buttons:?} with {key:?}: Enter pressed another control");
+            }
+        }
+    }
+
+    #[test]
+    fn opening_a_folder_leaves_the_keyboard_in_it() {
+        let mut rt = window(scene_home);
+        tab_to(&mut rt, "folder-calculus i");
+        press(&mut rt, rune::Key::Enter);
+        let cover = rt.state.notebook.clone();
+        assert!(cover.is_some());
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.notebook == cover && rt.state.selected.is_none(), "a second Enter pressed {:?}", focused(&rt));
+        press(&mut rt, rune::Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("nb-new"), "Tab goes on in the folder, not from the sidebar");
+    }
+
+    #[test]
+    fn a_menu_opens_on_what_is_chosen_and_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_transcript);
+            tab_to(&mut rt, "summaries");
+            press(&mut rt, key);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-local"));
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-claude"));
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.menu.is_none() && rt.state.config.summaries == Summaries::Local);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries"));
+        }
+    }
+
+    #[test]
+    fn a_question_keeps_the_keys_until_it_is_answered() {
+        let mut rt = window(scene_send_question_host);
+        assert_eq!(focused(&rt).as_deref(), Some("send-no"), "the answer that changes nothing");
+        assert_eq!(tab_stops(&mut rt), ["send-yes", "send-no"]);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { cmd: true, ..Default::default() } });
+        later(&mut rt);
+        assert!(rt.state.search.is_none(), "Ctrl+F opens the search behind the question");
+        tab_to(&mut rt, "send-no");
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.question.is_none() && !rt.state.accepted());
+    }
+
+    /// What a key pressed by mistake could change.
+    fn done(s: &Ui) -> String {
+        let summaries: Vec<_> = s.meetings.iter().map(|m| &m.summary).collect();
+        let busy = (s.summarizing.is_some(), s.reviewing.is_some(), s.download.is_some(), s.failure.is_some());
+        let idle = (matches!(s.rec, Rec::Idle), matches!(s.updates.phase, Upgrade::Idle), s.question.is_none(), s.menu);
+        format!("{summaries:?} {busy:?} {idle:?} {:?} {:?} {} {}", s.selected, s.notebook, s.kept.len(), s.search.is_some())
+    }
+
+    /// The control with the focus went away: the page has it, and more keys press nothing.
+    fn nothing_else_is_pressed(rt: &mut rune::Runtime<Ui>, after: &str) {
+        assert_eq!(focused(rt).as_deref(), Some("body"), "after {after}");
+        let before = done(&rt.state);
+        for again in [rune::Key::Enter, space()] {
+            press(rt, again.clone());
+            assert_eq!(done(&rt.state), before, "{again:?} pressed something after {after}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_goes_away_leaves_the_focus_in_the_page() {
+        // Every control of every screen, without pressing any: Home with nothing takes its place.
+        let (mut seen, mut gone) = (HashSet::new(), 0);
+        for &(name, scene) in SCENES {
+            let mut rt = window(scene);
+            if rt.state.menu.is_some() || rt.state.question.is_some() || rt.state.asks_to_clear() {
+                continue; // these give it back to what opened them
+            }
+            for key in tab_stops(&mut rt) {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut rt = window(scene);
+                rt.update(|_, tx| tx.focus(key.clone(), true));
+                later(&mut rt);
+                assert_eq!(focused(&rt).as_deref(), Some(key.as_str()), "{name}");
+                change(&mut rt, |s| {
+                    *s = Ui::new(None);
+                    scene_empty(s);
+                });
+                if !rt.elements().iter().any(|e| e.key.as_deref() == Some(key.as_str())) {
+                    gone += 1;
+                    let to = if key == "search-input" { "nav-search" } else { "body" };
+                    assert_eq!(focused(&rt).as_deref(), Some(to), "{key} of {name}");
+                }
+            }
+        }
+        assert!(gone > 50, "only {gone} went away of {seen:?}");
+    }
+
+    #[test]
+    fn a_task_ticked_on_a_cover_does_not_tick_the_next() {
+        let tasks = |rt: &rune::Runtime<Ui>| rt.elements().into_iter().filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with("due-")) && e.role == "checkbox").collect::<Vec<_>>();
+        for key in [Some(rune::Key::Enter), Some(space()), None] {
+            let mut rt = window(scene_notebook);
+            let before = tasks(&rt);
+            assert!(before.len() > 1);
+            match &key {
+                Some(key) => {
+                    tab_to(&mut rt, before[0].key.as_deref().unwrap());
+                    press(&mut rt, key.clone());
+                }
+                None => {
+                    let [x, y, w, h] = before[0].target;
+                    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                    later(&mut rt);
+                }
+            }
+            assert_eq!(tasks(&rt).len(), before.len() - 1);
+            nothing_else_is_pressed(&mut rt, &format!("a task with {key:?}"));
+        }
+    }
+
+    #[test]
+    fn canceling_a_summary_or_its_end_ticks_no_task() {
+        for key in [rune::Key::Enter, space()] {
+            for ends in [false, true] {
+                let mut rt = window(|s| {
+                    scene_summary_writing(s);
+                    s.summary_draft = "- [ ] One\n- [ ] Two\n".into();
+                });
+                tab_to(&mut rt, "cancel-summary");
+                if ends {
+                    change(&mut rt, |s| {
+                        let file = s.summarizing.take().unwrap();
+                        let i = s.index_of(&file).unwrap();
+                        s.meetings[i].summary = s.summary_draft.clone();
+                    });
+                } else {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.summary_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                    change(&mut rt, |s| s.summarizing = None); // the command stopped
+                }
+                nothing_else_is_pressed(&mut rt, "the end of the summary");
+            }
+        }
+    }
+
+    #[test]
+    fn asking_for_a_review_or_canceling_it_starts_no_summary() {
+        // Nobody listens there, and it is this computer: nothing asks before sending.
+        fn class(s: &mut Ui) {
+            scene_class(s);
+            let i = s.selected.unwrap();
+            s.meetings[i].summary.clear();
+            s.meetings[i].review.clear();
+            s.config.llm_url = "http://127.0.0.1:9/v1".into();
+        }
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(class);
+            assert!(rt.state.accepted());
+            tab_to(&mut rt, "generate-review");
+            let file = rt.state.current().unwrap().file.clone();
+            // As when it starts with the Summary view on screen.
+            change(&mut rt, |s| s.reviewing = Some(file.clone()));
+            nothing_else_is_pressed(&mut rt, "Generate review");
+            for ends in [false, true] {
+                let mut rt = window(class);
+                change(&mut rt, |s| s.reviewing = Some(file.clone()));
+                tab_to(&mut rt, "cancel-review");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.review_job.canceled());
+                    nothing_else_is_pressed(&mut rt, "Cancel");
+                }
+                change(&mut rt, |s| s.reviewing = None);
+                nothing_else_is_pressed(&mut rt, "the end of the review");
+            }
+        }
+    }
+
+    #[test]
+    fn escape_on_a_result_goes_back_to_search_and_presses_no_notice() {
+        for scene in [scene_kept as fn(&mut Ui), scene_kept_no_folder] {
+            let mut rt = window(scene_search);
+            let mut notices = Ui::new(None);
+            scene(&mut notices);
+            change(&mut rt, |s| (s.kept, s.updates.state, s.updates.target) = (notices.kept, notices.updates.state, notices.updates.target));
+            tab_to(&mut rt, "hit-0");
+            let before = done(&rt.state);
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.search.is_none());
+            assert_eq!(focused(&rt).as_deref(), Some("nav-search"));
+            for again in [space(), rune::Key::Enter] {
+                press(&mut rt, again);
+            }
+            assert_eq!(done(&rt.state), before, "only the search opens again");
+        }
+    }
+
+    #[test]
+    fn a_dismissed_update_starts_nothing() {
+        for key in [rune::Key::Enter, space()] {
+            for failed in [false, true] {
+                let mut rt = window(|s| {
+                    scene_notebooks(s);
+                    s.updates.state.available = Some("99.0.0".into());
+                    s.updates.state.dismissed = None;
+                    s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
+                });
+                if failed {
+                    change(&mut rt, |s| s.updates.phase = Upgrade::Failed(Version(99, 0, 0), "No.".into()));
+                }
+                tab_to(&mut rt, if failed { "update-dismiss" } else { "update-later" });
+                press(&mut rt, key.clone());
+                assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("update-notice")));
+                nothing_else_is_pressed(&mut rt, "Later");
+            }
+        }
+    }
+
+    #[test]
+    fn the_speech_download_does_not_start_the_other_one() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_setup);
+            let mut download = None;
+            change(&mut rt, |s| download = s.download.take());
+            tab_to(&mut rt, "setup-speech");
+            press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
+            change(&mut rt, |s| s.download = download);
+            nothing_else_is_pressed(&mut rt, "Download");
+            for ends in [false, true] {
+                let mut rt = window(scene_setup);
+                tab_to(&mut rt, "cancel-download");
+                if !ends {
+                    press(&mut rt, key.clone());
+                    assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+                }
+                change(&mut rt, |s| s.download = None);
+                nothing_else_is_pressed(&mut rt, "the end of the download");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_one_stop_and_the_arrows_move_inside() {
+        for (scene, row) in [(scene_demo as fn(&mut Ui), "meeting-"), (scene_search, "hit-")] {
+            let mut rt = window(scene);
+            let stops: Vec<_> = tab_stops(&mut rt).into_iter().filter(|k| k.starts_with(row)).collect();
+            assert_eq!(stops, [format!("{row}0")]);
+            tab_to(&mut rt, &stops[0]);
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt), Some(format!("{row}1")));
+        }
+    }
+
+    #[test]
+    fn clear_opens_on_keep_and_keep_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_ask);
+            tab_to(&mut rt, "ask-clear");
+            press(&mut rt, key.clone());
+            assert_eq!(focused(&rt).as_deref(), Some("clear-no"));
+            press(&mut rt, key.clone());
+            assert!(!rt.state.asks_to_clear() && !rt.state.current().unwrap().questions.is_empty());
+            assert_eq!(focused(&rt).as_deref(), Some("ask-clear"));
+        }
     }
 
     #[test]
@@ -7045,6 +7507,42 @@ mod tests {
         assert!(ui.unseen.contains(&back.file) && ui.status.as_ref().unwrap().0.contains("(recovered)"));
         assert!(!opened_again(&dir, &[&copy]).kept.iter().any(|k| k.file == copy));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_typed_after_adding_the_copies_presses_nothing() {
+        for (tag, key) in [("kept-enter", rune::Key::Enter), ("kept-space", space())] {
+            let (dir, moved, copy) = closed_without_the_folder(tag);
+            // Without the folder the notice stays, and the keyboard with it.
+            let mut rt = window(scene_home);
+            rt.state = opened_again(&dir, &[&copy]);
+            later(&mut rt);
+            tab_to(&mut rt, "kept-add");
+            press(&mut rt, key.clone());
+            assert!(rt.state.kept_problem.is_some());
+            assert_eq!(focused(&rt).as_deref(), Some("kept-add"));
+
+            std::fs::rename(&moved, &dir).unwrap();
+            let mut rt = window(scene_home);
+            rt.state = opened_again(&dir, &[&copy]);
+            later(&mut rt);
+            tab_to(&mut rt, "kept-add");
+            let (subject, open, view) = (rt.state.subject.text.clone(), rt.state.current().unwrap().file.clone(), rt.state.view);
+            press(&mut rt, key.clone());
+            assert!(rt.state.kept.is_empty() && rt.state.meetings.len() == 2, "{key:?} presses it");
+            assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("kept-notice")));
+            let at = focused(&rt);
+            write(&mut rt, "xy");
+            for again in [rune::Key::Enter, space()] {
+                press(&mut rt, again);
+            }
+            assert_eq!(rt.state.subject.text, subject, "the focus went to {at:?}");
+            assert!(rt.state.current().is_some_and(|m| m.file == open) && rt.state.view == view, "a second key pressed {at:?}");
+            assert_eq!(rt.state.meetings.len(), 2, "a second key pressed {at:?}");
+            assert!(rt.state.menu.is_none() && rt.state.notebook_input.is_none());
+            assert_eq!(at.as_deref(), Some("body"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
