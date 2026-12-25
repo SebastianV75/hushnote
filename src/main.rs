@@ -14,7 +14,6 @@ mod inhibit;
 mod llm;
 mod models;
 mod ollama;
-#[cfg_attr(not(test), allow(dead_code))] // until the summaries use it
 mod run;
 mod search;
 mod segmenter;
