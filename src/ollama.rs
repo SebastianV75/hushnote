@@ -19,9 +19,24 @@ pub enum State {
     Ready,
 }
 
+/// What [`look`] learned from the server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Look {
+    /// The server answered (or couldn't be reached): its state, and whether the model runs on
+    /// another server.
+    Known(State, bool),
+    /// The server accepted the connection but didn't answer in time (likely busy).
+    TimedOut,
+}
+
 /// `http://localhost:11434/v1` → `http://localhost:11434`.
-fn base(llm_url: &str) -> String {
+pub(crate) fn base(llm_url: &str) -> String {
     llm_url.trim_end_matches('/').trim_end_matches("/v1").to_string()
+}
+
+/// Whether `e` is a timeout after connecting (the server is slow or busy, not unreachable).
+pub(crate) fn is_busy_timeout(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Timeout(t) if !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect))
 }
 
 /// `qwen3` means `qwen3:latest`. Capitals don't count, for Ollama either.
@@ -32,18 +47,28 @@ fn same_model(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 pub fn check(llm_url: &str, model: &str) -> State {
-    look(llm_url, model).0
+    match look(llm_url, model) {
+        Look::Known(state, _) => state,
+        Look::TimedOut => State::NotRunning,
+    }
 }
 
 /// Whether the server is up and has the model, and whether the model runs on another server.
-/// A server that doesn't say that in time counts as not running.
-pub fn look(llm_url: &str, model: &str) -> (State, bool) {
+/// A timeout after connecting is returned as [`Look::TimedOut`] so a busy refresh doesn't flip
+/// a ready state back to "Needs Ollama".
+pub fn look(llm_url: &str, model: &str) -> Look {
+    look_within(llm_url, model, Duration::from_secs(3), Duration::from_secs(10))
+}
+
+fn look_within(llm_url: &str, model: &str, tags_limit: Duration, show_limit: Duration) -> Look {
     let url = format!("{}/api/tags", base(llm_url));
-    let Ok(response) = agent(&url, Duration::from_secs(3)).get(&url).call() else {
-        return (State::NotRunning, false);
+    let response = match agent(&url, tags_limit).get(&url).call() {
+        Ok(response) => response,
+        Err(e) if is_busy_timeout(&e) => return Look::TimedOut,
+        Err(_) => return Look::Known(State::NotRunning, false),
     };
     if !response.status().is_success() {
-        return (State::NotRunning, false);
+        return Look::Known(State::NotRunning, false);
     }
     let state = match response.into_body().read_json::<serde_json::Value>() {
         Ok(json) => {
@@ -52,15 +77,17 @@ pub fn look(llm_url: &str, model: &str) -> (State, bool) {
             });
             if has { State::Ready } else { State::Missing }
         }
+        Err(e) if is_busy_timeout(&e) => return Look::TimedOut,
         // Something answers, but not Ollama (llama-server, LM Studio): trust the config.
         Err(_) => State::Ready,
     };
     if destination::named_as_cloud(model) {
-        return (state, true);
+        return Look::Known(state, true);
     }
-    match runs_elsewhere(&agent(&url, Duration::from_secs(10)), llm_url, model) {
-        Ok(elsewhere) => (state, elsewhere),
-        Err(_) => (State::NotRunning, false),
+    match runs_elsewhere(&agent(&url, show_limit), llm_url, model) {
+        Ok(elsewhere) => Look::Known(state, elsewhere),
+        Err(Unsure::NoAnswer(e)) if is_busy_timeout(&e) => Look::TimedOut,
+        Err(_) => Look::Known(State::NotRunning, false),
     }
 }
 
@@ -186,8 +213,46 @@ mod tests {
             ("200 OK\r\nConnection: close\r\n\r\n{\"details\":{", State::NotRunning, false),
             ("200 OK\r\nContent-Length: 90\r\nConnection: close\r\n\r\n{\"details\":{", State::NotRunning, false),
         ] {
-            assert_eq!(look(&fake(show), "My-Notes"), (state, elsewhere), "{show}");
+            assert_eq!(look(&fake(show), "My-Notes"), Look::Known(state, elsewhere), "{show}");
         }
+    }
+
+    #[test]
+    fn a_slow_server_times_out_distinctly_from_not_running() {
+        // Hold `/api/tags` open without answering until dropped.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_tags = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((_socket, _)) = listener.accept() else { return };
+            let _ = done_rx.recv();
+        });
+        assert_eq!(look_within(&slow_tags, "my-notes", Duration::from_millis(150), Duration::from_millis(150)), Look::TimedOut);
+        drop(done_tx);
+
+        // Answer `/api/tags`, then hold `/api/show` open until dropped.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_show = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut tags, _)) = listener.accept() else { return };
+            let mut request = BufReader::new(tags.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            let _ = std::io::Write::write_all(&mut tags, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"models\":[{\"name\":\"my-notes:latest\"}]}");
+            let Ok((_show, _)) = listener.accept() else { return };
+            let _ = done_rx.recv();
+        });
+        assert_eq!(look_within(&slow_show, "my-notes", Duration::from_secs(2), Duration::from_millis(150)), Look::TimedOut);
+        drop(done_tx);
+
+        // Connection refused is NotRunning, never TimedOut.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = format!("http://{}/v1", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(look_within(&refused, "my-notes", Duration::from_secs(2), Duration::from_secs(2)), Look::Known(State::NotRunning, false));
     }
 
     /// Against a server speaking Ollama's API (`HUSHNOTE_OLLAMA`, e.g. http://127.0.0.1:11434/v1):
