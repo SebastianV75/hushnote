@@ -46,14 +46,20 @@ EOF
       ;;
     test)
       cat <<'EOF'
-Usage: scripts/verify.sh test [FILTER...]
-Touches src/main.rs, then runs cargo test --locked. FILTER... go to cargo as they are.
+Usage: scripts/verify.sh test [CARGO_OPTIONS...] [FILTER...] [-- TEST_ARGS...]
+Touches src/main.rs, then runs cargo test --locked.
+Pass one or more FILTER names separated by spaces to run tests matching any of them.
+Cargo options before -- (such as --test install) go to cargo; FILTER names and anything
+after -- (such as --ignored) go to the test binary.
 The touch makes this checkout's sources newer than a build another copy left in a shared
 CARGO_TARGET_DIR, so cargo rebuilds and runs this copy's tests.
 
 Examples:
   scripts/verify.sh test
   scripts/verify.sh test update
+  scripts/verify.sh test ctrl_r recording_started
+  scripts/verify.sh test ctrl_r recording_started -- --ignored
+  scripts/verify.sh test --test install
   scripts/verify.sh test -- --ignored
 EOF
       ;;
@@ -134,10 +140,50 @@ die() {
 }
 
 cmd_test() {
+  local cargo_args=() filters=() test_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --)
+        shift
+        test_args=("$@")
+        break
+        ;;
+      # Cargo options that take a separate value argument.
+      -p|--package|--bin|--example|--test|--bench|--target)
+        cargo_args+=("$1")
+        shift
+        if [[ $# -gt 0 && $1 != -- && $1 != -* ]]; then
+          cargo_args+=("$1")
+          shift
+        fi
+        ;;
+      --message-format|--color|--config|-Z|--exclude|-F|--features|-j|--jobs|--profile|--target-dir|-m|--manifest-path)
+        cargo_args+=("$1")
+        shift
+        if [[ $# -gt 0 && $1 != -- ]]; then
+          cargo_args+=("$1")
+          shift
+        fi
+        ;;
+      -*)
+        cargo_args+=("$1")
+        shift
+        ;;
+      *)
+        filters+=("$1")
+        shift
+        ;;
+    esac
+  done
+
   cd "$ROOT"
   # In a shared target folder, another checkout's newer build would pass for this one's.
   touch "$ROOT/src/main.rs"
-  cargo test --locked "$@"
+  if [[ ${#filters[@]} -gt 0 || ${#test_args[@]} -gt 0 ]]; then
+    cargo test --locked "${cargo_args[@]}" -- "${filters[@]}" "${test_args[@]}"
+  else
+    cargo test --locked "${cargo_args[@]}"
+  fi
 }
 
 cmd_doctor() {
