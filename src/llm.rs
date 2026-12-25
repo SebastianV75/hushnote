@@ -1268,7 +1268,7 @@ pub mod tests {
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
                 got(n + 1);
-                socket.write_all(response.as_bytes()).unwrap();
+                std::io::Write::write_all(&mut socket, response.as_bytes()).unwrap();
             }
         });
         url

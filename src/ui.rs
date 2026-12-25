@@ -4677,7 +4677,7 @@ mod tests {
         stopping("canceling_leaves_the_session_as_it_was", |dir| {
             std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
             let (mut ui, notes) = long_session("canceling");
-            ui.config = Config::load().unwrap();
+            ui.config = Config::load().0;
             ui.config.notes_dir = notes.clone();
             ui.meetings[0].mode = Mode::Class;
             ui.save(0);
