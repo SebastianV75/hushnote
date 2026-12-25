@@ -204,6 +204,44 @@ mod tests {
         assert!(error.contains("Nothing was sent") && error.contains("gpu-box.invalid") && error.contains("Ollama's servers"), "{error}");
     }
 
+    /// The permissions are read again before each request, and one for the computer alone is not one
+    /// for Ollama's servers there either. As a child: the settings file and the proxy are of the
+    /// whole process.
+    #[test]
+    fn taking_out_the_permission_for_both_leaves_only_the_computer() {
+        const DIR: &str = "HUSHNOTE_TEST_BOTH_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("hushnote-test-both-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // Everything for the other computer would get here.
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            proxy.set_nonblocking(true).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["destination::tests::taking_out_the_permission_for_both_leaves_only_the_computer", "--exact"])
+                .env(DIR, &dir)
+                .env("HUSHNOTE_TEST_CONFIG", dir.join("config.json"))
+                .env("ALL_PROXY", format!("http://{}", proxy.local_addr().unwrap()))
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .status()
+                .unwrap();
+            assert!(proxy.accept().is_err(), "something was sent");
+            assert!(status.success());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let write = |accepted: &[&str]| {
+            let file = serde_json::json!({ "llm_url": "http://gpu-box.invalid/v1", "llm_model": "gpt-oss:120b-cloud", "accepted_destinations": accepted });
+            std::fs::write(dir.join("config.json"), file.to_string()).unwrap();
+        };
+        write(&["host:gpu-box.invalid", "ollama-cloud:gpu-box.invalid"]);
+        let config = Config::load().0;
+        assert!(Destination::of(Summaries::Local, &config).accepted(&config.accepted_destinations));
+        write(&["host:gpu-box.invalid"]);
+        let error = Llm::from_config(&config).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Stopped.") && error.contains("Ollama's servers"), "{error}");
+    }
+
     /// Answers every request like Ollama with one cloud model, and gives the first line of each.
     fn fake_ollama() -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
