@@ -2289,6 +2289,7 @@ fn on_key(s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, rune::Key::Escape) && s.search.is_some() {
         s.close_search();
+        tx.focus("nav-search", true);
         return true;
     }
     false
@@ -2308,6 +2309,20 @@ fn on_quit(s: &mut Ui, _: &mut Tx) {
 }
 
 // ---- View: frame and sidebar ----------------------------------------------------------------
+
+/// What every control of the window uses instead of `on_press`.
+trait Pressable {
+    /// `on` runs when it is pressed. If the control goes away with the focus, by itself or because
+    /// it was pressed, the page takes the focus. Rune would hand it to the next control, and a
+    /// second Enter would press what nobody chose.
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El;
+}
+
+impl Pressable for El {
+    fn pressable(self, on: impl Fn(&mut Ui) + 'static) -> El {
+        self.on_press(on).focus_return("body")
+    }
+}
 
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let narrow = cx.layout_with("panel", |r| r[2] < DATE_MIN_PANEL).unwrap_or(false);
@@ -2339,7 +2354,7 @@ fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl
         .hover(P::raised())
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(icon(glyph, 17.0).color(P::secondary()))
         .child(text(label.to_string()).font(sans(14.5, 400.0)).color(P::text()))
 }
@@ -2425,6 +2440,7 @@ fn sidebar(s: &Ui) -> El {
                 .child(icon(&BOOK, 17.0).color(P::secondary()))
                 .child(
                     text_input(edit, sans(14.5, 400.0))
+                        .focus_return("body")
                         .key("notebook-input")
                         .grow(1.0)
                         .min_w(0.0)
@@ -2547,7 +2563,7 @@ fn result_row(m: &Meeting, hit: &search::Hit, n: usize, highlighted: bool) -> El
         .role("button")
         .label(format!("{}, {}. {fragment}", m.title, short_date(&m.date)))
         .focus_selected(highlighted)
-        .on_press(move |s: &mut Ui| s.open_result(n))
+        .pressable(move |s: &mut Ui| s.open_result(n))
         .child(
             row()
                 .w_full()
@@ -2572,7 +2588,7 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .hover(P::raised())
         .role("button")
         .label(format!("{} {}", if open { "Collapse" } else { "Expand" }, g.title))
-        .on_press(move |s: &mut Ui| {
+        .pressable(move |s: &mut Ui| {
             if !s.closed.remove(&key) {
                 s.closed.insert(key.clone());
             }
@@ -2594,7 +2610,7 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
         .role("button")
         .label(format!("{} ({count})", g.title))
         .focus_selected(on_cover)
-        .on_press(move |s: &mut Ui| s.open_notebook(&open_key))
+        .pressable(move |s: &mut Ui| s.open_notebook(&open_key))
         .child(text(g.title.clone()).font(sans(13.5, 550.0)).color(P::text()).truncate().min_w(0.0).shrink())
         .child(text(format!("({count})")).font(sans(12.5, 400.0)).color(P::dim()));
     let mut r = row().key(format!("group-row-{}", g.key)).w_full().gap(0.0).center_y().child(chevron).child(name);
@@ -2609,7 +2625,7 @@ fn group_header(s: &Ui, g: &store::Group, count: usize, open: bool) -> El {
             .role("button")
             .label(format!("New class in {}", g.title))
             .help("New class in this notebook")
-            .on_press(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
+            .pressable(move |s: &mut Ui| s.new_session(Mode::Class, subject.clone()))
             .child(icon(&PLUS, 15.0).color(P::dim()));
         if !matches!(s.rec, Rec::Idle) {
             plus = plus.disabled(true).opacity(0.45);
@@ -2646,7 +2662,7 @@ fn session_row(s: &Ui, i: usize) -> El {
         .role("button")
         .label(m.title.clone())
         .focus_selected(selected)
-        .on_press(move |s: &mut Ui| s.select(i))
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(
             text(m.title.clone())
                 .font(sans(14.5, if selected { 500.0 } else { 400.0 }))
@@ -2695,8 +2711,7 @@ fn main_panel(s: &Ui, narrow: bool) -> El {
         .border(1.0, P::line())
         .radius(12.0)
         .child(header(s, &title, narrow))
-        // Takes the focus when what had it goes away with its view (a folder that was opened), so
-        // that it doesn't land on the sidebar. Tab goes on from here.
+        // Takes the focus when what had it goes away ([`Pressable`]). Tab goes on from here.
         .child(col().key("body").w_full().grow(1.0).min_h(0.0).focusable(true).tab_index(-1).no_focus_ring().child(body))
         .child(footer)
         .wrap_in_margin()
@@ -2760,6 +2775,7 @@ fn header(s: &Ui, title: &str, narrow: bool) -> El {
 fn subject_input(s: &Ui) -> El {
     row().key("subject-box").w(190.0).h(28.0).px(8.0).center_y().radius(6.0).fill(P::raised()).border(1.0, P::line()).child(
         text_input(&s.subject, sans(13.0, 400.0))
+            .focus_return("body")
             .key("subject-input")
             .single_line()
             .grow(1.0)
@@ -2791,7 +2807,7 @@ fn view_switch(s: &Ui) -> El {
             .radius(5.0)
             .fill(if on { P::raised() } else { P::clear() })
             .role("tab")
-            .on_press(move |s: &mut Ui| s.view = v)
+            .pressable(move |s: &mut Ui| s.view = v)
     };
     let mut r = row().gap(2.0).child(item("view-transcript", "Transcript", View::Transcript)).child(item("view-summary", "Summary", View::Summary));
     if s.current().is_some_and(|m| !m.review.is_empty()) || s.reviewing.is_some() && s.view == View::Review {
@@ -2806,7 +2822,7 @@ fn view_switch(s: &Ui) -> El {
 /// A scrolling area whose content sits in a centred column at most 720 points wide.
 fn column(key: &str, content: El, follow_end: bool) -> El {
     // A Tab stop, to scroll what is read with the arrows, Space and Page Down.
-    column_of(key, content, follow_end, COLUMN).focusable(true)
+    column_of(key, content, follow_end, COLUMN).focusable(true).focus_return("body")
 }
 
 /// [`column`] with its own maximum width (Home and the notebook covers are wider, for the grids).
@@ -2892,7 +2908,7 @@ fn chip_button(key: &str, label: String, chevron: bool, on: impl Fn(&mut Ui) + '
         .hover(P::line())
         .role("button")
         .label(label.clone())
-        .on_press(on)
+        .pressable(on)
         .child(text(label).font(sans(14.0, 400.0)).color(P::secondary()));
     if chevron {
         r = r.child(icon(&CHEVRON, 14.0).color(P::dim()));
@@ -2912,13 +2928,14 @@ fn action_button(key: &str, label: &str, mark: El, on: impl Fn(&mut Ui) + 'stati
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(mark)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
 fn composer(s: &Ui, m: &Meeting) -> El {
     let field = text_input(&s.notes, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("notes-input")
         .w_full()
         .color(P::text())
@@ -3056,7 +3073,7 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
         .role("checkbox")
         .checked(done)
         .label(label.to_string())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(text(label.to_string()).font(sans(15.0, 400.0)).color(if done { P::secondary() } else { P::text() }).wrap().grow(1.0).min_w(0.0));
     if let Some(d) = due {
@@ -3258,6 +3275,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     let thing = if m.mode == Mode::Class { "class" } else { "meeting" };
     let busy = s.asking.is_some();
     let field = text_input(&s.ask_input, sans(15.0, 400.0).lh(24.0))
+        .focus_return("body")
         .key("ask-input")
         .w_full()
         .color(P::text())
@@ -3345,7 +3363,7 @@ fn flashcard(card: &Card, at: usize, len: usize, revealed: bool, source: Option<
         .border(1.0, P::line())
         .role("button")
         .label(if revealed { "Hide the answer" } else { "Show the answer" })
-        .on_press(|s: &mut Ui| s.revealed = !s.revealed);
+        .pressable(|s: &mut Ui| s.revealed = !s.revealed);
     if let Some(from) = source {
         face = face.child(text(from.to_string()).font(sans(13.0, 500.0)).color(P::secondary()).truncate().min_w(0.0));
     }
@@ -3497,7 +3515,7 @@ fn folder_card(s: &Ui, g: &store::Group) -> El {
         .hover_group()
         .role("button")
         .label(format!("{}, {}", g.title, summary))
-        .on_press(move |s: &mut Ui| s.open_notebook(&key))
+        .pressable(move |s: &mut Ui| s.open_notebook(&key))
         .child(el().absolute(0.0, 0.0).size(92.0, 34.0).radius(11.0).fill(back))
         .child(el().absolute(0.0, 16.0).size(w, h - 16.0).radius(13.0).fill(back));
     // (x, y, width, tilt in radians) of the newest sheet and of the two behind it.
@@ -3564,7 +3582,7 @@ fn session_sheet(s: &Ui, i: usize) -> El {
         .clip_rounded(8.0)
         .role("button")
         .label(m.title.clone())
-        .on_press(move |s: &mut Ui| s.select(i))
+        .pressable(move |s: &mut Ui| s.select(i))
         .child(text(short_date(&m.date)).font(mono(11.0)).color(look.faint))
         .child(sheet_text(m, &look, true, 5))
         .child(el().grow(1.0))
@@ -3585,7 +3603,7 @@ fn plain_button(key: &str, label: &str, on: impl Fn(&mut Ui) + 'static) -> El {
         .hover(hex("#323236"))
         .role("button")
         .label(label.to_string())
-        .on_press(on)
+        .pressable(on)
         .child(text(label.to_string()).font(sans(14.0, 550.0)).color(P::text()))
 }
 
@@ -3680,7 +3698,7 @@ fn cover_task_row(t: &store::OpenTask, source: &str) -> El {
         .role("checkbox")
         .checked(false)
         .label(t.text.clone())
-        .on_press(move |s: &mut Ui| s.toggle_task(i, line))
+        .pressable(move |s: &mut Ui| s.toggle_task(i, line))
         .child(boxed)
         .child(
             row()
@@ -3799,14 +3817,6 @@ fn kept_notice(s: &Ui) -> Option<El> {
         [] => return None,
     };
     let detail = |key: &str, t: String, color: Color| text(t).key(key.to_string()).font(sans(12.5, 400.0)).color(color).wrap();
-    let add = plain_button("kept-add", "Add to notes", |_: &mut Ui| {}).on_press_tx(|s: &mut Ui, tx: &mut Tx| {
-        s.add_kept();
-        // The notice goes away with its buttons. The next control would be a session, which a
-        // second key opens.
-        if s.kept.is_empty() {
-            tx.focus("body", false);
-        }
-    });
     let title = if n == 1 { "1 session was kept apart".to_string() } else { format!("{n} sessions were kept apart") };
     Some(
         col()
@@ -3831,8 +3841,8 @@ fn kept_notice(s: &Ui) -> Option<El> {
                 row()
                     .gap(6.0)
                     .center_y()
-                    .child(add)
-                    .child(plain_button("kept-folder", "Open folder", |s: &mut Ui| s.open_file(&crate::config::unsaved_dir())).help(tilde(&crate::config::unsaved_dir()))),
+                    .child(plain_button("kept-add", "Add to notes", |s: &mut Ui| s.add_kept()))
+                    .child(chip_button("kept-folder", "Open folder".into(), false, |s: &mut Ui| s.open_file(&crate::config::unsaved_dir())).help(tilde(&crate::config::unsaved_dir()))),
             ),
     )
 }
