@@ -481,6 +481,25 @@ PY
   grep -qF -- "Ask about the invoice today" "$moved" || die "the moved session lost the first edit"
   ! grep -qF -- " later" "$moved" || die "the notes folder was renamed after the second edit"
   printf 'ok: renamed the notes folder between two edits\n'
+
+  # Opened again, the second edit is in a copy and the sidebar says so. With the folder missing it
+  # stays there; with the folder back it becomes a session next to the old one.
+  local copy="$PERSON/.local/share/hushnote/unsaved/2026-01-15 0900 Budget call.md"
+  grep -qF -- "invoice today later" "$copy" || die "the second edit is not in $copy"
+  drive kept-no-folder 2 '[{"t":0.5,"type":"click","key":"kept-add"}]'
+  shows kept-no-folder kept-problem "There is no folder at"
+  [[ -f "$copy" && ! -e "$PERSON/notes" ]] || die "adding without the notes folder removed the copy or created another folder"
+  mv -- "$EVIDENCE/app/notes-moved" "$PERSON/notes"
+  cp -- "$SESSION" "$EVIDENCE/app/before-adding.md"
+  drive kept 2
+  shows kept kept-detail "Budget call"
+  # What is typed after the notice goes must not land in a field.
+  drive kept-added 3 '[{"t":0.5,"type":"click","key":"kept-add"},{"t":1,"type":"type","text":"xy"},{"t":1.3,"type":"key","name":"Enter"}]'
+  ! grep -q '"kept-notice"\|"xy"' "$EVIDENCE/app/kept-added.json" || die "the notice stayed, or the text went to a field"
+  cmp -s -- "$SESSION" "$EVIDENCE/app/before-adding.md" || die "adding the copy changed the session that was there"
+  [[ ! -e "$copy" ]] || die "the copy is still in unsaved/"
+  grep -qF -- "invoice today later" "$PERSON/notes/"*"(recovered).md" || die "the copy is not in the notes folder"
+  printf 'ok: the copy kept without the notes folder went back to it as another session\n'
   fresh_home
 
   # Answering the question that waits on the Summary view leaves no field focused: what is typed
