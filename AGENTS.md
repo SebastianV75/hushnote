@@ -11,7 +11,7 @@ Guide for coding agents working on Hushnote, a Linux desktop app that records me
 - `scripts/verify.sh window`: builds it and checks a real window in a private headless sway.
 - `scripts/ci.sh`: tests plus the release build people install. Slow; only for changes to the build or the release.
 
-Don't run the app directly while you work: it opens the person's own notes and settings. Use `scripts/verify.sh run`.
+Don't run a debug build directly: it stops unless `HUSHNOTE_DEV_HOME` is the same path as `$HOME`. Use `scripts/verify.sh run`, which sets both to a throwaway home.
 
 ## Where things go
 

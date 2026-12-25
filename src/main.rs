@@ -27,6 +27,7 @@ mod vad;
 
 use config::Config;
 use session::Event;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -43,14 +44,37 @@ Usage:
 
 Settings: ~/.config/hushnote/config.json";
 
+/// Debug builds may open files only when `HUSHNOTE_DEV_HOME` is the same path as `HOME`.
+/// Release builds, the ones people install, ignore both.
+fn may_open_home(debug: bool, home: Option<&OsStr>, dev_home: Option<&OsStr>) -> bool {
+    if !debug {
+        return true;
+    }
+    match (home, dev_home) {
+        (Some(home), Some(dev_home)) if !home.is_empty() && home == dev_home => true,
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("transcribe") => transcribe(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{HELP}");
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
+        _ => {}
+    }
+    if !may_open_home(
+        cfg!(debug_assertions),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("HUSHNOTE_DEV_HOME").as_deref(),
+    ) {
+        eprintln!("This is a development build. Use scripts/verify.sh run.");
+        return ExitCode::from(2);
+    }
+    match args.first().map(String::as_str) {
+        Some("transcribe") => transcribe(&args[1..]),
         _ if args.iter().any(|a| a == "--capsule") => {
             ui::run_capsule(args.into_iter().filter(|a| a != "--capsule").collect());
             ExitCode::SUCCESS
@@ -108,4 +132,38 @@ fn transcribe(args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_build_without_the_variable_is_refused() {
+        assert!(!may_open_home(true, Some(OsStr::new("/tmp/throwaway")), None));
+    }
+
+    #[test]
+    fn a_debug_build_with_another_path_is_refused() {
+        assert!(!may_open_home(
+            true,
+            Some(OsStr::new("/tmp/throwaway")),
+            Some(OsStr::new("/tmp/other")),
+        ));
+    }
+
+    #[test]
+    fn a_debug_build_with_the_same_path_is_allowed() {
+        assert!(may_open_home(
+            true,
+            Some(OsStr::new("/tmp/throwaway")),
+            Some(OsStr::new("/tmp/throwaway")),
+        ));
+    }
+
+    #[test]
+    fn a_release_build_is_allowed_without_the_variable() {
+        assert!(may_open_home(false, Some(OsStr::new("/home/me")), None));
+        assert!(may_open_home(false, None, None));
+    }
 }

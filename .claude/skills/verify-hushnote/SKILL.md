@@ -51,8 +51,10 @@ it calls it on its own. Where `heavy` isn't installed, build one Hushnote at a t
 
 ## Safety
 
-- Never run the binary outside `scripts/verify.sh run` or `scripts/verify.sh window`. On its own it
-  reads and writes the person's notes, settings and models, and looks for updates on GitHub.
+- Never run the binary outside `scripts/verify.sh run` or `scripts/verify.sh window`. A debug
+  build stops unless `HUSHNOTE_DEV_HOME` is the same path as `$HOME`. Those commands set both
+  to the throwaway home. A release build still reads and writes the person's notes, settings
+  and models, and looks for updates on GitHub.
 - The throwaway home has one session, no update check and no summary server.
 - Everything goes to `~/.cache/agent-scratch/hushnote-verify-<task>/`, never `/tmp`. `<task>` is the
   name of the checkout's folder; set `VERIFY_TASK` to choose it.

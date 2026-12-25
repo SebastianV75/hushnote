@@ -67,6 +67,9 @@ captured separately, so the transcript says who spoke.
 **Your notes plus the transcript.** Write what matters to you while the meeting runs.
 Hushnote combines it with everything that was said and writes the summary around it.
 
+**Recording from the keyboard.** With the window in front, Ctrl+R starts recording and Ctrl+R stops it. It
+works while you type, and what you typed stays.
+
 **English and Spanish.** It starts in your system's language if it is one of these two, and in Spanish if
 not. To change it, click it in Home › **Set up** before the first download, or later under your notes
 with the recording stopped. Each language downloads its own model once.

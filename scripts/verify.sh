@@ -96,8 +96,8 @@ EOF
 Usage: scripts/verify.sh window
 Builds, then opens Hushnote in a throwaway home on a private headless sway and checks what a
 script cannot: the window, its focus, a second launch, another workspace, closing, and a
-recording started by a click. Needs sway. Prefers a DRM render node and the gles2 renderer;
-without one, tries software Vulkan (lavapipe). Never opens your notes or your desktop.
+recording started by a click and by Ctrl+R. Needs sway. Prefers a DRM render node and the
+gles2 renderer; without one, tries software Vulkan (lavapipe). Never opens your notes or your desktop.
 
 Examples:
   scripts/verify.sh window
@@ -296,8 +296,9 @@ SYSTEM=()
 
 # Runs the built binary as somebody else: none of the person's settings, notes or variables.
 hushnote() {
-  env -i "${SYSTEM[@]}" PATH=/usr/bin:/bin HOME="$PERSON" XDG_CONFIG_HOME="$PERSON/.config" \
-    XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
+  env -i "${SYSTEM[@]}" PATH=/usr/bin:/bin HOME="$PERSON" HUSHNOTE_DEV_HOME="$PERSON" \
+    XDG_CONFIG_HOME="$PERSON/.config" XDG_DATA_HOME="$PERSON/.local/share" \
+    XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
 # drive NAME SECONDS [SCRIPT] [--when-saved TEXT --then COMMAND] [ARGS...]
@@ -842,7 +843,7 @@ window_click_key() {
 
 # Runs the built binary on the private compositor, in the throwaway home.
 hushnote_window() {
-  env -i "${WINDOW_EXTRA[@]}" PATH="$WINDOW_PATH" HOME="$PERSON" \
+  env -i "${WINDOW_EXTRA[@]}" PATH="$WINDOW_PATH" HOME="$PERSON" HUSHNOTE_DEV_HOME="$PERSON" \
     XDG_CONFIG_HOME="$PERSON/.config" XDG_DATA_HOME="$PERSON/.local/share" \
     XDG_CACHE_HOME="$PERSON/.cache" XDG_RUNTIME_DIR="$WINDOW_RUNTIME" \
     WAYLAND_DISPLAY="$WINDOW_WAYLAND" SWAYSOCK="$WINDOW_SWAYSOCK" \
@@ -899,10 +900,24 @@ EOF
   export SWAYSOCK="$WINDOW_SWAYSOCK"
 }
 
+# Hold Ctrl+R in the focused window for SECONDS: the desktop repeats it after 0.6.
+window_hold_ctrl_r() {
+  WINDOW_KEYS=$((WINDOW_KEYS + 1))
+  printf 'ctrl+r %s\n' "$1" >&8
+  wait_until 10 window_keys_done || die "the keys were not sent, see $EVIDENCE/window/input.log"
+}
+
+window_keys_done() {
+  [[ $(grep -cx 'done' "$EVIDENCE/window/input.log") -eq "$WINDOW_KEYS" ]]
+}
+
 start_window_input() {
+  WINDOW_KEYS=0
+  mkfifo "$EVIDENCE/window/keys"
   env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$WINDOW_RUNTIME" WAYLAND_DISPLAY="$WINDOW_WAYLAND" \
-    python3 "$ROOT/scripts/window-input.py" >"$EVIDENCE/window/input.log" 2>&1 &
+    python3 "$ROOT/scripts/window-input.py" <"$EVIDENCE/window/keys" >"$EVIDENCE/window/input.log" 2>&1 &
   WINDOW_INPUT_PID=$!
+  exec 8>"$EVIDENCE/window/keys"
   wait_until 10 grep -qx ready "$EVIDENCE/window/input.log" ||
     die "virtual pointer and keyboard did not start, see $EVIDENCE/window/input.log"
   printf 'ok: virtual pointer and keyboard\n'
@@ -1010,6 +1025,62 @@ check_click_recording() {
   printf 'ok: a click on Stop ended the capture\n'
   wait_until 15 notes_grew || die "the recording left no session file"
   printf 'ok: the recording left a session file\n'
+  check_key_recording
+}
+
+note_files() {
+  find "$PERSON/notes" -name '*.md' | sort
+}
+
+# FILE : how long it says its recording is.
+recorded() {
+  sed -n 's/^duration: //p' "$1"
+}
+
+recorded_changed() {
+  [[ "$(recorded "$1")" != "$2" ]]
+}
+
+# Hold Ctrl+R to start, and again to stop. Held down, each one counts once.
+record_with_ctrl_r() {
+  local captures
+  : >"$CAPTURES"
+  # Until the last recording writes its last phrase, Ctrl+R does nothing.
+  for _ in 1 2 3; do
+    window_hold_ctrl_r 1.5
+    wait_until 8 capture_is_running && break
+  done
+  capture_is_running || die "Ctrl+R did not start a recording"
+  sleep 1
+  capture_is_running || die "the recording ended before the second Ctrl+R"
+  captures=$(wc -l <"$CAPTURES")
+  window_hold_ctrl_r 1.5
+  wait_until 20 capture_has_ended || die "Ctrl+R left the capture running"
+  sleep 1
+  capture_has_ended || die "holding Ctrl+R to stop started another recording"
+  [[ $(wc -l <"$CAPTURES") -eq "$captures" ]] || die "holding Ctrl+R started more than one recording"
+}
+
+# Ctrl+R in the window: a new session from Home, and then more of it from its transcript.
+check_key_recording() {
+  local before added length
+  before=$(note_files)
+  WINDOW_NOTES_BEFORE=$(wc -l <<<"$before")
+  window_click_key "$EVIDENCE/window/home.tree.json" nav-home
+  sleep 0.4
+  record_with_ctrl_r
+  wait_until 15 notes_grew || die "the recording made with Ctrl+R left no session file"
+  added=$(comm -13 <(printf '%s\n' "$before") <(note_files))
+  [[ $(wc -l <<<"$added") -eq 1 ]] || die "one recording made with Ctrl+R left more than one file"
+  length=$(recorded "$added")
+  [[ -n "$length" && "$length" != 00:00 ]] || die "the session file says that nothing was recorded"
+  printf 'ok: holding Ctrl+R on Home recorded one new session, and holding it again saved it (%s)\n' "$length"
+
+  before=$(note_files)
+  record_with_ctrl_r
+  wait_until 15 recorded_changed "$added" "$length" || die "going on with Ctrl+R did not change the session file"
+  [[ "$(note_files)" == "$before" ]] || die "going on with Ctrl+R added or removed a session file"
+  printf 'ok: Ctrl+R in its transcript went on with the same file (%s)\n' "$(recorded "$added")"
 }
 
 check_close() {
@@ -1039,6 +1110,7 @@ if [ "$1" = "--help" ]; then
   echo "--raw"
   exit 0
 fi
+echo "$$" >>"${0%/*}/captures"
 # Silence at 16 kHz, 16-bit, mono, until the capture is stopped.
 while true; do
   dd if=/dev/zero bs=3200 count=1 2>/dev/null
@@ -1046,6 +1118,7 @@ while true; do
 done
 EOF
   chmod +x "$fake"
+  CAPTURES="$EVIDENCE/window/bin/captures"
   WINDOW_PATH="$EVIDENCE/window/bin:/usr/bin:/bin"
 }
 
