@@ -90,6 +90,14 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   - **An OpenCode answer counts only if it is whole.** It prints the text of failed steps too, so
     the app keeps the steps that end in `stop`, joins the ones that ran out of room and went on,
     and drops the retried ones. Anything else is an error, and the summary there was stays.
+  - **Cancel and limits:** every command goes through `src/run.rs`, in its own process group and its
+    own private folder. Cancel, a limit or closing the app sends it and all its descendants SIGTERM,
+    and SIGKILL after 2 s (OpenCode's server runs in another session, so the group is not enough).
+    If Hushnote is killed the kernel ends the command. A service gets 10 minutes without a word, 2
+    when all it does is try again, and 30 in all; Claude is read as `stream-json`, because as text it
+    says nothing until the end. The local server gets 30 minutes of silence and no total: on a CPU a
+    long meeting takes what it takes. The summary is saved before its title is asked for, which has 2
+    minutes and fails without a word.
   Prompts are in English; the summary is written in the language picked in the composer, with
   four sections whose headings the app gives already translated (a 4B model left some in
   English): Key points, Decisions, Action items (`- [ ] Owner does the task · due`) and Open

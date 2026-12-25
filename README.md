@@ -148,6 +148,10 @@ your notes shows. Press it to see where the text goes with each option, and to c
 haven't allowed that place yet, the summary waits for your answer. If a conversation must stay in
 the room, check that it says **Summary · Local** before you press Stop.
 
+**Cancel**, next to "Writing the summary…", stops it and leaves the session as it was. It works the
+same for Review and Ask. What was already sent can't be taken back. If a service doesn't answer,
+Hushnote gives up by itself and says why.
+
 "Local" is only this computer: the address in `llm_url`, in `~/.config/hushnote/config.json`, is
 `localhost` (also written `localhost.`), `127.x.x.x`, `0.0.0.0`, `::1` or `::`. If you change it to
 another one, the app names that computer instead, and asks you before it sends anything there.

@@ -25,6 +25,9 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
   text. A key that isn't there stops the run with `no element with key`.
 - Keys are named `Enter`, `Escape`, `Up`, `Down`, `End`, `Tab`; add `"cmd":true` for Ctrl. Other
   steps: `paste`, `scroll`, `drag`, `double-click`.
+- In the tree, `focused` marks the control that has the keyboard focus, and `focusVisible` says if
+  it gets a focus ring. `scripts/verify.sh focus SCENE...` presses Tab through a scene and prints that
+  control at each stop. In `app_flow`, `focuses NAME KEY` checks it.
 - Edits are really saved, in `$E/home/notes/`. Read the file: the picture alone doesn't show that.
   `app` starts again from a fresh home.
 

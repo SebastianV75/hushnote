@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for a Claude that never answers, in the way that the name it is called with says.
+cat > /dev/null
+while :; do
+    case $(basename "$0") in
+    silent) sleep 60 ;;
+    retrying) echo '{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":100}' ;;
+    endless) echo '{"type":"stream_event"}' ;;
+    esac
+    sleep 0.05
+done
