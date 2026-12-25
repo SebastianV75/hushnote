@@ -47,7 +47,7 @@ cat > $E/twice.sh <<S
 $E/bin/hushnote & sleep 3
 $E/bin/hushnote; echo "second launch: exit \$?"    # at once, exit 0
 sleep 1                                            # the window is made again
-swaymsg -t get_tree | grep -c '"app_id": "[^"]'    # 1 window
+swaymsg -t get_tree | grep -c '"name": "Hushnote"'    # 1 window
 swaymsg exit
 S
 echo "exec sh $E/twice.sh > $E/twice.log 2>&1" > $E/sway.conf
