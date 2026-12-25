@@ -11,6 +11,7 @@ mod config;
 mod destination;
 mod export;
 mod inhibit;
+mod instance;
 mod llm;
 mod models;
 mod ollama;
@@ -53,10 +54,7 @@ fn main() -> ExitCode {
             ui::run_capsule(args.into_iter().filter(|a| a != "--capsule").collect());
             ExitCode::SUCCESS
         }
-        _ => {
-            ui::run(args);
-            ExitCode::SUCCESS
-        }
+        _ => ui::run(args),
     }
 }
 

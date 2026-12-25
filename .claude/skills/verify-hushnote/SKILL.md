@@ -36,6 +36,7 @@ less than 3 GB available; `verify.sh` does both on its own.
 | The window, search, notes, tasks, settings (`src/ui.rs`, `src/search.rs`, `src/store.rs`, `src/config.rs`) | `app`, and `scenes` for the screens it affects | [`features/window.md`](features/window.md) |
 | Recording, transcription, closing the app (`src/audio.rs`, `src/session.rs`, `src/vad.rs`, `src/shutdown.rs`) | `app`, and the tests | [`features/recording.md`](features/recording.md) |
 | Summaries, review, Ask (`src/llm.rs`, `src/ollama.rs`) | The tests, and `scenes summary review ask` | [`features/summaries.md`](features/summaries.md) |
+| Opening it again (`src/instance.rs`, `run` in `src/ui.rs`) | The tests, and by hand in a private compositor | [`features/window.md`](features/window.md) |
 | Updates, install (`src/update.rs`, `scripts/install.sh`) | The tests, and the `update*` scenes | [`features/updates.md`](features/updates.md) |
 
 ## Safety

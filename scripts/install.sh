@@ -148,6 +148,7 @@ Comment=Meeting notes, transcribed on your machine
 Exec=$bin_dir/hushnote
 Icon=hushnote
 Terminal=false
+StartupNotify=true
 Categories=Office;AudioVideo;
 Keywords=meeting;notes;transcribe;transcript;
 DESKTOP

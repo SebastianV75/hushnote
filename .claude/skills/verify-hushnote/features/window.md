@@ -33,6 +33,27 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
 `scenes` draws made-up data, in 1280x840 and in 860x560, the smallest window. Check that nothing is
 cut or on top of something else. A change you can see gets before and after pictures.
 
+## Opening it again
+
+A second launch with the same home and settings shows the open window and ends. Pictures and scripts
+skip that, so they work with Hushnote open and prove nothing about it. To see it, open it twice in a
+compositor without a screen, never on the person's desktop:
+
+```bash
+E=~/.cache/agent-scratch/hushnote-verify-${VERIFY_TASK:-$(basename "$PWD")}
+scripts/verify.sh scenes home          # builds, and leaves the binary in $E/bin
+mkdir -p -m700 $E/run $E/home/.config
+cat > $E/twice.sh <<S
+$E/bin/hushnote & sleep 3
+$E/bin/hushnote; echo "second launch: exit \$?"   # at once, exit 0
+swaymsg -t get_tree | grep -c '"app_id": "[^"]'    # 1 window
+swaymsg exit
+S
+env -i PATH=/usr/bin:/bin HOME=$E/home XDG_RUNTIME_DIR=$E/run WLR_BACKENDS=headless \
+  WLR_LIBINPUT_NO_DEVICES=1 sway -c <(echo "exec sh $E/twice.sh > $E/twice.log 2>&1")
+cat $E/twice.log
+```
+
 ## Not covered
 
 Scenes and scripts have no real window: moving it, the clipboard, the file manager and
