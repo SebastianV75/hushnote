@@ -3111,7 +3111,7 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
         .center()
         .children(done.then(|| icon(&CHECK, 13.0).color(hex("#FFFFFF"))));
     let mut r = row()
-        .key(format!("task-{line}"))
+        .key(format!("task-{line}-{label}"))
         .w_full()
         .gap(14.0)
         .center_y()
@@ -3744,7 +3744,7 @@ fn cover_task_row(t: &store::OpenTask, source: &str) -> El {
     let (i, line) = (t.session, t.line);
     let boxed = el().size(17.0, 17.0).radius(4.0).border(1.5, P::secondary());
     let mut r = row()
-        .key(format!("due-{i}-{line}"))
+        .key(format!("due-{i}-{line}-{}", t.text))
         .w_full()
         .gap(14.0)
         .center_y()
@@ -5593,6 +5593,110 @@ mod tests {
             assert_eq!(tasks(&rt).len(), before.len() - 1);
             nothing_else_is_pressed(&mut rt, &format!("a task with {key:?}"));
         }
+    }
+
+    /// Checkboxes whose key starts with `prefix`.
+    fn task_boxes<'a>(rt: &'a rune::Runtime<Ui>, prefix: &str) -> Vec<rune::ElementInfo> {
+        rt.elements().into_iter().filter(|e| e.role == "checkbox" && e.key.as_ref().is_some_and(|k| k.starts_with(prefix))).collect()
+    }
+
+    /// The same task lines, with other words, so a key that only has the line still matches.
+    fn rewrite_tasks(summary: &str) -> String {
+        summary
+            .lines()
+            .map(|l| match store::parse_task(l) {
+                Some((done, _, due)) => {
+                    let mark = if done { "- [x] " } else { "- [ ] " };
+                    match due {
+                        Some(d) => format!("{mark}A rewritten task · {d}"),
+                        None => format!("{mark}A rewritten task"),
+                    }
+                }
+                None => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_rewritten_task_under_the_focus_is_not_ticked() {
+        for key in [rune::Key::Enter, space()] {
+            // The summary: the same line now shows another task.
+            let mut rt = window(scene_demo);
+            let first = task_boxes(&rt, "task-")[0].key.clone().unwrap();
+            tab_to(&mut rt, &first);
+            change(&mut rt, |s| {
+                let i = s.selected.unwrap();
+                s.meetings[i].summary = rewrite_tasks(&s.meetings[i].summary);
+            });
+            nothing_else_is_pressed(&mut rt, &format!("a rewritten summary task with {key:?}"));
+
+            // The cover of a notebook.
+            let mut rt = window(scene_notebook);
+            let first = task_boxes(&rt, "due-")[0].key.clone().unwrap();
+            tab_to(&mut rt, &first);
+            change(&mut rt, |s| {
+                for m in &mut s.meetings {
+                    m.summary = rewrite_tasks(&m.summary);
+                }
+            });
+            nothing_else_is_pressed(&mut rt, &format!("a rewritten cover task with {key:?}"));
+        }
+    }
+
+    #[test]
+    fn ticking_a_task_in_the_summary_keeps_the_focus_on_it() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_demo);
+            let first = task_boxes(&rt, "task-")[0].key.clone().unwrap();
+            let i = rt.state.selected.unwrap();
+            let open = rt.state.meetings[i].summary.clone();
+            tab_to(&mut rt, &first);
+            press(&mut rt, key.clone());
+            assert_ne!(rt.state.meetings[i].summary, open, "{key:?} ticks it");
+            assert!(rt.state.meetings[i].summary.contains("- [x]"));
+            assert_eq!(focused(&rt).as_deref(), Some(first.as_str()), "{key:?} keeps the focus");
+            press(&mut rt, key.clone());
+            assert_eq!(rt.state.meetings[i].summary, open, "{key:?} unticks it");
+            assert_eq!(focused(&rt).as_deref(), Some(first.as_str()));
+        }
+    }
+
+    #[test]
+    fn two_tasks_with_the_same_text_are_ticked_apart() {
+        let mut rt = window(scene_demo);
+        change(&mut rt, |s| {
+            let i = s.selected.unwrap();
+            s.meetings[i].summary = "- [ ] Same task\n- [ ] Same task\n".into();
+        });
+        let tasks = task_boxes(&rt, "task-");
+        assert_eq!(tasks.len(), 2);
+        let (a, b) = (tasks[0].key.clone().unwrap(), tasks[1].key.clone().unwrap());
+        assert_ne!(a, b, "same text, different keys");
+        let i = rt.state.selected.unwrap();
+        tab_to(&mut rt, &a);
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.meetings[i].summary, "- [x] Same task\n- [ ] Same task");
+        tab_to(&mut rt, &b);
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.meetings[i].summary, "- [x] Same task\n- [x] Same task");
+    }
+
+    #[test]
+    fn a_control_that_becomes_disabled_with_the_focus_is_not_pressed() {
+        let mut rt = window(scene_demo);
+        tab_to(&mut rt, "nav-new");
+        let sessions = rt.state.meetings.len();
+        change(&mut rt, |s| {
+            let file = s.meetings[0].file.clone();
+            s.rec = Rec::Live { handle: None, t0: 0.0, offset_ms: 0, file };
+        });
+        for key in [rune::Key::Enter, space()] {
+            press(&mut rt, key);
+        }
+        assert_eq!(rt.state.meetings.len(), sessions, "Enter and Space start nothing");
+        press(&mut rt, rune::Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("new-mode"), "Tab goes on from there");
     }
 
     #[test]
