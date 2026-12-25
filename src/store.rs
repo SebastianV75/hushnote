@@ -2,9 +2,14 @@
 //! nvim…). HTML comments mark the sections so the file can be read back.
 
 use crate::audio::Speaker;
+use crate::config::unsaved_dir;
+use crate::export::write_atomic;
 use crate::llm::clock;
 use crate::session::Line;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 /// What the session is: a meeting (decisions, action items) or a class (concepts, tasks).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +86,8 @@ pub struct Meeting {
     /// The file as last read or written; empty before the first save. It tells whether the
     /// session or the file changed since, and carries what `parse` does not model.
     pub source: String,
+    /// The copy kept while the session can't be written to its own file.
+    pub rescued: Option<PathBuf>,
 }
 
 /// What [`Meeting::save`] did.
@@ -95,6 +102,62 @@ pub enum Saved {
     Recreated,
     /// Both changed the same part: the session was written, the outside version kept in this copy.
     Conflict(PathBuf),
+}
+
+/// The path as people know it, with `~` for their home.
+fn short(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// The notes folders opened by [`list`], and the disk each one was on when last seen: `None` until
+/// it exists, because the first session creates it.
+static FOLDERS: Mutex<Option<HashMap<PathBuf, Option<u64>>>> = Mutex::new(None);
+
+fn folders() -> MutexGuard<'static, Option<HashMap<PathBuf, Option<u64>>>> {
+    FOLDERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes note that `dir` is there, and returns whether it is. One that was there and is now
+/// missing was moved, renamed or disconnected; so was one that is now an empty folder on another
+/// disk, which is what is left where a disk was mounted.
+fn is_there(dir: &Path, seen: &mut Option<u64>) -> bool {
+    let Ok(now) = std::fs::metadata(dir) else { return false };
+    let empty = || std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+    if !now.is_dir() || (seen.is_some_and(|disk| disk != now.dev()) && empty()) {
+        return false;
+    }
+    *seen = Some(now.dev());
+    true
+}
+
+/// Creates `dir` to write in it, except a notes folder that was there before and is gone: a second
+/// one in its place would split the notes in two.
+pub fn make_folder(dir: &Path) -> Result<(), String> {
+    let error = |d: &Path, e: std::io::Error| format!("{}: {e}", d.display());
+    let mut folders = folders();
+    let Some((root, seen)) = folders.iter_mut().flatten().filter(|(root, _)| dir.starts_with(root)).max_by_key(|(root, _)| root.as_os_str().len()) else {
+        return std::fs::create_dir_all(dir).map_err(|e| error(dir, e));
+    };
+    if !is_there(root, seen) {
+        if seen.is_some() {
+            return Err(format!("{} is gone", short(root)));
+        }
+        std::fs::create_dir_all(root).map_err(|e| error(root, e))?;
+        is_there(root, seen);
+    }
+    // One at a time, so that the notes folder doesn't come back if it goes right now.
+    let mut at = root.clone();
+    for part in dir.strip_prefix(root).unwrap_or(Path::new("")) {
+        at.push(part);
+        match std::fs::create_dir(&at) {
+            Err(e) if !at.is_dir() => return Err(error(&at, e)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 const NOTES: &str = "<!-- hushnote:notes -->";
@@ -170,7 +233,48 @@ impl Meeting {
 
     /// Writes the session if it changed, without overwriting what changed outside: an outside
     /// edit is taken in when it touches other parts, and kept in a `(conflict)` copy when not.
+    ///
+    /// When it can't be written, what it holds is kept in [`unsaved_dir`] and the error says where.
+    /// The copy goes away once the session is in its own file.
     pub fn save(&mut self) -> Result<Saved, String> {
+        let rescued = self.rescued.take(); // `write_changes` may replace the whole session
+        let result = self.write_changes();
+        self.rescued = rescued;
+        match result {
+            Ok(saved) => {
+                if self.file.exists() {
+                    if let Some(copy) = self.rescued.take() {
+                        let _ = std::fs::remove_file(copy);
+                    }
+                }
+                Ok(saved)
+            }
+            Err(e) if !self.changed() => Err(e),
+            Err(e) => match self.rescue() {
+                // Where it is goes first: the footer cuts what doesn't fit.
+                Ok(copy) => Err(format!("kept in {}. {e}", short(copy.parent().unwrap_or(&copy)))),
+                Err(also) => Err(format!("{e}. Nor could a copy be kept: {also}")),
+            },
+        }
+    }
+
+    /// Whether it holds something its file, as last read or written, doesn't.
+    fn changed(&self) -> bool {
+        self.source.is_empty() || self.canonical() != Meeting::parse(&self.file, &self.source).canonical()
+    }
+
+    /// Writes the session where Hushnote keeps its own data, always to the same file.
+    fn rescue(&mut self) -> Result<PathBuf, String> {
+        let copy = self.rescued.clone().unwrap_or_else(|| {
+            let name = self.file.file_name().unwrap_or_default();
+            unique_path(&unsaved_dir().join(name), Path::new(""), &[])
+        });
+        write_atomic(&copy, &self.to_markdown())?;
+        self.rescued = Some(copy.clone());
+        Ok(copy)
+    }
+
+    fn write_changes(&mut self) -> Result<Saved, String> {
         let disk = match std::fs::read_to_string(&self.file) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -252,12 +356,7 @@ impl Meeting {
     }
 
     fn write(&mut self, md: String) -> Result<(), String> {
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let tmp = self.file.with_extension("md.tmp");
-        std::fs::write(&tmp, &md).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
+        write_atomic(&self.file, &md)?;
         self.source = md;
         Ok(())
     }
@@ -633,6 +732,7 @@ const EXPORTS_DIR: &str = "exports";
 /// folder and one level of subfolders (one per subject), skipping `exports/`, hidden folders
 /// and files that are not Hushnote sessions.
 pub fn list(dir: &Path) -> Vec<Meeting> {
+    is_there(dir, folders().get_or_insert_default().entry(dir.to_path_buf()).or_default());
     let mut files: Vec<PathBuf> = Vec::new();
     let collect = |d: &Path, files: &mut Vec<PathBuf>| {
         let Ok(entries) = std::fs::read_dir(d) else { return Vec::new() };
@@ -990,6 +1090,7 @@ mod tests {
                 Line { speaker: Speaker::Them, t_ms: 65_000, text: "Yes: the budget first.".into() },
             ],
             source: String::new(),
+            rescued: None,
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
         assert_eq!(back.title, "Planning 'Q1'");
@@ -1625,5 +1726,88 @@ mod tests {
         let questions: Vec<_> = deck.iter().map(|&(s, c)| all[s].review[c].question.as_str()).collect();
         assert_eq!(questions, ["e1", "l1", "l2"]);
         assert!(review_deck(&all, &[1]).is_empty());
+    }
+
+    /// A notes folder the app has open, with one session in a subject.
+    fn opened(tag: &str) -> (Scratch, PathBuf, Meeting) {
+        let tmp = Scratch::new(tag);
+        let notes = tmp.0.join("notes");
+        assert!(list(&notes).is_empty());
+        assert!(!notes.exists(), "opening the app creates nothing");
+        let mut m = class("Calculus", &format!("Limits {tag}"), "2026-11-17 10:00");
+        m.file = notes.join("Calculus").join(format!("{tag}.md"));
+        m.notes = "before".into();
+        assert_eq!(m.save(), Ok(Saved::Written), "the first session creates the folder");
+        (tmp, notes, m)
+    }
+
+    #[test]
+    fn a_moved_notes_folder_is_not_created_again_and_nothing_is_lost() {
+        let (tmp, notes, mut m) = opened("moved");
+        let moved = tmp.0.join("elsewhere");
+        std::fs::rename(&notes, &moved).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        let mut copies = Vec::new();
+        for text in ["one", "two"] {
+            m.notes = text.into();
+            let said = m.save().unwrap_err();
+            let copy = m.rescued.clone().unwrap();
+            assert!(said.contains(&format!("{} is gone", short(&notes))) && said.contains(&short(&unsaved_dir())), "{said}");
+            assert_eq!(Meeting::load(&copy).unwrap().notes, text);
+            copies.push(copy);
+        }
+        assert_eq!(copies[0], copies[1], "one copy, kept up to date");
+        // A session started after the move, an export and a change of subject.
+        let mut new = Meeting::new(&notes, Mode::Class);
+        new.lines = vec![Line { speaker: Speaker::Me, t_ms: 0, text: "heard".into() }];
+        assert!(new.save().is_err());
+        assert_eq!(Meeting::load(new.rescued.as_ref().unwrap()).unwrap().lines, new.lines);
+        assert!(write_atomic(&notes.join("exports/Calculus/a.md"), "x").is_err());
+        assert_eq!(m.relocate(&notes, &[]), Ok(None));
+        assert!(!notes.exists());
+        assert_eq!(Meeting::load(&moved.join("Calculus/moved.md")).unwrap().notes, "before");
+
+        // Back in its place, changed meanwhile in another part: all of it ends in the one file.
+        let theirs = moved.join("Calculus/moved.md");
+        std::fs::write(&theirs, read(&theirs).replace("title: \"Limits moved\"", "title: \"Renamed\"")).unwrap();
+        std::fs::rename(&moved, &notes).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Written));
+        assert_eq!(new.save(), Ok(Saved::Written));
+        let back = Meeting::load(&m.file).unwrap();
+        assert_eq!((back.title.as_str(), back.notes.as_str()), ("Renamed", "two"));
+        assert!(!copies[0].exists() && m.rescued.is_none(), "the copy is not needed any more");
+        assert_eq!(list(&notes).len(), 2);
+    }
+
+    #[test]
+    fn the_empty_folder_a_disk_leaves_behind_is_not_the_notes_folder() {
+        let (_tmp, notes, mut m) = opened("disk");
+        // As if it had been on another disk; this one is empty, then it has the notes again.
+        let elsewhere = notes.with_file_name("real");
+        std::fs::rename(&notes, &elsewhere).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        let other_disk = || folders().as_mut().unwrap().insert(notes.clone(), Some(u64::MAX));
+        other_disk();
+        m.notes = "after".into();
+        assert!(m.save().is_err());
+        assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+        std::fs::remove_dir(&notes).unwrap();
+        std::fs::rename(&elsewhere, &notes).unwrap();
+        other_disk(); // a network folder may come back with another number
+        assert_eq!(m.save(), Ok(Saved::Written));
+    }
+
+    #[test]
+    fn copies_of_two_sessions_with_the_same_name_stay_apart() {
+        let (_tmp, notes, a) = opened("twins");
+        let mut twins = [a.clone(), Meeting { file: notes.join("twins.md"), ..a }];
+        std::fs::remove_dir_all(&notes).unwrap();
+        for (m, text) in twins.iter_mut().zip(["a", "b"]) {
+            m.notes = text.into();
+            m.save().unwrap_err();
+        }
+        for (m, text) in twins.iter().zip(["a", "b"]) {
+            assert_eq!(Meeting::load(m.rescued.as_ref().unwrap()).unwrap().notes, text);
+        }
     }
 }

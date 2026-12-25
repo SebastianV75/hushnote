@@ -4421,6 +4421,7 @@ mod tests {
     fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
         let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut m = Meeting::new(&dir, Mode::Meeting);
         m.notes = "notes".into();
         m.summary = "- [ ] old summary".into();
@@ -5682,5 +5683,60 @@ mod tests {
         assert!(saved.lines.len() >= live_lines);
         assert!(saved.duration_ms >= 20_000);
         assert!(saved.lines.windows(2).all(|w| w[0].t_ms <= w[1].t_ms));
+    }
+
+    /// `recording_ui` in a notes folder the app has open, already saved once.
+    fn open_folder(tag: &str) -> (Ui, PathBuf, PathBuf) {
+        let (mut ui, dir) = recording_ui(tag);
+        store::list(&dir);
+        hear(&mut ui, "before");
+        ui.save_current();
+        let moved = dir.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        (ui, dir, moved)
+    }
+
+    #[test]
+    fn a_folder_moved_while_recording_keeps_every_phrase_and_says_where() {
+        let (mut ui, dir, moved) = open_folder("moved-rec");
+        ui.now = 100.0;
+        hear(&mut ui, "after the move");
+        assert_eq!(ui.autosave(100.0 + REC_AUTOSAVE_S), Some(REC_AUTOSAVE_S));
+        assert!(matches!(ui.rec, Rec::Live { .. }) && !dir.exists());
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert!(ui.status.as_ref().unwrap().0.contains("kept in ") && copy.starts_with(crate::config::unsaved_dir()));
+        ui.stop_recording();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 2_000, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.finish(QUIT_WAIT); // told to end by the system
+        assert_eq!(Meeting::load(&copy).unwrap().lines.len(), 3);
+        assert_eq!(Meeting::load(&moved.join("a.md")).unwrap().lines.len(), 1);
+        assert!(!dir.exists());
+        // It comes back with the app open.
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.dirty = Some(200.0);
+        assert_eq!(ui.autosave(300.0), None);
+        assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().lines.len(), 3);
+        assert!(!copy.exists() && ui.status.as_ref().is_none_or(|s| !s.0.starts_with(SAVE_FAILED)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_moved_while_summarizing_or_closing_keeps_the_work() {
+        let (mut ui, dir, moved) = open_folder("moved-sum");
+        ui.rec = Rec::Idle;
+        let file = dir.join("a.md");
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file, Ok("the summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        let copy = ui.meetings[0].rescued.clone().expect("a copy");
+        assert_eq!(Meeting::load(&copy).unwrap().summary, "the summary");
+        ui.notes = TextEdit::new("typed last");
+        assert!(!ui.close_requested(), "stays once to say so");
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "typed last");
+        assert!(ui.close_requested());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&moved);
     }
 }

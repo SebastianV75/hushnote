@@ -84,6 +84,14 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("hushnote")
 }
 
+/// Where a session waits when it can't be written to its own folder (`store::Meeting::save`).
+pub fn unsaved_dir() -> PathBuf {
+    #[cfg(test)]
+    return test_home().join("unsaved");
+    #[cfg(not(test))]
+    data_dir().join("unsaved")
+}
+
 pub fn config_path() -> PathBuf {
     // The tests never touch the settings of whoever runs them.
     #[cfg(test)]
