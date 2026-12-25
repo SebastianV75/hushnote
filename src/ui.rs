@@ -832,6 +832,10 @@ impl Ui {
                 }
                 let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match saved {
+                    // The path goes first: the footer cuts what doesn't fit.
+                    Saved::Conflict(copy) if copy.parent() != file.parent() => {
+                        self.warn(format!("{} was edited, so it stays there. {} was saved without that edit.", tilde(&copy), name(&file)))
+                    }
                     Saved::Conflict(copy) => self.warn(format!("{} was also edited outside Hushnote. {BOTH_KEPT}; the other one is \"{}\".", name(&file), name(&copy))),
                     Saved::Recreated => self.warn(format!("{} had been removed outside Hushnote; it was written again.", name(&file))),
                     Saved::Unchanged | Saved::Written | Saved::Reloaded => {}
@@ -6456,6 +6460,23 @@ mod tests {
         assert_eq!(Meeting::load(&dir.join("a.md")).unwrap().notes, "latest");
         assert!(ui.dirty.is_none() && ui.unsaved.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edited_copy_is_named_with_its_folder() {
+        let (mut ui, dir, moved) = open_folder("moved-edited");
+        ui.rec = Rec::Idle;
+        ui.notes = TextEdit::new("latest");
+        ui.meetings[0].notes = "latest".into();
+        ui.save(0);
+        let copy = ui.meetings[0].rescued.clone().unwrap();
+        std::fs::write(&copy, "by hand").unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.save(0);
+        let said = &ui.status.as_ref().unwrap().0;
+        assert!(said.starts_with(&tilde(&copy)) && said.contains("a.md was saved"), "{said}");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "by hand");
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
     }
 
     #[test]
