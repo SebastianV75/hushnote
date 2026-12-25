@@ -72,10 +72,14 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   - **Asking before sending:** one click used to switch every session to Claude, and the next one was
     sent when it ended. Now each destination is accepted once (`accepted_destinations`): a service,
     the provider OpenCode's model names, the host in `llm_url`, or Ollama's servers for its `cloud`
-    models, or both when another computer runs one of those. `src/destination.rs` decides which one it is and `Llm::answer`, which everything sent
+    models, or both when another computer runs one of those. A copy of a cloud model under another
+    name is recognised from Ollama's `/api/show` (`remote_model` / `remote_host`), asked before each
+    text: Ollama reads the name its own way, and without a clear answer nothing is sent. `src/destination.rs`
+    decides which one it is and `Llm::answer`, which everything sent
     goes through, refuses the ones not accepted, so a new button can't skip the question. A service
     chosen before this existed is asked about too. Every request to this computer ignores
-    `HTTP_PROXY`, also with a `cloud` model: the question doesn't name the proxy.
+    `HTTP_PROXY`, also with a `cloud` model: the question doesn't name the proxy. `localhost.`,
+    `0.0.0.0` and `::` count as this computer.
   - **OpenCode, both versions:** 2 dropped `--pure`, and 1 (what `opencode-ai` still installs from
     npm) rejects `--standalone`, so the app asks for the version first. Both get an empty
     configuration folder and a database in memory. Version 2 keeps accounts in the same database as

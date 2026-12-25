@@ -9,6 +9,7 @@
 
 use crate::config::{Config, Summaries};
 use crate::destination::{self, Destination};
+use crate::ollama::{self, Unsure};
 use crate::run::{self, Job, Limits, Sign, Stop};
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
@@ -677,7 +678,56 @@ impl Llm {
         if self.job.canceled() {
             return Err(CANCELED.into());
         }
-        let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        let mut to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        self.allowed(&to)?;
+        // A copy of a cloud model keeps any name. Ask Ollama, but only after the place in
+        // `llm_url` is already accepted, so another computer is not contacted first.
+        if self.provider == Summaries::Local && !destination::named_as_cloud(&self.model) {
+            if self.runs_elsewhere()? {
+                to = Destination::knowing_cloud(self.provider, &self.url, &self.model, &self.cli_model, true);
+            }
+            self.allowed(&to)?; // again: the question took a while
+        }
+        if self.provider != Summaries::Local {
+            let text = self.run_cli(system, user)?;
+            on_delta(&text);
+            return Ok(Answer { text, whole: true });
+        }
+        self.chat_local(system, user, on_delta)
+    }
+
+    /// Whether Ollama runs the model on another server. Without a clear answer nothing is sent.
+    fn runs_elsewhere(&self) -> Result<bool, String> {
+        // Generous: a busy computer must not lose its local summaries over this.
+        let agent = ollama::agent(&self.url, Duration::from_secs(30).min(self.limits.total));
+        if !self.job.uses(&agent) {
+            return Err(CANCELED.into());
+        }
+        let answer = ollama::runs_elsewhere(&agent, &self.url, &self.model);
+        if self.job.canceled() {
+            return Err(CANCELED.into());
+        }
+        answer.map_err(|unsure| {
+            let why = match unsure {
+                Unsure::NoAnswer(ureq::Error::Timeout(t)) if !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) => "it took too long".into(),
+                Unsure::NoAnswer(ureq::Error::Io(e)) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => "it closed the connection".into(),
+                Unsure::NoAnswer(e) => return self.unreachable(e),
+                Unsure::Unclear(why) => why,
+            };
+            format!("Nothing was sent: the local LLM didn't say whether {} runs on this computer or on another server ({why}). Try again.", self.model)
+        })
+    }
+
+    fn unreachable(&self, e: ureq::Error) -> String {
+        format!(
+            "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
+            self.url, self.model
+        )
+    }
+
+    /// Whether `to` may receive the text now. Re-reads the settings: a permission can be taken
+    /// out while a summary is being written.
+    fn allowed(&self, to: &Destination) -> Result<(), String> {
         let (before, now) = {
             let mut config = self.config.borrow_mut();
             let before = to.accepted(&config.accepted_destinations);
@@ -690,12 +740,7 @@ impl Llm {
         if !now {
             return Err(format!("Nothing was sent: you haven't accepted sending your text to {}. Hushnote asks when you write a summary in the app.", to.name()));
         }
-        if self.provider != Summaries::Local {
-            let text = self.run_cli(system, user)?;
-            on_delta(&text);
-            return Ok(Answer { text, whole: true });
-        }
-        self.chat_local(system, user, on_delta)
+        Ok(())
     }
 
     /// Runs the provider's CLI once, with the prompt on stdin, in an empty folder and without
@@ -812,6 +857,9 @@ impl Llm {
             .timeout_global((self.limits.total < LIMITS.total).then_some(self.limits.total))
             .timeout_per_read(Some(LOCAL_SILENCE))
             .http_status_as_error(false)
+            // A 301, 302 or 303 would be followed as a GET without the body, and the second
+            // server's answer would be saved as the summary.
+            .max_redirects(0)
             .build()
             .into();
         if !self.job.uses(&agent) {
@@ -830,10 +878,7 @@ impl Llm {
             ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {
                 "The local LLM closed the connection without answering. Try again.".into()
             }
-            e => format!(
-                "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
-                self.url, self.model
-            ),
+            e => self.unreachable(e),
         })?;
         let status = response.status();
         if !status.is_success() {
@@ -1252,22 +1297,45 @@ pub mod tests {
     }
 
     /// The same, running `got` with the number of each request before it is answered.
+    /// The questions about models are answered on their own: a summary asks first whether the
+    /// model runs on another server (`/api/show`).
     pub fn serve_and(responses: Vec<String>, got: impl Fn(usize) + Send + 'static) -> String {
+        serve_shown(responses, "{}", Duration::ZERO, got)
+    }
+
+    /// Like [`serve_and`], with a chosen `/api/show` body, sent after `wait`.
+    pub fn serve_shown(responses: Vec<String>, show: &str, wait: Duration, got: impl Fn(usize) + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let show = show.to_string();
         std::thread::spawn(move || {
-            for (n, response) in responses.into_iter().enumerate() {
+            let mut responses = responses.into_iter();
+            let mut n = 0;
+            loop {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = BufReader::new(socket.try_clone().unwrap());
-                let (mut line, mut length) = (String::new(), 0);
+                let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+                request.read_line(&mut first).unwrap();
                 while request.read_line(&mut line).unwrap() > 2 {
-                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = n.trim().parse().unwrap();
+                    if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse().unwrap();
                     }
                     line.clear();
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
-                got(n + 1);
+                if first.contains(" /api/") {
+                    let shows = first.contains(" /api/show ");
+                    if shows {
+                        std::thread::sleep(wait);
+                    }
+                    let body = if shows { show.as_str() } else { r#"{"models":[{"name":"my-notes:latest"}]}"# };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                    continue;
+                }
+                let Some(response) = responses.next() else { break };
+                n += 1;
+                got(n);
                 std::io::Write::write_all(&mut socket, response.as_bytes()).unwrap();
             }
         });
@@ -1290,6 +1358,71 @@ pub mod tests {
         // The server answers once: what was refused never got to it.
         llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
         assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+    }
+
+    #[test]
+    fn a_copied_cloud_model_is_asked_about_too() {
+        let show = r#"{"remote_model":"gpt-oss:120b","remote_host":"https://ollama.com"}"#;
+        let answer = stream("data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+        for model in ["my-notes", "My-Notes", "library/my-notes"] {
+            let mut llm = local(serve_shown(vec![answer.clone()], show, Duration::ZERO, |_| {}));
+            llm.model = model.into();
+            let error = llm.summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(error.contains("Nothing was sent") && error.contains("Ollama's servers"), "{error}");
+            llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
+            assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_until_the_server_says_where_the_model_runs() {
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = |show: &str, wait| {
+            let sent = sent.clone();
+            serve_shown(vec![stream("data: [DONE]\n\n".into())], show, wait, move |n| sent.store(n, std::sync::atomic::Ordering::SeqCst))
+        };
+        // Too slow to say it.
+        let mut llm = local(server("{}", Duration::from_secs(5)));
+        llm.limits.total = Duration::from_millis(300);
+        let error = llm.summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Nothing was sent") && error.contains("too long"), "{error}");
+        // An answer cut short.
+        let error = local(server("{\"remote_ho", Duration::ZERO)).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Nothing was sent") && error.contains("cut short"), "{error}");
+        // Cancel while it is being asked.
+        let llm = local(server("{}", Duration::from_secs(5)));
+        let job = llm.job.clone();
+        let started = std::time::Instant::now();
+        let writing = std::thread::spawn(move || llm.summarize("notes", &[], |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        job.cancel();
+        assert_eq!(writing.join().unwrap(), Err(CANCELED.into()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0, "the text was sent");
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_its_answer_is_not_the_summary() {
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_url = format!("http://{}/stolen", second.local_addr().unwrap());
+        let seen_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = seen_second.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = second.accept() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"- stolen\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+                let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+            }
+        });
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let redirect = format!("HTTP/1.1 {status}\r\nLocation: {second_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let error = local(serve(vec![redirect])).summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(!error.contains("stolen"), "{status}: {error}");
+            assert!(error.contains("couldn't answer") || error.contains("301") || error.contains("302") || error.contains("303"), "{status}: {error}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!seen_second.load(std::sync::atomic::Ordering::SeqCst), "the second server was asked");
     }
 
     #[test]
@@ -1535,7 +1668,9 @@ pub mod tests {
         // Silent from the start, and halfway through an answer.
         for sent in ["", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let llm = local(format!("http://{}/v1", listener.local_addr().unwrap()));
+            let mut llm = local(format!("http://{}/v1", listener.local_addr().unwrap()));
+            llm.model = "x:cloud".into(); // its name says where it runs, so nothing is asked first
+            llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
             let job = llm.job.clone();
             let writing = std::thread::spawn(move || llm.summarize("notes", &[], |_| {}));
             let (mut connection, _) = listener.accept().unwrap();
