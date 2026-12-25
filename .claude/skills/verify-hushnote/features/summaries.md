@@ -23,7 +23,8 @@ Written by a local model through Ollama, or by Claude, Codex or OpenCode if the 
 - `cargo test --locked` checks that nothing is sent before its destination is accepted
   (`nothing_is_sent_before_its_destination_is_accepted`), with fake `claude`, `codex` and `opencode`.
 - `scripts/verify.sh scenes summaries-menu summaries-menu-host send-question send-question-provider
-  send-question-host summary-waiting summary-waiting-host no-summary no-summary-cloud no-summary-host home-cloud home-host`
+  send-question-host send-question-waiting summary-waiting summary-waiting-host
+  summary-waiting-unsaved no-summary no-summary-cloud no-summary-host home-cloud home-host`
   shows the menu, the question and the texts with a service and with another computer.
 - To use the app, run the built binary in a throwaway home with a folder of fake commands first in
   `PATH`. `verify.sh run` has the real `/usr/bin` in its `PATH`: don't accept a service there.
@@ -35,8 +36,9 @@ Written by a local model through Ollama, or by Claude, Codex or OpenCode if the 
 - `cargo test --locked cli_summaries -- --ignored --nocapture` uses the person's Claude, Codex and
   OpenCode accounts. Ask first, and never send a real session.
 - OpenCode needs no account. In the throwaway home, after `verify.sh app`, set `"summaries":"opencode"`
-  in `$E/home/.config/hushnote/config.json` and click `summarize` with a script (see
-  [`window.md`](window.md)), with `--realtime --at 100` so the app waits for the answer: the summary
+  in `$E/home/.config/hushnote/config.json` and click `summarize` and then `send-yes` with a script
+  (see [`window.md`](window.md)): the first click only opens the question, and nothing is sent
+  until it is accepted. Run it with `--realtime --at 100` so the app waits for the answer: the summary
   is saved first, and its title, a second request, comes later. It sends the made-up session to
   OpenCode's free models, which have a limit per day. The transcript must not be left in
   `$E/home/.local/share/opencode`.
