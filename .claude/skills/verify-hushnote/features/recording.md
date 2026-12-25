@@ -30,8 +30,9 @@ it says how to run it.
 ## Not covered
 
 A real microphone, the audio of a real call, and the capsule showing when the window loses the focus
-and hiding when it comes back. Script time is virtual, so a script can't drive a recording. Say it
-was not checked.
+and hiding when it comes back. Script time is virtual, so a script can't drive a recording.
+`scripts/verify.sh window` can click New session and Stop when the speech model is installed.
+Say what was not checked.
 
 Signals are only handled when the app opens a real window: `kill` on a `--snap` or `--script` run
 proves nothing.

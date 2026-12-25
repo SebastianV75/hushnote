@@ -8,6 +8,7 @@ Guide for coding agents working on Hushnote, a Linux desktop app that records me
 - `scripts/verify.sh doctor`: checks that the tools you need are installed.
 - `scripts/verify.sh app`: builds Hushnote and uses it in a throwaway home: search, edit, save, reopen.
 - `scripts/verify.sh scenes [NAME...]`: builds it and takes a picture of each screen.
+- `scripts/verify.sh window`: builds it and checks a real window in a private headless sway.
 - `scripts/ci.sh`: tests plus the release build people install. Slow; only for changes to the build or the release.
 
 Don't run the app directly while you work: it opens the person's own notes and settings. Use `scripts/verify.sh run`.
