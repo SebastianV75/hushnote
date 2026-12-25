@@ -555,6 +555,27 @@ fn own_lines(rank: usize, chunk: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The transcript section with the [`INCOMPLETE`] notice under its heading, or without it.
+fn set_notice(chunk: &str, on: bool) -> String {
+    let is_notice = |l: &str| l.trim_end() == INCOMPLETE;
+    if !on {
+        return chunk.split_inclusive('\n').filter(|l| !is_notice(l)).collect();
+    }
+    if chunk.lines().any(is_notice) {
+        return chunk.to_string();
+    }
+    let mut lines = chunk.split_inclusive('\n');
+    let mut head = lines.next().unwrap_or_default().to_string();
+    let mut rest: String = lines.collect();
+    let blank = rest.len() - rest.trim_start_matches('\n').len();
+    if rest[blank..].lines().next().is_some_and(|l| l.trim_end() == "## Transcript") {
+        let end = rest[blank..].find('\n').map_or(rest.len(), |n| blank + n + 1);
+        head.push_str(&rest[..end]);
+        rest = rest[end..].to_string();
+    }
+    format!("{}\n\n{INCOMPLETE}\n\n{}", head.trim_end(), rest.trim_start_matches('\n'))
+}
+
 /// `m` written over `source`: only what differs from what `source` says is rewritten.
 fn merge_markdown(source: &str, m: &Meeting) -> String {
     let base = Meeting::parse(&m.file, source).canonical();
@@ -608,9 +629,15 @@ fn merge_markdown(source: &str, m: &Meeting) -> String {
             continue;
         }
         let new = fresh.iter().find(|f| f.0 == rank).map(|f| f.1);
-        // Lines only added to the transcript: append them, leaving the rest as it is.
-        if MARKERS[rank] == TRANSCRIPT && now.lines.starts_with(&base.lines) && base.incomplete == now.incomplete {
+        // Lines only added to the transcript: append them, leaving the rest as it is. What the
+        // person changed there (a speaker's name, a comment between two phrases) stays.
+        if MARKERS[rank] == TRANSCRIPT && now.lines.starts_with(&base.lines) {
             if let Some(new) = new {
+                let chunk = if base.incomplete == now.incomplete { chunk.to_string() } else { set_notice(chunk, now.incomplete) };
+                if now.lines.len() == base.lines.len() {
+                    sections.push((rank, chunk));
+                    continue;
+                }
                 let added: String = new.lines().filter(|l| l.starts_with("- **[")).skip(base.lines.len()).map(|l| format!("{l}\n")).collect();
                 let gap = if base.lines.is_empty() { "\n\n" } else { "\n" };
                 sections.push((rank, format!("{}{gap}{added}", chunk.trim_end())));
@@ -1085,6 +1112,49 @@ mod tests {
         let marked = later.to_markdown();
         assert!(marked.contains(INCOMPLETE), "{marked}");
         assert!(marked.contains("incomplete: true"), "{marked}");
+    }
+
+    #[test]
+    fn marking_a_transcript_incomplete_keeps_what_the_person_wrote_in_it() {
+        let dir = std::env::temp_dir().join(format!("hushnote-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |t_ms, text: &str| Line { speaker: Speaker::Me, t_ms, text: text.into() };
+        for heading in ["## Transcript\n\n", "", "## Lo que dijimos\n\n"] {
+            let file = dir.join("a.md");
+            let mut m = Meeting { file: file.clone(), title: "T".into(), date: "2026-11-17 10:00".into(), lines: vec![line(1_000, "one"), line(2_000, "two")], ..Default::default() };
+            let edited = "- **[00:01] Ana:** one\n\n### Budget\n\nask Luis about this\n\n- **[00:02] Luis:** two\n";
+            let md = m.generate();
+            let (before, _) = md.split_once("## Transcript").unwrap();
+            std::fs::write(&file, format!("{before}{heading}{edited}")).unwrap();
+
+            // Marked with nothing new, then with a phrase, then both at once.
+            m = Meeting::load(&file).unwrap();
+            m.incomplete = true;
+            m.save().unwrap();
+            let marked = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(marked.matches(INCOMPLETE).count(), 1, "{marked}");
+            assert!(marked.contains(&format!("{INCOMPLETE}\n\n")) && marked.contains(edited), "{marked}");
+            m.lines.push(line(3_000, "three"));
+            m.save().unwrap();
+            let grown = std::fs::read_to_string(&file).unwrap();
+            assert!(grown.ends_with(&format!("{edited}- **[00:03] You:** three\n")), "{grown}");
+            assert_eq!(grown.matches(INCOMPLETE).count(), 1, "{grown}");
+            assert_eq!(Meeting::load(&file).unwrap().lines.len(), 3);
+
+            std::fs::write(&file, format!("{before}{heading}{edited}")).unwrap();
+            m = Meeting::load(&file).unwrap();
+            m.incomplete = true;
+            m.lines.push(line(3_000, "three"));
+            m.save().unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), grown);
+
+            // Without the mark again: only the notice goes.
+            m.incomplete = false;
+            m.save().unwrap();
+            let clean = std::fs::read_to_string(&file).unwrap();
+            assert!(!clean.contains(INCOMPLETE) && clean.contains(edited), "{clean}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

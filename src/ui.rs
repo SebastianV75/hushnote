@@ -1586,6 +1586,9 @@ impl Ui {
                     }
                     // Don't let the user talk to a recording that keeps nothing.
                     self.stop_recording();
+                    if self.closing.is_some() {
+                        self.mark_untranscribed(); // the app may end before anyone reads why
+                    }
                     self.warn(e);
                 }
                 Event::Error(e) => {
@@ -2037,9 +2040,6 @@ impl Ui {
         }
         c.waiting = false;
         c.skip_wait = true;
-        if !idle {
-            self.mark_untranscribed();
-        }
         self.save_current();
         self.retry_unsaved();
         if !self.unsaved.is_empty() {
@@ -2075,7 +2075,11 @@ impl Ui {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.drain() {
+            self.save_current(); // what arrived during the last sleep
+        }
         self.retry_unsaved();
+        // Only here: until now the app could still stay open and get the rest.
         if !matches!(self.rec, Rec::Idle) {
             self.mark_untranscribed();
         }
@@ -2673,7 +2677,7 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
     if m.lines.is_empty() {
         // In full here: the footer cuts it, and it ends with what to do.
         let failure = s.status.as_ref().filter(|(_, warn)| *warn && s.warned.contains(&m.file));
-        let hint = if m.incomplete {
+        let hint = if m.incomplete && !s.is_live(m) {
             INCOMPLETE
         } else if s.is_live(m) && s.muted {
             "Your microphone seems muted: only silence comes from it. Unmute it on the microphone or in your sound settings, and recording picks up your voice by itself."
@@ -2686,7 +2690,7 @@ fn transcript_view(s: &Ui, m: &Meeting) -> El {
         } else {
             "No transcript yet. Press Record to start."
         };
-        let color = if m.incomplete { P::warn() } else if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
+        let color = if m.incomplete && !s.is_live(m) { P::warn() } else if s.is_live(m) && s.muted { P::secondary() } else { P::dim() };
         lines = lines.child(text(hint).font(sans(14.5, 400.0)).color(color).wrap().pl(84.0));
     }
     for (i, l) in m.lines.iter().enumerate() {
@@ -5174,6 +5178,8 @@ mod tests {
         ui.drain();
         assert!(!ui.close_due(0.0));
         assert!(ui.close_due(CLOSE_STALL_S));
+        assert!(!Meeting::load(&file).unwrap().incomplete, "not before the app really ends");
+        ui.finish(QUIT_WAIT);
         let saved = Meeting::load(&file).unwrap();
         assert!(saved.incomplete);
         assert!(std::fs::read_to_string(&file).unwrap().contains(INCOMPLETE));
@@ -5189,6 +5195,45 @@ mod tests {
         assert!(ui.close_requested(), "closing again");
         ui.finish(QUIT_WAIT);
         assert!(Meeting::load(&file).unwrap().incomplete);
+
+        // The model fails while the close waits: nothing was transcribed, and the session says so.
+        ui.closing = None;
+        ui.model_ready = false;
+        ui.meetings[0].incomplete = false;
+        ui.save(0);
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        ui.events.0.send(Event::Failed("Could not load the speech model".into())).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        assert!(ui.close_due(0.0));
+        assert!(Meeting::load(&file).unwrap().incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_could_not_save_does_not_say_text_is_missing() {
+        let (mut ui, dir) = ui_with_session("close-nosave");
+        let file = ui.meetings[0].file.clone();
+        ui.model_ready = true;
+        ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 11_000, file: file.clone() };
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0));
+        // The wait ends while the disk refuses to write: the app stays.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder should be").unwrap();
+        ui.meetings.push(Meeting { file: blocker.join("a.md"), title: "Other".into(), ..Default::default() });
+        ui.unsaved.insert(blocker.join("a.md"));
+        assert!(!ui.close_due(CLOSE_STALL_S));
+        // It writes again, and the transcript finishes.
+        ui.meetings.pop();
+        ui.unsaved.clear();
+        ui.events.0.send(Event::Line(Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() })).unwrap();
+        ui.events.0.send(Event::Finished).unwrap();
+        ui.drain();
+        let saved = Meeting::load(&file).unwrap();
+        assert_eq!(saved.lines[0].text, "the last words");
+        assert!(!saved.incomplete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
