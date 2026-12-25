@@ -15,6 +15,7 @@ scripts/verify.sh doctor            # tools and files, and whether real audio ca
 scripts/verify.sh app               # build, then search, edit, save and reopen a session
 scripts/verify.sh scenes            # build, then a picture of every screen, in two sizes
 scripts/verify.sh scenes home ask   # only these
+scripts/verify.sh focus home        # build, then what has the keyboard focus after each Tab
 scripts/verify.sh run ARGS...       # the binary you just built, in the throwaway home
 scripts/verify.sh clean --dry-run   # what clean would remove, and what other tasks left
 scripts/verify.sh clean             # remove this task's evidence, once you no longer need it
@@ -24,12 +25,12 @@ scripts/verify.sh clean             # remove this task's evidence, once you no l
 
 ```bash
 export CARGO_TARGET_DIR=~/.cache/agent-scratch/hushnote-verify-$(basename "$PWD")/target
-touch src/main.rs && pesado hushnote:test -- cargo test --locked
+touch src/main.rs && heavy hushnote:test -- cargo test --locked
 ```
 
-`pesado` waits until the machine has room, so builds can run next to each other. Give each checkout
-its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `pesado`;
-it calls it on its own. Where `pesado` isn't installed, build one Hushnote at a time, with
+`heavy` waits until the machine has room, so builds can run next to each other. Give each checkout
+its own target folder, as above: it is the one `verify.sh` uses. Don't wrap `verify.sh` in `heavy`;
+it calls it on its own. Where `heavy` isn't installed, build one Hushnote at a time, with
 `flock ~/.cache/agent-scratch/heavy-build-hushnote.lock`, `-j4` and 3 GB available in `free -g`;
 `verify.sh` does that too.
 
