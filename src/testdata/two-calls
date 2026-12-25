@@ -1,0 +1,30 @@
+#!/bin/sh
+# Stands in for Codex or OpenCode, by the name it is called with, in the test of two calls at
+# once. The summary answers, waits for the question to end, and then needs its folder.
+home=$(dirname "$0")
+name=$(basename "$0")
+[ "$1" = --version ] && { echo "opencode v2.5.1"; exit 0; }
+while [ $# -gt 0 ]; do
+    [ "$1" = -o ] && file=$2
+    shift
+done
+asked=$(tail -n 1)
+folder=$PWD
+echo "$(stat -c %a .) $folder" >> "$home/folders"
+[ "$asked" = fail ] && { echo "not signed in" >&2; exit 1; }
+if [ "$name" = codex ]; then
+    echo "answer to $asked" > "$file"
+else
+    file=$OPENCODE_CONFIG_DIR
+    echo '{"type":"step_start","part":{"type":"step-start"}}'
+    echo '{"type":"text","part":{"type":"text","text":"answer to '"$asked"'"}}'
+    echo '{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}'
+fi
+[ "$asked" = summary ] || exit 0
+touch "$home/answered"
+tries=0
+while [ ! -e "$home/asked" ] && [ $tries -lt 1000 ]; do
+    sleep 0.01
+    tries=$((tries + 1))
+done
+[ -e "$file" ] || { echo "$name: its folder is gone" >&2; exit 1; }
