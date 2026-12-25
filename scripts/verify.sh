@@ -208,9 +208,12 @@ Ask about the invoice
 EOF
 }
 
+# More variables for the next runs of the built binary.
+SYSTEM=()
+
 # Runs the built binary as somebody else: none of the person's settings, notes or variables.
 hushnote() {
-  env -i PATH=/usr/bin:/bin HOME="$PERSON" XDG_CONFIG_HOME="$PERSON/.config" \
+  env -i "${SYSTEM[@]}" PATH=/usr/bin:/bin HOME="$PERSON" XDG_CONFIG_HOME="$PERSON/.config" \
     XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
@@ -286,6 +289,19 @@ app_flow() {
   shows damaged-config config-notice
   [[ "$(cat "$PERSON/.config/hushnote/config.json")" == "{broken" ]] || die "the damaged settings were replaced"
   printf 'ok: the damaged settings were left alone\n'
+  fresh_home
+
+  # Someone new, with the system in English: no settings yet. The proxy that isn't there keeps the
+  # update check, on by default, from going online.
+  rm -f -- "$PERSON/.config/hushnote/config.json"
+  SYSTEM=(LANG=en_US.UTF-8 HTTPS_PROXY=http://127.0.0.1:9)
+  drive first-run 1
+  shows first-run setup-language "English"
+  shows first-run setup-speech "731 MB"
+  drive first-run-language 2 '[{"t":0.5,"type":"click","key":"setup-language"}]'
+  shows first-run-language setup-language "Spanish"
+  shows first-run-language setup-speech "740 MB"
+  SYSTEM=()
   fresh_home
 
   python3 - "$EVIDENCE/app/silence.wav" <<'PY'
