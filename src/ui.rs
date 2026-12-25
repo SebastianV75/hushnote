@@ -230,7 +230,7 @@ enum LlmMsg {
     AskDelta(PathBuf, String),
     /// The whole answer, or why there is none.
     Asked(PathBuf, Result<String, String>),
-    State(ollama::State),
+    State(ollama::State, bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -430,6 +430,8 @@ pub struct Ui {
     dl: (Sender<DlMsg>, Receiver<DlMsg>),
     /// Whether the summary model is there (`None` while it is being checked).
     llm_state: Option<ollama::State>,
+    /// Ollama said this model runs on another server, even if its name does not end in `cloud`.
+    llm_runs_elsewhere: bool,
     /// Screenshot scenes decide this instead of the disk.
     speech_ready_override: Option<bool>,
     /// What "New session" creates; chosen before the recording starts.
@@ -500,6 +502,7 @@ impl Ui {
             download: None,
             dl: mpsc::channel(),
             llm_state: None,
+            llm_runs_elsewhere: false,
             speech_ready_override: None,
             new_mode: Mode::Meeting,
             subject,
@@ -609,10 +612,13 @@ impl Ui {
             return;
         }
         self.llm_state = None;
+        self.llm_runs_elsewhere = false;
         let (url, model) = (self.config.llm_url.clone(), self.config.llm_model.clone());
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(LlmMsg::State(ollama::check(&url, &model)));
+            let state = ollama::check(&url, &model);
+            let elsewhere = matches!(state, ollama::State::Ready) && ollama::runs_elsewhere(&url, &model);
+            let _ = tx.send(LlmMsg::State(state, elsewhere));
             wake();
         });
     }
@@ -1327,7 +1333,11 @@ impl Ui {
 
     /// Where the text goes with the settings as they are.
     fn destination(&self) -> Destination {
-        Destination::of(self.config.summaries, &self.config)
+        if self.llm_runs_elsewhere {
+            Destination::of_cloud(self.config.summaries, &self.config, true)
+        } else {
+            Destination::of(self.config.summaries, &self.config)
+        }
     }
 
     fn accepted(&self) -> bool {
@@ -1362,7 +1372,7 @@ impl Ui {
     fn pick_summaries(&mut self, provider: Summaries) {
         self.menu = None;
         self.drop_revoked();
-        let to = Destination::of(provider, &self.config);
+        let to = Destination::of_cloud(provider, &self.config, provider == Summaries::Local && self.llm_runs_elsewhere);
         if !to.accepted(&self.config.accepted_destinations) {
             self.question = Some(Question { provider, to, then: Then::Switch });
         } else if provider != self.config.summaries {
@@ -1659,7 +1669,10 @@ impl Ui {
                         }
                     }
                 }
-                LlmMsg::State(state) => self.llm_state = Some(state),
+                LlmMsg::State(state, elsewhere) => {
+                    self.llm_state = Some(state);
+                    self.llm_runs_elsewhere = elsewhere;
+                }
                 LlmMsg::Title(file, title) => {
                     if let Some(i) = self.index_of(&file) {
                         if self.meetings[i].title.starts_with("Meeting on") || self.meetings[i].title.starts_with("Class on") {
@@ -3706,7 +3719,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         .fill(P::raised())
         .border(1.0, P::line());
     for p in Summaries::ALL {
-        let to = Destination::of(p, &s.config);
+        let to = Destination::of_cloud(p, &s.config, p == Summaries::Local && s.llm_runs_elsewhere);
         let (name, current, on) = (summaries_name(p, &to), p == s.config.summaries, usable(p));
         let detail = if on { to.label() } else { "Not installed".into() };
         let mark = el().size(16.0, 16.0).children(current.then(|| icon(&CHECK, 16.0).color(P::accent())));
@@ -3838,34 +3851,41 @@ fn llm_row(s: &Ui) -> El {
         return setup_row("setup-llm-row", format!("Summaries · {}", provider.label()), detail, row().gap(6.0).center_y().child(right).child(switch));
     }
     let model = s.config.llm_model.clone();
-    let to = s.destination();
     let size = if model == ollama::DEFAULT_MODEL { " · 2.5 GB" } else { "" };
-    let (detail, right) = match (&s.llm_state, &s.download) {
-        (_, Some(d)) if d.what == Fetch::Llm => ("Downloading through Ollama.".to_string(), download_progress(d, 140.0)),
-        (Some(ollama::State::Ready), _) if to.is_here() => ("Writes the summary on this computer.".to_string(), ready()),
-        (Some(ollama::State::Ready), _) => (sending(s), ready()),
-        (Some(ollama::State::Missing), _) => (
-            if to.is_here() {
-                "Writes the summary on this computer, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string()
-            } else if to.is_other_computer() {
-                format!("{} doesn't have this model yet. {}", to.name(), sending(s))
-            } else {
-                sending(s)
-            },
-            action_button("setup-llm", &format!("Download{size}"), el(), |s: &mut Ui| s.download_llm()),
-        ),
-        (Some(ollama::State::NotRunning), _) => (
-            if to.is_other_computer() {
-                format!("{} doesn't answer. Its address is llm_url in the settings file. Or switch to Claude, Codex or OpenCode.", to.name())
-            } else {
-                "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string()
-            },
-            chip_button("setup-llm-check", "Check again".into(), false, |s: &mut Ui| s.check_llm()),
-        ),
-        (None, _) if to.is_other_computer() => (format!("Checking {}…", to.name()), el()),
-        (None, _) => ("Checking Ollama…".to_string(), el()),
+    let detail = llm_setup_detail(s);
+    let right = match (&s.llm_state, &s.download) {
+        (_, Some(d)) if d.what == Fetch::Llm => download_progress(d, 140.0),
+        (Some(ollama::State::Ready), _) => ready(),
+        (Some(ollama::State::Missing), _) => action_button("setup-llm", &format!("Download{size}"), el(), |s: &mut Ui| s.download_llm()),
+        (Some(ollama::State::NotRunning), _) => chip_button("setup-llm-check", "Check again".into(), false, |s: &mut Ui| s.check_llm()),
+        (None, _) => el(),
     };
     setup_row("setup-llm-row", format!("Summaries · {}", ollama_name(&model)), detail, row().gap(6.0).center_y().child(right).child(switch))
+}
+
+/// The sentence under "Summaries · …" on Home.
+fn llm_setup_detail(s: &Ui) -> String {
+    let to = s.destination();
+    match (&s.llm_state, &s.download) {
+        (_, Some(d)) if d.what == Fetch::Llm => "Downloading through Ollama.".to_string(),
+        (Some(ollama::State::Ready), _) if to.is_here() => "Writes the summary on this computer.".to_string(),
+        (Some(ollama::State::Ready), _) => sending(s),
+        (Some(ollama::State::Missing), _) if to.is_here() => {
+            "Writes the summary on this computer, through Ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+        }
+        (Some(ollama::State::Missing), _) if to.is_other_computer() => {
+            format!("{} doesn't have this model yet. {}", to.computer(), sending(s))
+        }
+        (Some(ollama::State::Missing), _) => sending(s),
+        (Some(ollama::State::NotRunning), _) if to.is_other_computer() => {
+            format!("{} doesn't answer. Its address is llm_url in the settings file. Or switch to Claude, Codex or OpenCode.", to.name())
+        }
+        (Some(ollama::State::NotRunning), _) => {
+            "Needs Ollama: sudo pacman -S ollama && sudo systemctl enable --now ollama. Or switch to Claude, Codex or OpenCode.".to_string()
+        }
+        (None, _) if to.is_other_computer() => format!("Checking {}…", to.name()),
+        (None, _) => "Checking Ollama…".to_string(),
+    }
 }
 
 /// `qwen3:4b-instruct-2507-q4_K_M` → `qwen3:4b-instruct-2507`, for display.
@@ -5092,6 +5112,17 @@ mod tests {
         ui.config.llm_url = "http://gpu-box.lan:11434/v1".into();
         assert_eq!(summaries_label(&ui), "Summary · Another computer");
         assert!(sending(&ui).contains("gpu-box.lan") && sending(&ui).contains("asks you"));
+        ui.config.llm_model = "gpt-oss:120b-cloud".into();
+        ui.llm_state = Some(ollama::State::Missing);
+        let detail = llm_setup_detail(&ui);
+        assert_eq!(detail.matches("which passes text to Ollama's servers").count(), 1, "{detail}");
+        assert!(detail.starts_with("gpu-box.lan doesn't have this model yet."), "{detail}");
+        ui.config.accepted_destinations = vec!["ollama-cloud:gpu-box.lan".into()];
+        let detail = llm_setup_detail(&ui);
+        assert_eq!(detail.matches("which passes text to Ollama's servers").count(), 1, "{detail}");
+        ui.config.llm_model = "my-notes".into();
+        ui.llm_runs_elsewhere = true;
+        assert_eq!(ui.destination().label(), "Sent to gpu-box.lan (which passes text to Ollama's servers)");
         ui.config.summaries = Summaries::Claude;
         ui.config.accepted_destinations = vec!["claude".into()];
         assert_eq!(sending(&ui), "Your transcript and notes are sent to Anthropic.");

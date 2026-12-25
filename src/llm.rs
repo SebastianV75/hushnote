@@ -614,7 +614,25 @@ impl Llm {
 
     /// Everything that is sent goes through here, so this is where it is checked.
     fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
-        let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        let mut to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        self.allowed(&to)?;
+        // A copy of a cloud model keeps any name. Ask Ollama, but only after the place in
+        // `llm_url` is already accepted, so another computer is not contacted first.
+        if self.provider == Summaries::Local && !destination::named_as_cloud(&self.model) && crate::ollama::runs_elsewhere(&self.url, &self.model) {
+            to = Destination::knowing_cloud(self.provider, &self.url, &self.model, &self.cli_model, true);
+            self.allowed(&to)?;
+        }
+        if self.provider != Summaries::Local {
+            let text = self.run_cli(system, user)?;
+            on_delta(&text);
+            return Ok(Answer { text, whole: true });
+        }
+        self.chat_local(system, user, on_delta)
+    }
+
+    /// Whether `to` may receive the text now. Re-reads the settings: a permission can be taken
+    /// out while a summary is being written.
+    fn allowed(&self, to: &Destination) -> Result<(), String> {
         let (before, now) = {
             let mut config = self.config.borrow_mut();
             let before = to.accepted(&config.accepted_destinations);
@@ -627,12 +645,7 @@ impl Llm {
         if !now {
             return Err(format!("Nothing was sent: you haven't accepted sending your text to {}. Hushnote asks when you write a summary in the app.", to.name()));
         }
-        if self.provider != Summaries::Local {
-            let text = self.run_cli(system, user)?;
-            on_delta(&text);
-            return Ok(Answer { text, whole: true });
-        }
-        self.chat_local(system, user, on_delta)
+        Ok(())
     }
 
     /// Runs the provider's CLI once, with the prompt on stdin, in an empty folder and without
@@ -743,6 +756,9 @@ impl Llm {
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_per_read(Some(LOCAL_SILENCE))
             .http_status_as_error(false)
+            // A 301, 302 or 303 would be followed as a GET without the body, and the second
+            // server's answer would be saved as the summary.
+            .max_redirects(0)
             .build()
             .into();
         let response = agent.post(&url).send_json(&body).map_err(|e| match e {
@@ -1173,22 +1189,41 @@ pub mod tests {
     }
 
     /// The same, running `got` with the number of each request before it is answered.
+    /// `/api/tags` is answered on its own: a summary asks that first, to see whether the model
+    /// runs on another server.
     pub fn serve_and(responses: Vec<String>, got: impl Fn(usize) + Send + 'static) -> String {
+        serve_listed(responses, r#"{"models":[]}"#, got)
+    }
+
+    /// Like [`serve_and`], with a chosen `/api/tags` body.
+    pub fn serve_listed(responses: Vec<String>, tags: &str, got: impl Fn(usize) + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let tags = tags.to_string();
         std::thread::spawn(move || {
-            for (n, response) in responses.into_iter().enumerate() {
+            let mut responses = responses.into_iter();
+            let mut n = 0;
+            loop {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = BufReader::new(socket.try_clone().unwrap());
-                let (mut line, mut length) = (String::new(), 0);
+                let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+                request.read_line(&mut first).unwrap();
                 while request.read_line(&mut line).unwrap() > 2 {
-                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = n.trim().parse().unwrap();
+                    if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse().unwrap();
                     }
                     line.clear();
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
-                got(n + 1);
+                if first.split(' ').nth(1).unwrap_or("").ends_with("/api/tags") {
+                    let body = &tags;
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                    continue;
+                }
+                let Some(response) = responses.next() else { break };
+                n += 1;
+                got(n);
                 socket.write_all(response.as_bytes()).unwrap();
             }
         });
@@ -1211,6 +1246,42 @@ pub mod tests {
         // The server answers once: what was refused never got to it.
         llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
         assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+    }
+
+    #[test]
+    fn a_copied_cloud_model_is_asked_about_too() {
+        let tags = r#"{"models":[{"name":"my-notes","remote_model":"gpt-oss:120b","remote_host":"https://ollama.com"}]}"#;
+        let answer = stream("data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+        let mut llm = local(serve_listed(vec![answer], tags, |_| {}));
+        llm.model = "my-notes".into();
+        let error = llm.summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.contains("Nothing was sent") && error.contains("Ollama's servers"), "{error}");
+        llm.config.get_mut().accepted_destinations = vec!["ollama-cloud".into()];
+        assert_eq!(llm.summarize("notes", &[], |_| {}).unwrap(), "- done");
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_its_answer_is_not_the_summary() {
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_url = format!("http://{}/stolen", second.local_addr().unwrap());
+        let seen_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = seen_second.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = second.accept() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"- stolen\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+                let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+            }
+        });
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let redirect = format!("HTTP/1.1 {status}\r\nLocation: {second_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let error = local(serve(vec![redirect])).summarize("notes", &[], |_| {}).unwrap_err();
+            assert!(!error.contains("stolen"), "{status}: {error}");
+            assert!(error.contains("couldn't answer") || error.contains("301") || error.contains("302") || error.contains("303"), "{status}: {error}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!seen_second.load(std::sync::atomic::Ordering::SeqCst), "the second server was asked");
     }
 
     #[test]
