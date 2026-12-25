@@ -1445,8 +1445,7 @@ pub mod tests {
             std::fs::create_dir_all(&home).unwrap();
             let exe = home.join(binary);
             std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/two-calls"), &exe).unwrap();
-            let llm = Llm { provider, ..local(String::new()) };
-            let ask = |what: &str| llm.run_exe(&exe, "SYSTEM", what);
+            let ask = |what: &str| Llm { provider, ..local(String::new()) }.run_exe(&exe, "SYSTEM", what);
 
             // The question starts and ends while the summary already answered but is still open.
             let (summary, question) = std::thread::scope(|s| {
