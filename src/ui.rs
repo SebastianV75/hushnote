@@ -1183,6 +1183,32 @@ impl Ui {
         }
     }
 
+    /// Ctrl+R stops the recording from any view. With none, it presses the button of the view that
+    /// starts one: "Record" in a transcript, "New class" on a cover, "New session" elsewhere.
+    fn record_key(&mut self) {
+        match self.rec {
+            Rec::Live { .. } => return self.stop_recording(),
+            Rec::Finishing { .. } => return,
+            Rec::Idle => {}
+        }
+        if self.selected.is_some() && self.view == View::Transcript {
+            return if self.speech_ready() { self.start_recording() } else { self.download_speech() };
+        }
+        // Opening the new session empties the Ask field, and the person may be halfway through a question.
+        let mut asking = std::mem::replace(&mut self.ask_input, TextEdit::new(""));
+        match self.cover() {
+            Some(g) => self.new_in(&g),
+            None => self.new_meeting(),
+        }
+        asking.focused = false;
+        self.ask_input = asking;
+    }
+
+    /// Whether a question or a menu is open. The window's shortcuts wait for it.
+    fn is_asking(&self) -> bool {
+        self.question.is_some() || self.menu.is_some() || self.asks_to_clear()
+    }
+
     /// Records into the open meeting, after whatever it already has.
     fn start_recording(&mut self) {
         let Some(i) = self.selected else { return };
@@ -1197,22 +1223,29 @@ impl Ui {
         let m = &self.meetings[i];
         let offset_ms = m.duration_ms;
         let file = m.file.clone();
-        match Recording::start(
-            self.config.speech_model.clone(),
-            self.config.language(),
-            self.config.system_audio,
-            self.events.0.clone(),
-            self.wake.clone(),
-            levels,
-        ) {
+        let started = if self.demo {
+            Ok(None) // scenes and tests never open the microphone
+        } else {
+            Recording::start(
+                self.config.speech_model.clone(),
+                self.config.language(),
+                self.config.system_audio,
+                self.events.0.clone(),
+                self.wake.clone(),
+                levels,
+            )
+            .map(Some)
+        };
+        match started {
             Ok(handle) => {
                 self.lost.clear();
                 self.muted = false;
                 self.model_ready = false;
                 self.closing = None; // the user stayed: a close left waiting must not cut this short
-                self.rec = Rec::Live { handle: Some(handle), t0: self.now, offset_ms, file };
+                self.rec = Rec::Live { handle, t0: self.now, offset_ms, file };
                 self.awake.set(true);
                 self.view = View::Transcript;
+                self.notes.focused = true; // the person can write at once
                 self.clear_status();
                 self.place_capsule(FOCUSED.load(Ordering::Relaxed));
             }
@@ -2279,12 +2312,19 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Keys no control took: Ctrl+F searches, Escape closes the search.
+/// Keys no control took: Ctrl+F searches, Ctrl+R records and stops, Escape closes the search.
 fn on_key(s: &mut Ui, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Not behind a question or a menu, which would lose the keys to it.
-    if ev.is_command('f') && s.question.is_none() && s.menu.is_none() && !s.asks_to_clear() {
+    if ev.is_command('f') && !s.is_asking() {
         s.open_search();
         tx.focus("search-input", false);
+        return true;
+    }
+    if ev.is_command('r') && !ev.mods.shift && !ev.mods.alt {
+        // Held down it counts once: a recording must not start and stop by itself.
+        if !tx.key_repeat() && !s.is_asking() {
+            s.record_key();
+        }
         return true;
     }
     if matches!(ev.key, rune::Key::Escape) && s.search.is_some() {
@@ -2341,6 +2381,9 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .children(s.question.as_ref().map(send_question))
         .children(s.asks_to_clear().then(clear_question))
 }
+
+/// On the buttons that Ctrl+R presses when nothing is being recorded.
+const NEW_HELP: &str = "Start recording a new one (Ctrl+R)";
 
 fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl Fn(&mut Ui) + 'static) -> El {
     row()
@@ -2418,6 +2461,8 @@ fn sidebar(s: &Ui) -> El {
     let mut new = nav_item("nav-new", &NEW, "New session", false, |s: &mut Ui| s.new_meeting());
     if recording {
         new = new.disabled(true).opacity(0.45);
+    } else if s.cover().is_none() && (s.selected.is_none() || s.view != View::Transcript) {
+        new = new.help(NEW_HELP); // elsewhere Ctrl+R presses the button of the view
     }
     nav = nav.child(new);
     nav = nav.child(
@@ -2961,7 +3006,7 @@ fn composer(s: &Ui, m: &Meeting) -> El {
 
     let action = match &s.rec {
         Rec::Live { .. } if s.is_live(m) => {
-            action_button("stop", "Stop", el().size(10.0, 10.0).radius(2.0).fill(P::rec()), |s: &mut Ui| s.stop_recording())
+            action_button("stop", "Stop", el().size(10.0, 10.0).radius(2.0).fill(P::rec()), |s: &mut Ui| s.stop_recording()).help("Stop recording (Ctrl+R)")
         }
         Rec::Finishing { .. } if s.rec_file() == Some(m.file.as_path()) => {
             text("Finishing…").font(sans(13.5, 400.0)).color(P::secondary())
@@ -2975,7 +3020,7 @@ fn composer(s: &Ui, m: &Meeting) -> El {
         },
         Rec::Idle => {
             let label = if m.lines.is_empty() { "Record" } else { "Resume" };
-            action_button("record", label, dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.start_recording())
+            action_button("record", label, dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.start_recording()).help("Start recording (Ctrl+R)")
         }
         _ => el(),
     };
@@ -3428,7 +3473,7 @@ fn home_view(s: &Ui) -> El {
     let start = row()
         .gap(8.0)
         .center_y()
-        .child(action_button("home-new", "New session", dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.new_meeting()))
+        .child(action_button("home-new", "New session", dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.new_meeting()).help(NEW_HELP))
         .child(chip_button("home-mode", format!("Mode · {}", s.new_mode.label()), true, |s: &mut Ui| s.new_mode = s.new_mode.next()));
     let intro = text(home_intro(s))
         .font(sans(15.0, 400.0))
@@ -3636,7 +3681,7 @@ fn notebook_view(s: &Ui, g: &store::Group) -> El {
     let mut actions = row().key("notebook-actions").w_full().gap(10.0).center_y().flex_wrap();
     let group = g.clone();
     let new_label = if g.kind == store::GroupKind::Meetings { "New session" } else { "New class" };
-    let mut new = action_button("nb-new", new_label, dot(P::rec()).size(9.0, 9.0).radius(4.5), move |s: &mut Ui| s.new_in(&group));
+    let mut new = action_button("nb-new", new_label, dot(P::rec()).size(9.0, 9.0).radius(4.5), move |s: &mut Ui| s.new_in(&group)).help(NEW_HELP);
     if !idle {
         new = new.disabled(true).opacity(0.45);
     }
@@ -5257,6 +5302,160 @@ mod tests {
             tab_to(&mut rt, "waiting-no");
             press(&mut rt, key.clone());
             assert!(!rt.state.asks_in_summary() && !rt.state.accepted());
+        }
+    }
+
+    fn ctrl_r() -> rune::KeyEvent {
+        rune::KeyEvent { key: rune::Key::Command('r'), mods: rune::Mods { cmd: true, ..Default::default() } }
+    }
+
+    /// Presses Ctrl+R and keeps it down long enough to repeat.
+    fn press_ctrl_r(rt: &mut rune::Runtime<Ui>) {
+        rt.key(ctrl_r());
+        later(rt);
+        for _ in 0..5 {
+            rt.repeat_key(ctrl_r());
+            later(rt);
+        }
+        rt.key_up(ctrl_r());
+        later(rt);
+    }
+
+    fn live(rt: &rune::Runtime<Ui>) -> bool {
+        matches!(rt.state.rec, Rec::Live { .. })
+    }
+
+    #[test]
+    fn ctrl_r_starts_what_the_view_offers_and_stops_it_from_any_other() {
+        // In a transcript it goes on with that session. Elsewhere it is a new one.
+        let cases: [(fn(&mut Ui), usize, Mode, &str); 5] = [
+            (scene_transcript, 0, Mode::Meeting, ""),
+            (scene_demo, 1, Mode::Meeting, ""),
+            (scene_home, 1, Mode::Meeting, ""),
+            (|s| (scene_home(s), s.new_mode = Mode::Class).0, 1, Mode::Class, ""),
+            (scene_notebook, 1, Mode::Class, "Calculus I"),
+        ];
+        for (n, (scene, added, mode, subject)) in cases.into_iter().enumerate() {
+            let mut rt = window(scene);
+            let before = rt.state.meetings.len();
+            press_ctrl_r(&mut rt);
+            assert!(live(&rt), "case {n}: held down, it starts once and goes on");
+            assert_eq!(rt.state.meetings.len(), before + added, "case {n}");
+            let m = rt.state.current().expect("the session is open");
+            assert!(rt.state.is_live(m) && m.mode == mode, "case {n}");
+            if added > 0 {
+                assert_eq!(m.subject, subject, "case {n}");
+            }
+            let file = m.file.clone();
+            write(&mut rt, "hi");
+            assert!(rt.state.current().unwrap().notes.ends_with("hi"), "case {n}: the cursor is in the notes, not on {:?}", focused(&rt));
+            // Stopping, from Home.
+            change(&mut rt, |s| s.go_home());
+            press_ctrl_r(&mut rt);
+            assert!(matches!(&rt.state.rec, Rec::Finishing { file: f, .. } if *f == file), "case {n}: it stops once");
+            // Until the last phrase is written it does nothing.
+            press_ctrl_r(&mut rt);
+            assert!(matches!(rt.state.rec, Rec::Finishing { .. }));
+            assert_eq!(rt.state.meetings.len(), before + added, "case {n}");
+        }
+    }
+
+    #[test]
+    fn ctrl_r_waits_for_a_question_or_a_menu() {
+        for scene in [scene_send_question as fn(&mut Ui), scene_ask_clear, |s| (scene_transcript(s), s.menu = Some("summaries")).0] {
+            let mut rt = window(scene);
+            let sessions = rt.state.meetings.len();
+            press_ctrl_r(&mut rt);
+            assert!(matches!(rt.state.rec, Rec::Idle) && rt.state.meetings.len() == sessions);
+            assert!(rt.state.is_asking(), "what was open stays open");
+        }
+        // The same with a recording under it.
+        let mut rt = window(|s| (scene_recording(s), s.menu = Some("summaries")).0);
+        press_ctrl_r(&mut rt);
+        assert!(live(&rt) && rt.state.is_asking());
+    }
+
+    #[test]
+    fn ctrl_r_keeps_what_is_being_typed() {
+        let cases: [(fn(&mut Ui), &str, fn(&Ui) -> &str); 4] = [
+            (scene_transcript, "notes-input", |s| &s.meetings.iter().find(|m| m.file == s.rec_file().unwrap()).unwrap().notes),
+            (scene_transcript, "subject-input", |s| &s.meetings.iter().find(|m| m.file == s.rec_file().unwrap()).unwrap().subject),
+            (scene_ask, "ask-input", |s| &s.ask_input.text),
+            (scene_search, "search-input", |s| &s.search.as_ref().unwrap().edit.text),
+        ];
+        for (scene, field, typed) in cases {
+            let mut rt = window(scene);
+            rt.update(move |_, tx| tx.focus(field, false));
+            later(&mut rt);
+            write(&mut rt, "qz");
+            press_ctrl_r(&mut rt);
+            assert!(live(&rt), "{field}: it works while typing");
+            assert!(typed(&rt.state).contains("qz"), "{field}: {:?}", typed(&rt.state));
+            assert_eq!(focused(&rt).as_deref(), Some("notes-input"), "{field}");
+            press_ctrl_r(&mut rt);
+            assert!(matches!(rt.state.rec, Rec::Finishing { .. }), "{field}");
+            assert!(typed(&rt.state).contains("qz"), "{field} after stopping");
+        }
+    }
+
+    #[test]
+    fn ctrl_r_without_a_model_does_what_the_button_does() {
+        for (scene, button) in [(scene_home as fn(&mut Ui), "home-new"), (scene_notebook, "nb-new"), (scene_transcript, "download-model")] {
+            let without = |s: &mut Ui| s.speech_ready_override = Some(false);
+            let after = |rt: &rune::Runtime<Ui>| {
+                let s = &rt.state;
+                (matches!(s.rec, Rec::Idle), s.meetings.len(), s.selected, s.notebook.clone(), s.status.clone())
+            };
+            let (mut by_key, mut by_button) = (window(scene), window(scene));
+            change(&mut by_key, without);
+            change(&mut by_button, without);
+            press_ctrl_r(&mut by_key);
+            tab_to(&mut by_button, button);
+            press(&mut by_button, rune::Key::Enter);
+            assert_eq!(after(&by_key), after(&by_button), "{button}");
+            assert!(after(&by_key).0, "nothing records without a model");
+        }
+    }
+
+    #[test]
+    fn a_recording_started_with_its_button_leaves_the_cursor_in_the_notes() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_transcript);
+            let notes = rt.state.notes.text.clone();
+            tab_to(&mut rt, "record");
+            hold(&mut rt, &key);
+            assert_eq!(focused(&rt).as_deref(), Some("notes-input"));
+            for _ in 0..5 {
+                rt.repeat_key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                later(&mut rt);
+            }
+            release(&mut rt, &key);
+            assert!(live(&rt));
+            assert_eq!(rt.state.notes.text, notes, "{key:?} held on Record writes nothing");
+        }
+        let mut rt = window(scene_home);
+        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("home-new")).unwrap().target;
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        later(&mut rt);
+        assert!(live(&rt));
+        assert_eq!(focused(&rt).as_deref(), Some("notes-input"));
+    }
+
+    #[test]
+    fn the_button_that_ctrl_r_presses_says_so() {
+        let cases: [(fn(&mut Ui), &[&str]); 5] = [
+            (scene_home, &["nav-new", "home-new"]),
+            (scene_notebook, &["nb-new"]),
+            (scene_demo, &["nav-new"]),
+            (scene_transcript, &["record"]),
+            (scene_recording, &["stop"]),
+        ];
+        for (scene, wanted) in cases {
+            let rt = window(scene);
+            let says: Vec<_> = rt.elements().into_iter().filter(|e| e.help.as_deref().is_some_and(|h| h.contains("Ctrl+R"))).filter_map(|e| e.key).collect();
+            assert_eq!(says, wanted);
         }
     }
 

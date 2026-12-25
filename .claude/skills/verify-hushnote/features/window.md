@@ -51,7 +51,7 @@ cut or on top of something else. A change you can see gets before and after pict
 `scripts/verify.sh window` starts a private sway without a screen, opens Hushnote in the throwaway
 home and checks what `--snap` and `--script` cannot: the window and its focus, a second launch
 (also while the window already has the focus), bringing it back from another workspace, a click,
-and closing. Never do this on the person's desktop.
+Ctrl+R, and closing. Never do this on the person's desktop.
 
 It needs `sway`. With a DRM render node it uses `gles2`; without one it tries software Vulkan
 (lavapipe). `WLR_RENDERER=pixman` is only for sway itself: Hushnote finds no GPU adapter there and
@@ -64,6 +64,10 @@ name `Hushnote`.
 Click-driven recording needs the speech model in the throwaway home (the command copies it from
 `~/.local/share/hushnote/models` when it is there) and uses a stand-in for `pw-record`. Without
 the model it still clicks Search, and says that recording was not checked.
+
+With the model it also holds Ctrl+R down to start and to stop, from Home and from a transcript, and
+reads the session file each time. `scripts/window-input.py` sends the keys: a line `ctrl+r SECONDS`
+in its input. It needs no other program.
 
 ## Not covered
 

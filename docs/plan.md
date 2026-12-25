@@ -136,6 +136,9 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   newest first, each with a fragment; Up/Down and Enter open them, Escape closes. It runs on
   another thread over a copy of the text, a newer query cancels the older one, and the sidebar
   draws at most 100 results. Review questions and "Ask" answers are not searched.
+- **Recording from the keyboard:** Ctrl+R (`record_key` in `src/ui.rs`) goes on with the session
+  whose transcript is open, or starts a new one, and stops it from any view. It only works with
+  the window in front. Without the speech model it downloads it, like the button.
 - **Release and install:** `scripts/ci.sh` (on this machine, as CI) runs the tests and builds a
   portable release tarball (speech engine pinned to AVX2, never AVX-512); `scripts/install.sh`
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
