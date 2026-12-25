@@ -30,6 +30,11 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
   control at each stop. In `app_flow`, `focuses NAME KEY` checks it.
 - Edits are really saved, in `$E/home/notes/`. Read the file: the picture alone doesn't show that.
   `app` starts again from a fresh home.
+- To change the disk while the app is open, `drive` in `scripts/verify.sh` takes
+  `--when-saved TEXT --then COMMAND`. The run is held to the wall clock. Once TEXT is in the
+  session file, COMMAND runs in that shell (`PERSON`, `SESSION`, `EVIDENCE` are set), then the
+  app is waited for. Leave two seconds after the first edit for the autosave, and a few more
+  before the next edit. `app` uses this to rename the notes folder between two edits.
 
 The throwaway home already has settings. To see a first run, as `app` does with the system in English,
 delete `$E/home/.config/hushnote/config.json`. `verify.sh run` passes no `LANG`, so it starts in Spanish, and
