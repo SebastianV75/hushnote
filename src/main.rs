@@ -81,7 +81,7 @@ fn transcribe(args: &[String]) -> ExitCode {
                 lines.push(line);
             }
             Event::Status(s) => eprintln!("{s}"),
-            Event::Capture { .. } => {}
+            Event::Capture { .. } | Event::Ready => {}
             Event::Error(e) | Event::Failed(e) => {
                 eprintln!("hushnote: {e}");
                 failed = true;

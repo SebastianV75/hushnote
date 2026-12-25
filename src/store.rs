@@ -78,10 +78,15 @@ pub struct Meeting {
     /// The questions the user asked about the notes, oldest first.
     pub questions: Vec<Turn>,
     pub lines: Vec<Line>,
+    /// The app ended before every phrase of this recording was transcribed.
+    pub incomplete: bool,
     /// The file as last read or written; empty before the first save. It tells whether the
     /// session or the file changed since, and carries what `parse` does not model.
     pub source: String,
 }
+
+/// Written in the transcript when [`Meeting::incomplete`] is set.
+pub const INCOMPLETE: &str = "Some of this recording was not transcribed.";
 
 /// What [`Meeting::save`] did.
 #[derive(Debug, PartialEq)]
@@ -140,6 +145,9 @@ impl Meeting {
         if !self.summary_by.is_empty() {
             md.push_str(&format!("summary_by: {}\n", self.summary_by));
         }
+        if self.incomplete {
+            md.push_str("incomplete: true\n");
+        }
         md.push_str(&format!("---\n\n# {}\n\n", self.title));
         md.push_str(&format!("{NOTES}\n## My notes\n\n{}\n\n", unmarked(self.notes.trim())));
         md.push_str(&format!("{SUMMARY}\n{}\n\n", unmarked(self.summary.trim())));
@@ -157,6 +165,10 @@ impl Meeting {
             }
         }
         md.push_str(&format!("{TRANSCRIPT}\n## Transcript\n\n"));
+        if self.incomplete {
+            md.push_str(INCOMPLETE);
+            md.push_str("\n\n");
+        }
         for l in &self.lines {
             md.push_str(&format!("- **[{}] {}:** {}\n", clock(l.t_ms), l.speaker.name(), l.text));
         }
@@ -228,7 +240,7 @@ impl Meeting {
                 }
             )*};
         }
-        merge!(title, mode, subject, date, duration_ms, notes, summary, summary_by, review, questions, lines);
+        merge!(title, mode, subject, date, duration_ms, notes, summary, summary_by, incomplete, review, questions, lines);
         let copy = if conflict { Some(self.keep_copy(&disk)?) } else { None };
         // From here the outside version is the base: it is merged in, or safe in the copy.
         self.source = disk;
@@ -329,6 +341,7 @@ impl Meeting {
                         "mode" => m.mode = Mode::parse(&v),
                         "subject" => m.subject = v,
                         "summary_by" => m.summary_by = v,
+                        "incomplete" => m.incomplete = v.eq_ignore_ascii_case("true"),
                         _ => {}
                     }
                 }
@@ -503,7 +516,7 @@ fn split_sections(body: &str) -> (&str, Vec<(usize, &str)>) {
     (&body[..first], chunks)
 }
 
-const FRONT_KEYS: [&str; 6] = ["title", "date", "duration", "mode", "subject", "summary_by"];
+const FRONT_KEYS: [&str; 7] = ["title", "date", "duration", "mode", "subject", "summary_by", "incomplete"];
 
 /// The line of the top-level key `key`.
 fn front_line<'a>(front: &'a str, key: &str) -> Option<&'a str> {
@@ -531,7 +544,10 @@ fn own_lines(rank: usize, chunk: &str) -> Vec<&str> {
                     inside |= line.starts_with("### ");
                     inside
                 }
-                TRANSCRIPT => line.starts_with("- **[") && line.contains("] ") && line.contains(":** "),
+                TRANSCRIPT => {
+                    line.trim_end() == INCOMPLETE
+                        || (line.starts_with("- **[") && line.contains("] ") && line.contains(":** "))
+                }
                 _ => true,
             };
             !ours && !heading && !line.trim().is_empty()
@@ -582,7 +598,7 @@ fn merge_markdown(source: &str, m: &Meeting) -> String {
         SUMMARY => base.summary != now.summary,
         REVIEW => base.review != now.review,
         QUESTIONS => base.questions != now.questions,
-        _ => base.lines != now.lines,
+        _ => base.lines != now.lines || base.incomplete != now.incomplete,
     };
     let mut sections: Vec<(usize, String)> = Vec::new();
     for (rank, chunk) in chunks {
@@ -593,7 +609,7 @@ fn merge_markdown(source: &str, m: &Meeting) -> String {
         }
         let new = fresh.iter().find(|f| f.0 == rank).map(|f| f.1);
         // Lines only added to the transcript: append them, leaving the rest as it is.
-        if MARKERS[rank] == TRANSCRIPT && now.lines.starts_with(&base.lines) {
+        if MARKERS[rank] == TRANSCRIPT && now.lines.starts_with(&base.lines) && base.incomplete == now.incomplete {
             if let Some(new) = new {
                 let added: String = new.lines().filter(|l| l.starts_with("- **[")).skip(base.lines.len()).map(|l| format!("{l}\n")).collect();
                 let gap = if base.lines.is_empty() { "\n\n" } else { "\n" };
@@ -989,6 +1005,7 @@ mod tests {
                 Line { speaker: Speaker::Me, t_ms: 5_000, text: "Hi, shall we start?".into() },
                 Line { speaker: Speaker::Them, t_ms: 65_000, text: "Yes: the budget first.".into() },
             ],
+            incomplete: false,
             source: String::new(),
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
@@ -1035,6 +1052,39 @@ mod tests {
         // An unknown value is not an error either.
         assert_eq!(Mode::parse("workshop"), Mode::Meeting);
         assert_eq!(Mode::parse("class"), Mode::Class);
+        assert!(!m.incomplete, "files from before this flag load as complete");
+    }
+
+    #[test]
+    fn an_unfinished_transcript_is_said_in_the_session() {
+        let mut m = Meeting { title: "T".into(), date: "2026-11-17 10:00".into(), ..Default::default() };
+        assert!(!m.to_markdown().contains("incomplete"));
+        assert!(!m.to_markdown().contains(INCOMPLETE));
+        m.incomplete = true;
+        m.lines.push(Line { speaker: Speaker::Me, t_ms: 5_000, text: "hello".into() });
+        let md = m.to_markdown();
+        assert!(md.contains("\nincomplete: true\n"), "{md}");
+        assert!(md.contains(INCOMPLETE), "{md}");
+        let back = Meeting::parse(Path::new("/tmp/x.md"), &md);
+        assert!(back.incomplete);
+        assert_eq!(back.lines, m.lines);
+        // Saving again keeps one copy of the notice.
+        m.source = md;
+        m.notes = "later".into();
+        let again = m.to_markdown();
+        assert_eq!(again.matches(INCOMPLETE).count(), 1, "{again}");
+        assert!(again.contains("incomplete: true"));
+        // Marking a session that was already saved writes the notice into the transcript.
+        let mut later = Meeting {
+            title: "T".into(),
+            date: "2026-11-17 10:00".into(),
+            source: Meeting { title: "T".into(), date: "2026-11-17 10:00".into(), ..Default::default() }.to_markdown(),
+            ..Default::default()
+        };
+        later.incomplete = true;
+        let marked = later.to_markdown();
+        assert!(marked.contains(INCOMPLETE), "{marked}");
+        assert!(marked.contains("incomplete: true"), "{marked}");
     }
 
     #[test]
