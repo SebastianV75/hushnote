@@ -42,15 +42,17 @@ compositor without a screen, never on the person's desktop:
 ```bash
 E=~/.cache/agent-scratch/hushnote-verify-${VERIFY_TASK:-$(basename "$PWD")}
 scripts/verify.sh scenes home          # builds, and leaves the binary in $E/bin
-mkdir -p -m700 $E/run $E/home/.config
+R=$(mktemp -d)                         # short: socket paths have a limit of 107 letters
 cat > $E/twice.sh <<S
 $E/bin/hushnote & sleep 3
-$E/bin/hushnote; echo "second launch: exit \$?"   # at once, exit 0
+$E/bin/hushnote; echo "second launch: exit \$?"    # at once, exit 0
+sleep 1                                            # the window is made again
 swaymsg -t get_tree | grep -c '"app_id": "[^"]'    # 1 window
 swaymsg exit
 S
-env -i PATH=/usr/bin:/bin HOME=$E/home XDG_RUNTIME_DIR=$E/run WLR_BACKENDS=headless \
-  WLR_LIBINPUT_NO_DEVICES=1 sway -c <(echo "exec sh $E/twice.sh > $E/twice.log 2>&1")
+echo "exec sh $E/twice.sh > $E/twice.log 2>&1" > $E/sway.conf
+env -i PATH=/usr/bin:/bin HOME=$E/home XDG_RUNTIME_DIR=$R WLR_BACKENDS=headless \
+  WLR_LIBINPUT_NO_DEVICES=1 sway -c $E/sway.conf
 cat $E/twice.log
 ```
 
