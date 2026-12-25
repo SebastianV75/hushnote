@@ -8,7 +8,7 @@
 //! the partial summaries are then merged. The hosted models take a whole meeting at once.
 
 use crate::config::{Config, Summaries};
-use crate::destination::Destination;
+use crate::destination::{self, Destination};
 use crate::run::{self, Job, Limits, Sign, Stop};
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
@@ -805,10 +805,8 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
-        let here = Destination::new(self.provider, &self.url, &self.model, "").is_here();
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            // Through the proxy in HTTP_PROXY, what is for this computer would leave it.
-            .proxy(if here { None } else { ureq::Proxy::try_from_env() })
+            .proxy(destination::proxy(&url))
             .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global((self.limits.total < LIMITS.total).then_some(self.limits.total))

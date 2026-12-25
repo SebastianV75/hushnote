@@ -60,7 +60,7 @@ Smaller text exists only on the sheets, as a preview.
 
 ## Layout
 
-- The sidebar is 272 wide and has no background of its own. The main panel is bordered, 10 from the edges of the window, with a 56 header and a 46 footer.
+- The sidebar is 272 wide and has no background of its own. The main panel is bordered, 10 from the edges of the window, with a 56 header (taller when it needs a second line) and a 46 footer.
 - What is read goes in a centered column of 720 at most (`COLUMN`). Home and notebook covers use 960 (`COLUMN_WIDE`), for their grids.
 - One main action per view, with the red dot if it records. The rest are chips without a background.
 - The footer holds the notes folder or the last message on the left, and facts about what is open on the right. Don't put actions there.
@@ -69,7 +69,7 @@ Smaller text exists only on the sheets, as a preview.
 - A menu opens next to its button, and a question over a darkened window with the answer that changes nothing focused. Both are `raised` with a `line` border and close with Escape. When nobody asked for anything, as when a recording ends, the question goes in the view instead, so it doesn't interrupt.
 - Almost nothing moves: hover and the sound levels. Motion has to explain where something went.
 
-It has to work at 860x560, the smallest window. When space runs out, first drop dates and durations, then shorten labels. The title of the session and the main action stay.
+It has to work at 860x560, the smallest window. When space runs out, first drop dates and durations, then move what goes with the title to a second line of the header (the subject and the views), then shorten labels. The title of the session and the main action stay: a long title takes two lines before it is cut.
 
 ## Words
 
@@ -90,7 +90,7 @@ Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `pl
 
 Don't copy these into something new. Fixing one is its own change.
 
-- At 860x560 the header doesn't fit: the subject field covers the session's title and the date is cut. On Home, the mode chip is cut too.
+- While recording, the capsule covers the title of the session when the window is at the top of a small screen (seen at 1280x800).
 - `dim` has a contrast under 3:1 on the panel, and some hints and section labels use it.
 - Buttons made with `action_button` and an empty mark ("Previous", "Ask") have their label off center. Use `plain_button`.
 
