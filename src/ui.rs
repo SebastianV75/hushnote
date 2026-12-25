@@ -6547,7 +6547,8 @@ mod tests {
         assert_eq!(waiting_says(&rt), "The summary is waiting for your answer.");
         // The next try works, without anybody touching the window.
         std::fs::remove_file(&blocker).unwrap();
-        rt.frame(AUTOSAVE_S + 1.0);
+        // A resting window is only drawn again if `poll` says that something changed.
+        rt.update(|s, tx| assert!(poll(s, s.now + AUTOSAVE_S + 1.0, tx), "the saved session is not drawn"));
         later(&mut rt);
         assert!(rt.state.unsaved.is_empty());
         assert_eq!(Meeting::load(&file).unwrap().lines.len(), 1);
