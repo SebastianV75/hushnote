@@ -108,10 +108,21 @@ impl Config {
     }
 
     fn load_from(path: &Path) -> (Config, Option<String>) {
+        Config::load_or_create(path, system_language(|name| std::env::var(name).ok()))
+    }
+
+    /// The settings of someone who has none yet: their language, and the model that goes with it.
+    /// The default stays in Spanish: it fills in what is missing from an older file.
+    fn first_run(language: &str) -> Config {
+        Config { language: language.into(), speech_model: crate::models::for_language(language).path(), ..Config::default() }
+    }
+
+    /// `language` is only for a first run, when there is no file.
+    fn load_or_create(path: &Path, language: &str) -> (Config, Option<String>) {
         let mut config = match read(path) {
             Ok(Some(config)) => config,
             Ok(None) => {
-                let config = Config::default();
+                let config = Config::first_run(language);
                 let _ = config.write_to(path);
                 config
             }
@@ -235,6 +246,14 @@ impl Config {
     }
 }
 
+/// The system's language if the app offers it, else Spanish. The first of these variables that
+/// isn't empty decides, as in any program (POSIX): `en_US.UTF-8` is English, `C` is no language.
+fn system_language(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().filter_map(var).find(|v| !v.is_empty()).unwrap_or_default();
+    let code = locale.split(['_', '.', '@']).next().unwrap_or_default();
+    crate::models::LANGUAGES.iter().map(|(c, _)| *c).find(|c| *c == code).unwrap_or("es")
+}
+
 /// The settings in `path`: `None` when there is no file, or why it can't be read.
 fn read(path: &Path) -> Result<Option<Config>, String> {
     match std::fs::read_to_string(path) {
@@ -344,6 +363,75 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(Config::load_from(&path).1, None, "the first run");
         assert_eq!(names(&dir), ["config.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_system_language_is_the_first_variable_that_is_not_empty() {
+        for (all, messages, lang, want) in [
+            (None, None, Some("en_US.UTF-8"), "en"),
+            (None, None, Some("es_MX.UTF-8"), "es"),
+            (None, None, Some("en"), "en"),
+            (None, None, Some("en@euro"), "en"),
+            (Some(""), Some(""), Some("en_GB.UTF-8"), "en"),
+            (Some("es_MX.UTF-8"), Some("en_US"), Some("en_US"), "es"),
+            (Some("en_US"), Some("es_ES"), Some("es_MX"), "en"),
+            (None, Some("en_US"), Some("es_MX"), "en"),
+            // Set, but to none of the languages the app offers: the next variable doesn't count.
+            (Some("C"), None, Some("en_US.UTF-8"), "es"),
+            (Some("C.UTF-8"), None, None, "es"),
+            (None, Some("de_DE"), Some("en_US"), "es"),
+            (None, None, Some("POSIX"), "es"),
+            (None, None, Some("fr_FR.UTF-8"), "es"),
+            (None, None, Some("enm_GB"), "es"),
+            (None, None, Some(""), "es"),
+            (None, None, None, "es"),
+        ] {
+            let var = |name: &str| match name {
+                "LC_ALL" => all,
+                "LC_MESSAGES" => messages,
+                _ => lang,
+            };
+            assert_eq!(system_language(|name| var(name).map(String::from)), want, "{all:?} {messages:?} {lang:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_run_starts_in_the_system_language_with_its_model() {
+        for (language, model) in [("en", crate::models::PARAKEET_EN.path()), ("es", crate::models::PARAKEET_V3.path())] {
+            let dir = scratch(&format!("first-{language}"), b"");
+            let path = dir.join("config.json");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(Config::load_or_create(&path, language).1, None);
+            let on_disk = read(&path).unwrap().expect("written");
+            assert_eq!((on_disk.language.as_str(), &on_disk.speech_model), (language, &model));
+            // From then on it is a setting: the system's language no longer counts.
+            for system in ["en", "es"] {
+                let (back, _) = Config::load_or_create(&path, system);
+                assert_eq!((back.language.as_str(), &back.speech_model), (language, &model));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn settings_that_exist_do_not_follow_the_system_language() {
+        for (tag, text) in [("without", &b"{ \"check_updates\": false }"[..]), ("blank", b"{ \"language\": \"\" }"), ("damaged", b"{ \"language\": \"en\", }"), ("nothing", b"")] {
+            let dir = scratch(&format!("lang-{tag}"), text);
+            let path = dir.join("config.json");
+            let (config, _) = Config::load_or_create(&path, "en");
+            assert_eq!((config.language.as_str(), config.speech_model), ("es", crate::models::PARAKEET_V3.path()), "{tag}");
+            assert_eq!(std::fs::read(&path).unwrap(), text, "{tag}: opening leaves it alone");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A link to a disk that isn't there is not a first run either.
+        let dir = scratch("lang-link", b"");
+        let path = dir.join("config.json");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("unmounted/config.json"), &path).unwrap();
+        let (config, problem) = Config::load_or_create(&path, "en");
+        assert!(problem.is_some());
+        assert_eq!(config.language, "es");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

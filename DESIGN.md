@@ -19,7 +19,7 @@ Keep these. A screen that loses them could belong to any app.
 - **Sheets and folders.** A session is a sheet: date, title and real lines from its notes. A notebook is a folder with its newest sheets sticking out, the ones behind slightly tilted. Never replace the lines with an icon or a grey placeholder, and never use paper for settings, notices or empty boxes.
 - **The block wordmark**, "hush" in grey and "note" in white. Only on Home.
 - **The transcript as a conversation.** You on the right in a bubble, Them on the left without one, with the time in the margin.
-- **The capsule.** While recording, a small bar at the top of the screen with a red dot, the time and the last phrase. It takes no clicks. When a track has no audio it says so instead of the phrase; a muted microphone is said in yellow before it, because the others can still be heard.
+- **The capsule.** While recording with another window in front, a small bar at the top of the screen with a red dot, the time and the last phrase. It goes away while Hushnote has the focus, because the window already says all of it and the bar would cover the title. It takes no clicks. When a track has no audio it says so instead of the phrase; a muted microphone is said in yellow before it, because the others can still be heard.
 
 A new screen starts by deciding what the main thing on it is, and whether it is paper (something the person made) or desk (a tool to work with it).
 
@@ -90,7 +90,6 @@ Look for it in `src/ui.rs` first: `nav_item`, `action_button` (with a mark), `pl
 
 Don't copy these into something new. Fixing one is its own change.
 
-- While recording, the capsule covers the title of the session when the window is at the top of a small screen (seen at 1280x800).
 - `dim` has a contrast under 3:1 on the panel, and some hints and section labels use it.
 - Buttons made with `action_button` and an empty mark ("Previous", "Ask") have their label off center. Use `plain_button`.
 

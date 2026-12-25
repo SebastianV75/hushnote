@@ -29,8 +29,9 @@ it says how to run it.
 
 ## Not covered
 
-A real microphone, the audio of a real call and the capsule on top of other windows. Script time is
-virtual, so a script can't drive a recording. Say it was not checked.
+A real microphone, the audio of a real call, and the capsule showing when the window loses the focus
+and hiding when it comes back. Script time is virtual, so a script can't drive a recording. Say it
+was not checked.
 
 Signals are only handled when the app opens a real window: `kill` on a `--snap` or `--script` run
 proves nothing.
