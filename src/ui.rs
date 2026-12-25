@@ -519,6 +519,12 @@ impl Ui {
         self.speech_ready_override.unwrap_or_else(|| models::ready(&self.config.speech_model))
     }
 
+    /// Whether the voice detector is missing: canceled, failed, or never downloaded. Recording works
+    /// without it, so it doesn't count for `speech_ready`.
+    fn detector_missing(&self) -> bool {
+        !self.demo && !models::VAD.installed()
+    }
+
     /// The catalog entry for the configured model (the language's for a path outside it).
     fn speech_artifact(&self) -> &'static models::Artifact {
         models::for_path(&self.config.speech_model).unwrap_or_else(|| models::for_language(&self.config.language))
@@ -540,14 +546,16 @@ impl Ui {
         }
     }
 
-    /// Downloads the configured speech model (and Silero VAD) in the background.
+    /// Downloads the configured speech model and Silero VAD in the background, or only Silero VAD
+    /// if the model is already there.
     fn download_speech(&mut self) {
         if self.download.is_some() || self.demo {
             return;
         }
-        let artifact = self.speech_artifact();
+        let only_detector = self.speech_ready();
+        let artifact = if only_detector { &models::VAD } else { self.speech_artifact() };
         // It goes to the standard folder: a model missing from another one is used from there.
-        if self.config.speech_model != artifact.path() {
+        if !only_detector && self.config.speech_model != artifact.path() {
             self.config.speech_model = artifact.path();
             self.save_config();
         }
@@ -566,7 +574,10 @@ impl Ui {
                     }
                 })
                 .and_then(|_| models::VAD.download(&cancel, |_, _| {}))
-                .map(|_| format!("{} is ready. Press New session to start.", artifact.name));
+                .map(|_| match only_detector {
+                    true => "The voice detector is ready.".to_string(),
+                    false => format!("{} is ready. Press New session to start.", artifact.name),
+                });
             let _ = tx.send(DlMsg::Done(Fetch::Speech, result));
             wake();
         });
@@ -3081,7 +3092,7 @@ fn home_view(s: &Ui) -> El {
     } else {
         c.child(stats.pt(8.0)).child(start.pt(10.0))
     };
-    if !s.speech_ready() || s.summaries_need_setup() || s.download.is_some() {
+    if !s.speech_ready() || s.detector_missing() || s.summaries_need_setup() || s.download.is_some() {
         c = c.child(
             col()
                 .key("setup")
@@ -3594,13 +3605,19 @@ fn speech_row(s: &Ui) -> El {
             .help("The language of your sessions. Each one downloads its own model once.");
         row().gap(6.0).center_y().child(action).child(language)
     };
+    let only_detector = s.speech_ready() && s.detector_missing();
     let right = match &s.download {
         // The language can't change now, and there is no room for it: Cancel brings it back.
         Some(d) if d.what == Fetch::Speech => download_progress(d, 140.0),
-        _ if s.speech_ready() => with_language(ready()),
-        _ => with_language(action_button("setup-speech", &format!("Download · {}", models::megabytes(a.bytes)), el(), |s: &mut Ui| s.download_speech())),
+        _ if s.speech_ready() && !only_detector => with_language(ready()),
+        _ => with_language(action_button("setup-speech", &format!("Download · {}", models::megabytes(if only_detector { models::VAD.bytes } else { a.bytes })), el(), |s: &mut Ui| s.download_speech())),
     };
-    setup_row("setup-speech-row", format!("Transcription · {}", a.name), format!("{}. Runs on this machine.", a.note), right)
+    let detail = if only_detector {
+        "The voice detector is missing. Without it, silence can turn into made-up text.".to_string()
+    } else {
+        format!("{}. Runs on this machine.", a.note)
+    };
+    setup_row("setup-speech-row", format!("Transcription · {}", a.name), detail, right)
 }
 
 /// What writes the summary, by name. "Local" is only this computer.

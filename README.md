@@ -110,7 +110,7 @@ Hushnote has no server and no analytics. These are the connections it makes:
 |---|---|---|
 | You open the app, at most once a day (it tries again next time if it fails), or press **Check now** | `api.github.com` | A question: is there a new version? To turn it off: Home › Updates › **Check automatically** |
 | You press **Update** | `github.com` and its download servers | Nothing of yours |
-| You download a speech model, or press **New session** without one (740 MB) | `huggingface.co` and its download servers | Nothing of yours |
+| You download a speech model, or press **New session** without one (740 MB), or download the voice detector alone (1.2 MB) | `huggingface.co` and its download servers | Nothing of yours |
 | You open the app | The local LLM: Ollama on your own computer, or the computer in `llm_url` if you changed it | A question: which models are there? It doesn't wait for your permission |
 | You download the summary model (2.5 GB) | Ollama's library, through Ollama | Nothing of yours |
 | Summary, Review or Ask with **Local** (the default) | The local LLM: Ollama on your own computer. If you changed `llm_url`, the computer it names, once you allow it | The text listed below |

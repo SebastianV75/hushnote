@@ -82,6 +82,10 @@ impl Artifact {
     }
 
     /// Downloaded (checked by size; the checksum was checked when it was downloaded).
+    pub fn installed(&self) -> bool {
+        self.installed_in(&dir())
+    }
+
     fn installed_in(&self, dir: &Path) -> bool {
         std::fs::metadata(dir.join(self.file)).is_ok_and(|m| m.len() == self.bytes)
     }
@@ -774,7 +778,7 @@ mod tests {
         })
         .unwrap();
         assert!(first.unwrap() > partial, "it resumed instead of starting over");
-        assert!(VAD.installed_in(&dir()) && path.exists() && !part.exists());
+        assert!(VAD.installed() && path.exists() && !part.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

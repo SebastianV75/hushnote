@@ -304,6 +304,23 @@ app_flow() {
   SYSTEM=()
   fresh_home
 
+  # The speech model without the voice detector: Home offers the detector alone. The model is an
+  # empty file of its size, and the proxy that isn't there makes the download fail.
+  local models="$PERSON/.local/share/hushnote/models"
+  mkdir -p "$models"
+  truncate -s 739508576 "$models/parakeet-tdt-0.6b-v3-Q8_0.gguf"
+  SYSTEM=(HTTPS_PROXY=http://127.0.0.1:9)
+  drive no-detector 1
+  shows no-detector setup-speech "1.2 MB"
+  drive no-detector-failed 5 '[{"t":0.5,"type":"click","key":"setup-speech"}]'
+  shows no-detector-failed setup-speech "1.2 MB"
+  SYSTEM=()
+  truncate -s 1241056 "$models/silero-vad-v6.2-F32.gguf"
+  drive detector 1
+  ! grep -q '"setup-speech"' "$EVIDENCE/app/detector.json" || die "Home offers a download with nothing missing"
+  printf 'ok: detector: nothing left to download\n'
+  fresh_home
+
   python3 - "$EVIDENCE/app/silence.wav" <<'PY'
 import sys, wave
 with wave.open(sys.argv[1], "wb") as w:
