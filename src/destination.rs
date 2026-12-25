@@ -28,7 +28,7 @@ impl Destination {
         Destination::knowing_cloud(provider, url, model, cli_model, false)
     }
 
-    /// `runs_elsewhere` is what `/api/tags` said: a copy of a cloud model keeps that mark even
+    /// `runs_elsewhere` is what `/api/show` said: a copy of a cloud model keeps that mark even
     /// when its name does not end in `cloud`. The name is still enough on its own.
     pub fn knowing_cloud(provider: Summaries, url: &str, model: &str, cli_model: &str, runs_elsewhere: bool) -> Destination {
         let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into() };
@@ -134,8 +134,7 @@ fn host(url: &str) -> Option<String> {
 
 fn is_this_computer(host: &str) -> bool {
     // `localhost.` is the same name with the DNS root written out.
-    let host = host.strip_suffix('.').unwrap_or(host);
-    host == "localhost"
+    matches!(host, "localhost" | "localhost.")
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
         || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }

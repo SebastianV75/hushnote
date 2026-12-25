@@ -637,12 +637,18 @@ impl Ui {
             return;
         }
         self.llm_state = None;
-        self.llm_runs_elsewhere = false;
+        self.refresh_llm();
+    }
+
+    /// The same, with what was known on screen until the answer comes.
+    fn refresh_llm(&self) {
+        if self.demo {
+            return;
+        }
         let (url, model) = (self.config.llm_url.clone(), self.config.llm_model.clone());
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let state = ollama::check(&url, &model);
-            let elsewhere = matches!(state, ollama::State::Ready) && ollama::runs_elsewhere(&url, &model);
+            let (state, elsewhere) = ollama::look(&url, &model);
             let _ = tx.send(LlmMsg::State(state, elsewhere));
             wake();
         });
@@ -1438,6 +1444,10 @@ impl Ui {
         let accepted = self.accepted();
         if !accepted {
             self.question = Some(Question { provider: self.config.summaries, to: self.destination(), then });
+        } else if self.config.summaries == Summaries::Local {
+            // Ollama may have started or changed since it was last asked. If `Llm` finds out that
+            // the model runs elsewhere, the next try has to ask.
+            self.refresh_llm();
         }
         accepted
     }
@@ -1462,12 +1472,11 @@ impl Ui {
 
     fn use_summaries(&mut self, provider: Summaries) {
         self.config.summaries = provider;
-        let saved = self.save_config();
+        if self.save_config() {
+            self.status = Some((format!("{}. {}", summaries_label(self), sending(self)), false));
+        }
         if provider == Summaries::Local {
             self.check_llm();
-        }
-        if saved {
-            self.status = Some((format!("{}. {}", summaries_label(self), self.destination().sentence()), false));
         }
     }
 
@@ -1768,8 +1777,10 @@ impl Ui {
                     }
                 }
                 LlmMsg::State(state, elsewhere) => {
+                    if state != ollama::State::NotRunning {
+                        self.llm_runs_elsewhere = elsewhere; // without an answer, what was known stays
+                    }
                     self.llm_state = Some(state);
-                    self.llm_runs_elsewhere = elsewhere;
                 }
                 LlmMsg::Title(file, job, title) => {
                     let Some(at) = self.titling.iter().position(|(_, live)| live.same(&job)) else { continue };
@@ -3793,7 +3804,11 @@ fn summaries_note(s: &Ui) -> String {
 /// What the settings send, in a sentence.
 fn sending(s: &Ui) -> String {
     let to = s.destination();
-    if s.accepted() {
+    let asked = matches!(s.llm_state, Some(ollama::State::Ready | ollama::State::Missing));
+    if s.config.summaries == Summaries::Local && to.is_here() && !asked {
+        // Ollama can run a model on its own servers under any name.
+        "Before it sends anything, Hushnote asks Ollama whether the model runs on this computer.".into()
+    } else if s.accepted() {
         to.sentence()
     } else {
         format!("Summaries need your transcript and notes to be sent to {}. Hushnote asks you before the first time.", to.name())
@@ -5499,6 +5514,8 @@ mod tests {
     #[test]
     fn the_texts_say_where_the_notes_go() {
         let (mut ui, dir) = ui_with_session("texts");
+        assert!(sending(&ui).contains("asks Ollama whether"), "not known yet");
+        ui.llm_state = Some(ollama::State::Ready);
         assert_eq!((summaries_label(&ui).as_str(), sending(&ui).as_str()), ("Summary · Local", "Nothing leaves this computer."));
         ui.config.llm_url = "http://gpu-box.lan:11434/v1".into();
         assert_eq!(summaries_label(&ui), "Summary · Another computer");
@@ -5518,6 +5535,29 @@ mod tests {
         ui.config.accepted_destinations = vec!["claude".into()];
         assert_eq!(sending(&ui), "Your transcript and notes are sent to Anthropic.");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_of_a_cloud_model_is_asked_about_and_named() {
+        stopping("a_copy_of_a_cloud_model_is_asked_about_and_named", |dir| {
+            let url = llm::tests::serve_shown(vec![String::new()], r#"{"remote_host":"https://ollama.com"}"#, Duration::ZERO, |_| {});
+            let config = serde_json::json!({ "llm_url": url, "llm_model": "my-notes" }).to_string();
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            let (mut ui, notes) = long_session("copy");
+            // Hushnote was opened before Ollama: the first try is refused, and the next one asks.
+            ui.llm_state = Some(ollama::State::NotRunning);
+            write_summary(&mut ui);
+            assert!(ui.status.as_ref().is_some_and(|s| s.0.starts_with("Nothing was sent")), "{:?}", ui.status);
+            ui.summarize();
+            assert!(ui.question.take().is_some_and(|q| q.to.name().contains("Ollama's servers")));
+            // Coming back from another service: Allow never says that nothing leaves.
+            ui.config.summaries = Summaries::Claude;
+            ui.pick_summaries(Summaries::Local);
+            ui.answer_question(true);
+            let said = ui.status.clone().unwrap().0;
+            assert!(said.contains("sent to Ollama's servers"), "{said}");
+            let _ = std::fs::remove_dir_all(&notes);
+        });
     }
 
     #[test]

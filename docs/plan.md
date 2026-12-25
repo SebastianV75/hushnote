@@ -73,7 +73,8 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
     sent when it ended. Now each destination is accepted once (`accepted_destinations`): a service,
     the provider OpenCode's model names, the host in `llm_url`, or Ollama's servers for its `cloud`
     models, or both when another computer runs one of those. A copy of a cloud model under another
-    name is recognised from Ollama's `/api/tags` (`remote_model` / `remote_host`). `src/destination.rs`
+    name is recognised from Ollama's `/api/show` (`remote_model` / `remote_host`), asked before each
+    text: Ollama reads the name its own way, and without a clear answer nothing is sent. `src/destination.rs`
     decides which one it is and `Llm::answer`, which everything sent
     goes through, refuses the ones not accepted, so a new button can't skip the question. A service
     chosen before this existed is asked about too. Every request to this computer ignores
