@@ -4308,6 +4308,8 @@ fn footer(s: &Ui, m: Option<&Meeting>) -> El {
         None => row().child(text(tilde(&s.config.notes_dir)).font(mono(12.5)).color(P::secondary())),
     };
     let right = match m {
+        // What closing again does, and where the copy is, needs the whole line in a small window.
+        _ if shown.as_ref().is_some_and(|(msg, _)| says_close(msg)) => row(),
         Some(m) if s.is_live(m) => row().key("meters").gap(22.0).center_y().child(meter("You", &s.meters.me)).child(meter("Them", &s.meters.them)),
         Some(m) if s.view == View::Summary && !m.summary.trim().is_empty() => {
             let mut r = row().gap(22.0);
@@ -4835,6 +4837,7 @@ fn scene_kept(s: &mut Ui) {
 /// Adding them with the notes folder missing, and an update out: the most the sidebar holds.
 fn scene_kept_no_folder(s: &mut Ui) {
     scene_update(s);
+    s.updates.state.available = Some("99.0.0".into()); // newer than any version built
     s.kept = vec![store::Kept { file: PathBuf::new(), name: "Budget review".into() }];
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
 }
@@ -7097,10 +7100,14 @@ mod tests {
 
     #[test]
     fn the_notice_of_the_copies_fits_in_the_smallest_window() {
+        assert!(laid_out(scene_kept_no_folder, (860.0, 560.0)).contains_key("update-notice"));
         for scene in [scene_kept as fn(&mut Ui), scene_kept_no_folder] {
             let at = laid_out(scene, (860.0, 560.0));
             let (notice, add, folder) = (at["kept-notice"], at["kept-add"], at["kept-folder"]);
             assert!(add[0] + add[2] <= folder[0] && folder[0] + folder[2] <= notice[0] + notice[2]);
+            if let Some(update) = at.get("update-notice") {
+                assert!(notice[1] + notice[3] <= update[1] && update[1] + update[3] <= 560.0);
+            }
             assert!(notice[1] + notice[3] <= 560.0 && at["nav-notebook"][1] + at["nav-notebook"][3] <= notice[1]);
         }
     }
