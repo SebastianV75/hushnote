@@ -16,6 +16,7 @@ scripts/verify.sh app               # build, then search, edit, save and reopen 
 scripts/verify.sh scenes            # build, then a picture of every screen, in two sizes
 scripts/verify.sh scenes home ask   # only these
 scripts/verify.sh focus home        # build, then what has the keyboard focus after each Tab
+scripts/verify.sh window            # build, then a real window in a private headless sway
 scripts/verify.sh run ARGS...       # the binary you just built, in the throwaway home
 scripts/verify.sh clean --dry-run   # what clean would remove, and what other tasks left
 scripts/verify.sh clean             # remove this task's evidence, once you no longer need it
@@ -41,13 +42,14 @@ it calls it on its own. Where `heavy` isn't installed, build one Hushnote at a t
 | The window, search, notes, tasks, settings (`src/ui.rs`, `src/search.rs`, `src/store.rs`, `src/config.rs`) | `app`, and `scenes` for the screens it affects | [`features/window.md`](features/window.md) |
 | Recording, transcription, closing the app (`src/audio.rs`, `src/session.rs`, `src/vad.rs`, `src/shutdown.rs`) | `app`, and the tests | [`features/recording.md`](features/recording.md) |
 | Summaries, review, Ask (`src/llm.rs`, `src/ollama.rs`) | The tests, and `scenes summary review ask ask-clear` | [`features/summaries.md`](features/summaries.md) |
-| Opening it again (`src/instance.rs`, `run` in `src/ui.rs`) | The tests, and by hand in a private compositor | [`features/window.md`](features/window.md) |
+| Opening it again (`src/instance.rs`, `run` in `src/ui.rs`) | The tests, and `window` | [`features/window.md`](features/window.md) |
+| Focus, workspaces, closing, a click that records | `window` | [`features/window.md`](features/window.md) |
 | Updates, install (`src/update.rs`, `scripts/install.sh`) | The tests, and the `update*` scenes | [`features/updates.md`](features/updates.md) |
 
 ## Safety
 
-- Never run the binary outside `scripts/verify.sh run`. On its own it reads and writes the person's
-  notes, settings and models, and looks for updates on GitHub.
+- Never run the binary outside `scripts/verify.sh run` or `scripts/verify.sh window`. On its own it
+  reads and writes the person's notes, settings and models, and looks for updates on GitHub.
 - The throwaway home has one session, no update check and no summary server.
 - Everything goes to `~/.cache/agent-scratch/hushnote-verify-<task>/`, never `/tmp`. `<task>` is the
   name of the checkout's folder; set `VERIFY_TASK` to choose it.
