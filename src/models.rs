@@ -650,7 +650,10 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let error = std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(600));
+                    while fake.ranges.lock().unwrap().len() <= before {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(200)); // let its first part arrive
                     cancel.store(true, Ordering::Relaxed);
                 });
                 fake.download_with_detector(&cancel).unwrap_err()
