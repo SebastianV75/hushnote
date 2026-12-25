@@ -1329,6 +1329,7 @@ mod tests {
             source: String::new(),
             rescued: None,
             rescued_text: String::new(),
+            replaces_outside: false,
         };
         let back = Meeting::parse(&m.file, &m.to_markdown());
         assert_eq!(back.title, "Planning 'Q1'");
@@ -1872,7 +1873,7 @@ mod tests {
             ("as it was", |_| (), &["- outside"]),
             ("changed again", |m| std::fs::write(&m.file, m.source.replace("- outside", "- outside, later")).unwrap(), &["- outside, later"]),
             ("removed with its folder", |m| std::fs::remove_dir_all(m.file.parent().unwrap()).unwrap(), &["- outside"]),
-            ("no longer a session", |m| std::fs::write(&m.file, "now just my note\n").unwrap(), &["", "- outside"]),
+            ("no longer a session", |m| std::fs::write(&m.file, "now just my note\n").unwrap(), &["- outside", ""]), // "(conflict) (2)" sorts first
         ];
         for (name, after, want) in cases {
             let (tmp, mut m) = annotated("replaced");
