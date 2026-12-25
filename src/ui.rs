@@ -6175,12 +6175,41 @@ mod tests {
     /// that plays speech (see docs/plan.md), and `HUSHNOTE_TEST_CONFIG` pointing at a `config.json` whose
     /// `notes_dir` is scratch space:
     /// `cargo test --release e2e -- --ignored --nocapture`
+    ///
+    /// The speech model is loaded first (up to `HUSHNOTE_E2E_LOAD_TIMEOUT` seconds, 120 by
+    /// default) and reused when recording starts, so `HUSHNOTE_E2E_SECONDS` (26 by default)
+    /// counts only once the model is ready.
     #[test]
     #[ignore = "needs the speech model and a fake pw-record"]
     fn e2e_record_stop_and_save() {
-        let started = std::time::Instant::now();
         let mut ui = Ui::new(None);
         ui.config.llm_url = "http://127.0.0.1:9/v1".into(); // no LLM here: the summary must fail cleanly
+
+        // Load the speech model before starting the recording clock; `session::load_model` keeps
+        // it cached so `new_meeting` reuses it instead of loading it again.
+        let load_timeout_s: f64 = std::env::var("HUSHNOTE_E2E_LOAD_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &f64| v.is_finite() && *v > 0.0)
+            .unwrap_or(120.0);
+        let load_started = std::time::Instant::now();
+        let model = ui.config.speech_model.clone();
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = loaded_tx.send(crate::session::load_model(&model).map(|_| ()));
+        });
+        match loaded_rx.recv_timeout(Duration::from_secs_f64(load_timeout_s)) {
+            Ok(Ok(())) => eprintln!("[{:5.1}s] speech model loaded", load_started.elapsed().as_secs_f64()),
+            Ok(Err(e)) => panic!("speech model did not load: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("speech model did not finish loading within {load_timeout_s}s");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("speech model loader stopped before finishing");
+            }
+        }
+
+        let started = std::time::Instant::now();
         let tick = |ui: &mut Ui| {
             ui.now = started.elapsed().as_secs_f64();
             ui.drain();
