@@ -141,6 +141,8 @@ const SAVE_FAILED: &str = "Could not save the session";
 const CLOSE_UNSAVED: &str = "Some changes could not be saved. Close again to quit without them.";
 /// The same, when a copy of everything was kept: where it is goes after it.
 const CLOSE_KEPT: &str = "Not saved. A copy is in ";
+/// The same, with phrases still to transcribe. What is lost goes first: a small window cuts the end.
+const CLOSE_KEPT_PART: &str = "Closing loses the last phrases. The rest is in ";
 const COLUMN: f32 = 720.0;
 /// The column of Home and of a notebook cover: four cards of [`CARD_W`] across.
 const COLUMN_WIDE: f32 = 960.0;
@@ -799,7 +801,19 @@ impl Ui {
         let dir = self.config.notes_dir.clone();
         // With no sessions, it may be the empty folder of a disk that isn't connected: what is
         // written there disappears from sight when it is, so the copies stay.
-        let keep = store::list(&dir).is_empty();
+        let on_disk = store::list(&dir);
+        let keep = on_disk.is_empty();
+        // The folder may have come back since Hushnote opened: its sessions have to be known here,
+        // or a copy of one of them would be added again.
+        for m in on_disk {
+            if self.index_of(&m.file).is_none() {
+                self.insert_session(m);
+            }
+        }
+        let missing = store::kept_copies(&crate::config::unsaved_dir(), &self.meetings);
+        let before = self.kept.len();
+        self.kept.retain(|k| missing.iter().any(|m| m.file == k.file));
+        let already = self.kept.len() < before;
         self.kept_problem = None;
         let mut added = Vec::new();
         for copy in std::mem::take(&mut self.kept) {
@@ -807,11 +821,7 @@ impl Ui {
                 Ok(m) => {
                     added.push(m.title.clone());
                     self.unseen.insert(m.file.clone());
-                    let at = self.meetings.partition_point(|o| (&o.date, &o.file) > (&m.date, &m.file));
-                    self.meetings.insert(at, m);
-                    if let Some(i) = self.selected.as_mut().filter(|i| **i >= at) {
-                        *i += 1;
-                    }
+                    let at = self.insert_session(m);
                     self.save(at); // the title may have changed
                 }
                 Err(e) => self.kept_problem = Some(e),
@@ -819,18 +829,36 @@ impl Ui {
         }
         self.look_for_kept();
         let what = match added.as_slice() {
-            [] => return,
+            [] => {
+                if already && self.kept_problem.is_none() {
+                    self.inform("Already in your notes folder.");
+                }
+                return;
+            }
             [title] => format!("Added \"{title}\""),
             all => format!("Added {} sessions", all.len()),
         };
         self.inform(if keep { format!("{what}. A copy also stays in {}.", tilde(&crate::config::unsaved_dir())) } else { format!("{what} to your notes folder.") });
     }
 
+    /// Puts a session in its place in the list; the open one stays open. Returns where it is.
+    fn insert_session(&mut self, m: Meeting) -> usize {
+        let at = self.meetings.partition_point(|o| (&o.date, &o.file) > (&m.date, &m.file));
+        self.meetings.insert(at, m);
+        if let Some(i) = self.selected.as_mut().filter(|i| **i >= at) {
+            *i += 1;
+        }
+        self.search_stale = true;
+        at
+    }
+
     /// What closing again does with what couldn't be saved.
     fn close_message(&self) -> String {
         let kept = |f: &PathBuf| self.index_of(f).is_some_and(|i| self.meetings[i].is_kept());
         if self.unsaved.iter().all(kept) {
-            format!("{CLOSE_KEPT}{}. Close again to quit.", tilde(&crate::config::unsaved_dir()))
+            let copies = tilde(&crate::config::unsaved_dir());
+            // Phrases still in the queue are in no file.
+            if matches!(self.rec, Rec::Idle) { format!("{CLOSE_KEPT}{copies}. Close again to quit.") } else { format!("{CLOSE_KEPT_PART}{copies}") }
         } else {
             CLOSE_UNSAVED.into()
         }
@@ -2199,7 +2227,7 @@ impl Ui {
 }
 
 fn says_close(status: &str) -> bool {
-    status == CLOSE_UNSAVED || status.starts_with(CLOSE_KEPT)
+    status == CLOSE_UNSAVED || status.starts_with(CLOSE_KEPT) || status.starts_with(CLOSE_KEPT_PART)
 }
 
 fn default_view(m: &Meeting) -> View {
@@ -4834,11 +4862,13 @@ fn scene_kept(s: &mut Ui) {
     s.status = Some((format!("{CLOSE_KEPT}~/.local/share/hushnote/unsaved. Close again to quit."), true));
 }
 
-/// Adding them with the notes folder missing, and an update out: the most the sidebar holds.
+/// Adding them with the notes folder missing, and an update out: the most the sidebar holds. The
+/// close waits with phrases still to transcribe.
 fn scene_kept_no_folder(s: &mut Ui) {
     scene_update(s);
     s.updates.state.available = Some("99.0.0".into()); // newer than any version built
     s.kept = vec![store::Kept { file: PathBuf::new(), name: "Budget review".into() }];
+    s.status = Some((format!("{CLOSE_KEPT_PART}~/.local/share/hushnote/unsaved"), true));
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
 }
 
@@ -7011,6 +7041,33 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_comes_back_while_open_does_not_get_a_session_twice() {
+        // The folder has an earlier version of the session.
+        let (dir, moved, copy) = closed_without_the_folder("kept-while-open");
+        let mut ui = opened_again(&dir, &[&copy]);
+        assert!(ui.meetings.is_empty());
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.add_kept();
+        let sessions = store::list(&dir);
+        assert_eq!((sessions.len(), ui.meetings.len()), (2, 2), "the one that was there shows too");
+        assert_eq!(sessions.iter().filter(|m| m.notes == "latest" && m.title.ends_with("(recovered)")).count(), 1);
+        assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The folder already has that same text.
+        let (dir, moved, copy) = closed_without_the_folder("kept-while-open-same");
+        let mut ui = opened_again(&dir, &[&copy]);
+        std::fs::copy(&copy, moved.join("a.md")).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        ui.add_kept();
+        assert_eq!((store::list(&dir).len(), ui.meetings.len()), (1, 1));
+        assert_eq!(store::list(&dir)[0].notes, "latest");
+        assert!(!ui.kept.iter().any(|k| k.file == copy) && ui.kept_problem.is_none());
+        assert_eq!(ui.status, Some(("Already in your notes folder.".into(), false)));
+        let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn a_kept_copy_goes_to_the_folder_now_in_the_settings() {
         let (dir, moved, copy) = closed_without_the_folder("kept-changed");
         let mut ui = opened_again(&moved, &[&copy]);
@@ -7077,6 +7134,21 @@ mod tests {
         }
         assert!(!first.exists() && !second.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_that_stalls_without_the_folder_says_the_copy_is_not_everything() {
+        let (mut ui, dir, moved) = open_folder("kept-stalled");
+        ui.model_ready = true;
+        assert!(!matches!(ui.rec, Rec::Idle), "phrases are still to come");
+        ui.notes = TextEdit::new("latest");
+        assert!(!ui.close_requested());
+        assert!(!ui.close_due(0.0) && !ui.close_due(CLOSE_STALL_S));
+        let said = ui.status.clone().unwrap().0;
+        assert!(says_close(&said) && said.starts_with(CLOSE_KEPT_PART), "{said}");
+        ui.rec = Rec::Idle;
+        assert!(ui.close_message().starts_with(CLOSE_KEPT));
+        let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&moved));
     }
 
     #[test]
