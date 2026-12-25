@@ -5054,7 +5054,7 @@ mod tests {
             // "Not now" goes away with its question, and "Delete" takes "Clear" with it.
             for (scene, buttons) in [(scene_summary_waiting_host as fn(&mut Ui), &["waiting-no"][..]), (scene_ask, &["ask-clear", "clear-yes"][..])] {
                 let mut rt = window(scene);
-                let subject = rt.state.subject.text.clone();
+                let (subject, view) = (rt.state.subject.text.clone(), rt.state.view);
                 for button in buttons {
                     tab_to(&mut rt, button);
                     press(&mut rt, key.clone());
@@ -5064,8 +5064,22 @@ mod tests {
                 press(&mut rt, rune::Key::Enter);
                 assert_eq!(rt.state.subject.text, subject, "{buttons:?} with {key:?}: the focus is on {:?}", focused(&rt));
                 assert_ne!(focused(&rt).as_deref(), Some("subject-input"));
+                assert!(rt.state.view == view && rt.state.question.is_none(), "{buttons:?} with {key:?}: Enter pressed another control");
             }
         }
+    }
+
+    #[test]
+    fn opening_a_folder_leaves_the_keyboard_in_it() {
+        let mut rt = window(scene_home);
+        tab_to(&mut rt, "folder-calculus i");
+        press(&mut rt, rune::Key::Enter);
+        let cover = rt.state.notebook.clone();
+        assert!(cover.is_some());
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.notebook == cover && rt.state.selected.is_none(), "a second Enter pressed {:?}", focused(&rt));
+        press(&mut rt, rune::Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("nb-new"), "Tab goes on in the folder, not from the sidebar");
     }
 
     #[test]
