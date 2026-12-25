@@ -34,7 +34,8 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
   `--when-saved TEXT --then COMMAND`. The run is held to the wall clock. Once TEXT is in the
   session file, COMMAND runs in that shell (`PERSON`, `SESSION`, `EVIDENCE` are set), then the
   app is waited for. Leave two seconds after the first edit for the autosave, and a few more
-  before the next edit. `app` uses this to rename the notes folder between two edits.
+  before the next edit. `app` uses this to rename the notes folder between two edits, and then
+  opens it again to add the copy kept in `$E/home/.local/share/hushnote/unsaved/` to the notes.
 
 The throwaway home already has settings. To see a first run, as `app` does with the system in English,
 delete `$E/home/.config/hushnote/config.json`. `verify.sh run` passes no `LANG`, so it starts in Spanish, and
