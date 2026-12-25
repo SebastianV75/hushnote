@@ -86,8 +86,9 @@ pub fn data_dir() -> PathBuf {
 
 /// Where a session waits when it can't be written to its own folder (`store::Meeting::save`).
 pub fn unsaved_dir() -> PathBuf {
+    // One for each test: they run at once, and a name that one frees another would take.
     #[cfg(test)]
-    return test_home().join("unsaved");
+    return test_home().join(format!("unsaved-{:?}", std::thread::current().id()));
     #[cfg(not(test))]
     data_dir().join("unsaved")
 }
