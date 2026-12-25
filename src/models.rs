@@ -14,6 +14,7 @@ use std::time::Duration;
 const STALL: Duration = Duration::from_secs(30);
 /// How often a waiting download looks at whether it was canceled.
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
+const HOST: &str = "https://huggingface.co";
 const CANCELED: &str = "Download canceled.";
 
 pub struct Artifact {
@@ -80,20 +81,35 @@ impl Artifact {
     }
 
     /// Downloaded (checked by size; the checksum was checked when it was downloaded).
-    pub fn installed(&self) -> bool {
-        std::fs::metadata(self.path()).is_ok_and(|m| m.len() == self.bytes)
+    fn installed_in(&self, dir: &Path) -> bool {
+        std::fs::metadata(dir.join(self.file)).is_ok_and(|m| m.len() == self.bytes)
     }
 
-    pub fn url(&self) -> String {
-        format!("https://huggingface.co/{}/resolve/{}/{}", self.repo, self.rev, self.file)
+    fn url(&self, host: &str) -> String {
+        format!("{host}/{}/resolve/{}/{}", self.repo, self.rev, self.file)
     }
 
     /// Downloads the file, resuming a partial download, and checks its sha256. `progress`
     /// gets the bytes so far and the total. Returns early with an error if `cancel` is set.
     pub fn download(&self, cancel: &AtomicBool, progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
-        let dest = self.path();
-        if !self.installed() {
-            self.fetch(&self.url(), &dest, STALL, free_space, cancel, progress)?;
+        self.download_with(&VAD, HOST, &dir(), cancel, progress)
+    }
+
+    /// [`Artifact::download`] from `host` to `dir`, with `detector` as the voice detector.
+    fn download_with(
+        &self,
+        detector: &Artifact,
+        host: &str,
+        dir: &Path,
+        cancel: &AtomicBool,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf, String> {
+        let dest = dir.join(self.file);
+        if !self.installed_in(dir) {
+            self.fetch(&self.url(host), &dest, STALL, free_space, cancel, progress)?;
+        }
+        if self.file != detector.file && !detector.installed_in(dir) {
+            detector.fetch(&detector.url(host), &dir.join(detector.file), STALL, free_space, cancel, |_, _| {})?;
         }
         Ok(dest)
     }
@@ -339,10 +355,25 @@ mod tests {
         silent: bool,
         /// Pieces the body goes in, and the pause after each.
         pieces: (usize, Duration),
+        /// Answers a `Range` with the whole file, but says it goes on from there (206).
+        restarts: bool,
+        /// Has this instead of the model.
+        other: Option<&'static [u8]>,
     }
 
-    const ALL: Reply =
-        Reply { answers: true, resumes: true, length: true, sends: usize::MAX, silent: false, pieces: (1, Duration::ZERO) };
+    const ALL: Reply = Reply {
+        answers: true,
+        resumes: true,
+        length: true,
+        sends: usize::MAX,
+        silent: false,
+        pieces: (1, Duration::ZERO),
+        restarts: false,
+        other: None,
+    };
+
+    /// An error page sent as if all went well.
+    const PAGE: Reply = Reply { resumes: false, other: Some(b"<html><body>Too many requests</body></html>"), ..ALL };
 
     impl Reply {
         fn serve(self, mut socket: std::net::TcpStream, body: &[u8], seen: &std::sync::Mutex<Vec<String>>) {
@@ -355,9 +386,16 @@ mod tests {
             }
             let from = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-')?.parse().ok());
             seen.lock().unwrap().push(range);
-            let from: usize = from.filter(|_| self.resumes).unwrap_or(0);
+            let asked: usize = from.filter(|_| self.resumes).unwrap_or(0);
+            let from = if self.restarts { 0 } else { asked };
+            let body = self.other.unwrap_or(body);
             if self.answers {
-                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                let total = body.len();
+                let status = if asked > 0 {
+                    format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}", total - 1)
+                } else {
+                    "200 OK".to_string()
+                };
                 let length = if self.length { format!("Content-Length: {}\r\n", body.len() - from) } else { String::new() };
                 let _ = write!(socket, "HTTP/1.1 {status}\r\n{length}Connection: close\r\n\r\n");
                 let rest = &body[from..];
@@ -371,6 +409,11 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(3));
             }
         }
+    }
+
+    /// A made-up model file. One of another length starts the same.
+    fn gguf(len: u32) -> Vec<u8> {
+        b"GGUF".iter().copied().chain((4..len).map(|i| (i * 7 % 251) as u8)).collect()
     }
 
     /// A model that isn't in the catalog, a folder of its own and a server that has it.
@@ -387,7 +430,7 @@ mod tests {
         /// Answers one connection with each reply, in order.
         fn new(name: &str, replies: &[Reply]) -> Fake {
             use sha2::{Digest, Sha256};
-            let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+            let data = gguf(300_000);
             let sha: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
             let artifact = Artifact { name: "Fake", bytes: data.len() as u64, sha256: sha.leak(), ..VAD };
             let dir = std::env::temp_dir().join(format!("hushnote-test-fetch-{name}-{}", std::process::id()));
@@ -437,6 +480,27 @@ mod tests {
                 let answered = std::time::Instant::now();
                 (result.unwrap_err(), answered - pressed.join().unwrap())
             })
+        }
+
+        /// Downloads the first part, gets `reply` when it goes on, and checks that the first part
+        /// is still there and that the next try finishes from it.
+        fn assert_kept(name: &str, reply: Reply) {
+            let fake = Fake::new(name, &[Reply { sends: 100_000, ..ALL }, reply, ALL]);
+            fake.fetch(LONG, |_| None).unwrap_err();
+            let error = fake.fetch(LONG, |_| None).unwrap_err();
+            assert!(std::fs::read(fake.part()).unwrap() == fake.data[..100_000], "what came before is kept, untouched");
+            assert_eq!(error, "huggingface.co sent something that isn't Fake. What was already downloaded is kept. Try again later.");
+            assert!(!fake.dest().exists());
+            fake.fetch(LONG, |_| None).unwrap();
+            assert_eq!(*fake.ranges.lock().unwrap(), ["", "bytes=100000-", "bytes=100000-"]);
+            fake.assert_complete();
+        }
+
+        /// The model with a detector of its own, from the fake server.
+        fn download_with_detector(&self, cancel: &AtomicBool) -> Result<PathBuf, String> {
+            let host = self.url.strip_suffix("/model").unwrap();
+            let detector = Artifact { file: "detector.gguf", ..self.artifact };
+            Artifact { file: "fake.gguf", ..self.artifact }.download_with(&detector, host, &self.dir, cancel, |_, _| {})
         }
 
         fn assert_complete(&self) {
@@ -538,6 +602,76 @@ mod tests {
     }
 
     #[test]
+    fn an_error_page_leaves_the_partial_file_alone() {
+        Fake::assert_kept("page", PAGE);
+    }
+
+    #[test]
+    fn an_error_page_without_a_length_leaves_the_partial_file_alone() {
+        Fake::assert_kept("page-chunked", Reply { length: false, ..PAGE });
+    }
+
+    #[test]
+    fn a_whole_file_of_another_size_leaves_the_partial_file_alone() {
+        Fake::assert_kept("other-whole", Reply { resumes: false, other: Some(gguf(200_000).leak()), ..ALL });
+    }
+
+    #[test]
+    fn the_rest_of_a_file_of_another_size_leaves_the_partial_file_alone() {
+        Fake::assert_kept("other-rest", Reply { other: Some(gguf(310_000).leak()), ..ALL });
+    }
+
+    #[test]
+    fn a_rest_that_starts_elsewhere_leaves_the_partial_file_alone() {
+        Fake::assert_kept("elsewhere", Reply { restarts: true, ..ALL });
+    }
+
+    #[test]
+    fn an_error_page_is_never_the_start_of_the_model() {
+        let fake = Fake::new("page-first", &[PAGE, Reply { length: false, ..PAGE }, ALL]);
+        for _ in 0..2 {
+            let error = fake.fetch(LONG, |_| None).unwrap_err();
+            assert!(!fake.part().exists(), "the next try would go on from the page");
+            assert_eq!(error, "huggingface.co sent something that isn't Fake. Try again later.");
+        }
+        fake.fetch(LONG, |_| None).unwrap();
+        fake.assert_complete();
+    }
+
+    /// The app offers the download while the model is missing, so the model has to be the last
+    /// to arrive: canceled at any point, the button is still there to get what is missing.
+    #[test]
+    fn canceling_the_detector_leaves_the_download_on_offer() {
+        // Canceled during the first file, and then during the second.
+        for before in 0..2 {
+            let stall = Reply { sends: 100_000, silent: true, ..ALL };
+            let replies = [&vec![ALL; before][..], &[stall, ALL, ALL]].concat();
+            let fake = Fake::new(&format!("detector-{before}"), &replies);
+            let cancel = AtomicBool::new(false);
+            let error = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(600));
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                fake.download_with_detector(&cancel).unwrap_err()
+            });
+            assert_eq!(error, CANCELED);
+            assert!(!fake.dest().exists(), "the app would say Ready and take the button away");
+            fake.download_with_detector(&AtomicBool::new(false)).unwrap();
+            assert!(std::fs::read(fake.dir.join("detector.gguf")).unwrap() == fake.data);
+            fake.assert_complete();
+        }
+    }
+
+    #[test]
+    fn a_detector_that_fails_does_not_hold_up_the_model() {
+        let fake = Fake::new("detector-fails", &[PAGE, ALL]);
+        fake.download_with_detector(&AtomicBool::new(false)).unwrap();
+        assert!(!fake.dir.join("detector.gguf").exists());
+        fake.assert_complete();
+    }
+
+    #[test]
     fn missing_space_is_said_before_downloading() {
         let fake = Fake::new("space", &[ALL]);
         let error = fake.fetch(LONG, |_| Some(200_000)).unwrap_err();
@@ -591,7 +725,7 @@ mod tests {
         })
         .unwrap();
         assert!(first.unwrap() > partial, "it resumed instead of starting over");
-        assert!(VAD.installed() && path.exists() && !part.exists());
+        assert!(VAD.installed_in(&dir()) && path.exists() && !part.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
