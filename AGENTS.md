@@ -19,7 +19,7 @@ Don't run the app directly while you work: it opens the person's own notes and s
 - `src/audio.rs`, `src/segmenter.rs`, `src/vad.rs`, `src/session.rs`: a recording, from capture to text. `src/inhibit.rs` keeps the screen awake and `src/shutdown.rs` saves when the app is told to end.
 - `src/instance.rs`: keeps one copy open. Opening Hushnote again shows the window that is already there.
 - `src/store.rs`: the Markdown files. `src/search.rs` and `src/export.rs` read them.
-- `src/llm.rs`, `src/ollama.rs`: summaries. `src/destination.rs`: where their text goes, and whether the person accepted it; everything that sends text goes through `Llm::answer`, which checks it. `src/models.rs`: speech model downloads.
+- `src/llm.rs`, `src/ollama.rs`: summaries. `src/run.rs` runs their commands, and stops them with everything they started; don't start one in another way. `src/destination.rs`: where their text goes, and whether the person accepted it; everything that sends text goes through `Llm::answer`, which checks it. `src/models.rs`: speech model downloads.
 - `src/config.rs`: settings. `src/update.rs`: updates from GitHub.
 
 Each file starts with a comment that says what it does. Tests go in `mod tests` at the end of the file they cover.
