@@ -25,8 +25,15 @@ scripts/verify.sh run --script $E/try.json --at 4 --scale 1 --snap $E/try.png --
   text. A key that isn't there stops the run with `no element with key`.
 - Keys are named `Enter`, `Escape`, `Up`, `Down`, `End`, `Tab`; add `"cmd":true` for Ctrl. Other
   steps: `paste`, `scroll`, `drag`, `double-click`.
+- In the tree, `focused` marks the control that has the keyboard focus, and `focusVisible` says if
+  it gets a focus ring. `scripts/verify.sh focus SCENE...` presses Tab through a scene and prints that
+  control at each stop. In `app_flow`, `focuses NAME KEY` checks it.
 - Edits are really saved, in `$E/home/notes/`. Read the file: the picture alone doesn't show that.
   `app` starts again from a fresh home.
+
+The throwaway home already has settings. To see a first run, as `app` does with the system in English,
+delete `$E/home/.config/hushnote/config.json`. `verify.sh run` passes no `LANG`, so it starts in Spanish, and
+the update check is on: keep it off the network with `unshare -rn`.
 
 ## Look at it
 

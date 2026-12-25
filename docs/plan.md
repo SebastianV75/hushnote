@@ -103,6 +103,10 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   ones take the whole meeting. `<think>` blocks are filtered.
 - **Languages (for now Spanish and English):** the composer's language picker also picks the
   speech model, as Hex recommends: Spanish → Parakeet v3, English → Parakeet Unified English.
+  The same picker is in Home › Set up, next to the model it downloads; a speech download has to
+  end or be canceled first. A first run, with no `config.json`, takes the system's language
+  (`LC_ALL`, `LC_MESSAGES`, `LANG`: the first that isn't empty), and Spanish if it is neither:
+  Parakeet v3 covers 25 European languages. An existing file never follows the system.
   Switching to one that isn't downloaded offers its one-click Download. Parakeet v3 ignores the
   language hint (only prompt-conditioned Parakeet variants read it), and alone a short phrase
   could come out in the wrong language ("Sì, claro") or misheard ("lo vemos Mayara"). So each
@@ -132,7 +136,7 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
   portable release tarball (speech engine pinned to AVX2, never AVX-512); `scripts/install.sh`
   installs it, and `--uninstall [--purge]` removes it. See `docs/install.md`.
 - **Settings:** `~/.config/hushnote/config.json` (created on first run; the app saves the model
-  and language picked in the composer). If it can't be read, the window says why and it is left
+  and language picked in the composer or on Home). If it can't be read, the window says why and it is left
   alone; only "Start over" replaces it, after keeping a copy, `config (damaged).json`. The file can
   also be edited by hand with the app open: a save writes only what changed in the app over what the
   file says then. Edits are used the next time the app opens, except a destination taken out of
