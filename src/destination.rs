@@ -19,11 +19,21 @@ impl Destination {
         Destination::new(provider, &config.llm_url, &config.llm_model, &config.summary_cli_model)
     }
 
+    /// The same, when Ollama has already said whether this model runs on another server.
+    pub fn of_cloud(provider: Summaries, config: &Config, runs_elsewhere: bool) -> Destination {
+        Destination::knowing_cloud(provider, &config.llm_url, &config.llm_model, &config.summary_cli_model, runs_elsewhere)
+    }
+
     pub fn new(provider: Summaries, url: &str, model: &str, cli_model: &str) -> Destination {
+        Destination::knowing_cloud(provider, url, model, cli_model, false)
+    }
+
+    /// `runs_elsewhere` is what `/api/show` said: a copy of a cloud model keeps that mark even
+    /// when its name does not end in `cloud`. The name is still enough on its own.
+    pub fn knowing_cloud(provider: Summaries, url: &str, model: &str, cli_model: &str, runs_elsewhere: bool) -> Destination {
         let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into() };
-        let model = model.trim().to_lowercase();
         // Ollama runs "gpt-oss:120b-cloud" on its own servers, through the one in `url`.
-        let in_the_cloud = model.ends_with("-cloud") || model.ends_with(":cloud");
+        let in_the_cloud = named_as_cloud(model) || runs_elsewhere;
         match provider {
             Summaries::Claude => to("claude", "Anthropic"),
             Summaries::Codex => to("codex", "OpenAI"),
@@ -44,7 +54,7 @@ impl Destination {
                 // That computer's Ollama passes the text on, so accepting the computer alone is
                 // not enough.
                 Some(host) if !is_this_computer(&host) && in_the_cloud => {
-                    to(&format!("ollama-cloud:{host}"), &format!("{host} (which passes text to Ollama's servers)"))
+                    to(&format!("ollama-cloud:{host}"), &format!("{host}{PASSES_ON}"))
                 }
                 Some(host) if !is_this_computer(&host) => to(&format!("host:{host}"), &host),
                 // Not an address that a request can go to; asking first is the safe side.
@@ -66,6 +76,11 @@ impl Destination {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The computer or service, without the note that Ollama passes the text on.
+    pub fn computer(&self) -> &str {
+        self.name.strip_suffix(PASSES_ON).unwrap_or(&self.name)
     }
 
     /// For the menu: "On this computer", "Sent to Anthropic".
@@ -100,6 +115,15 @@ pub fn proxy(url: &str) -> Option<ureq::Proxy> {
     if host(url).is_some_and(|host| is_this_computer(&host)) { None } else { ureq::Proxy::try_from_env() }
 }
 
+/// Appended to another computer's name when its Ollama passes the text on.
+const PASSES_ON: &str = " (which passes text to Ollama's servers)";
+
+/// Ollama's own cloud names end in `cloud`. A copy under another name does not.
+pub fn named_as_cloud(model: &str) -> bool {
+    let model = model.trim().to_lowercase();
+    model.ends_with("-cloud") || model.ends_with(":cloud")
+}
+
 /// The host in an address, read as the request will read it.
 fn host(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok()?;
@@ -109,9 +133,10 @@ fn host(url: &str) -> Option<String> {
 }
 
 fn is_this_computer(host: &str) -> bool {
-    host == "localhost"
-        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-        || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    // `localhost.` is the same name with the DNS root written out.
+    matches!(host, "localhost" | "localhost.")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 #[cfg(test)]
@@ -129,7 +154,7 @@ mod tests {
 
     #[test]
     fn only_an_address_of_this_computer_is_local() {
-        for url in ["http://localhost:11434/v1", "http://LOCALHOST/v1", "http://127.0.0.1:8080", "http://127.8.9.1/v1/", "http://[::1]:11434/v1", "https://localhost/v1", "http://me:pass@localhost/v1"] {
+        for url in ["http://localhost:11434/v1", "http://LOCALHOST/v1", "http://localhost./v1", "http://LOCALHOST./v1", "http://127.0.0.1:8080", "http://127.8.9.1/v1/", "http://0.0.0.0/v1", "http://0.0.0.0:11434/v1", "http://[::1]:11434/v1", "http://[::]:11434/v1", "https://localhost/v1", "http://me:pass@localhost/v1"] {
             assert!(local(url).is_here(), "{url}");
         }
         for (url, name) in [
@@ -142,7 +167,6 @@ mod tests {
             ("http://example.com/localhost", "example.com"),
             ("http://example.com?localhost", "example.com"),
             ("http://128.0.0.1/v1", "128.0.0.1"),
-            ("http://0.0.0.0/v1", "0.0.0.0"),
             ("http://[2001:db8::1]:11434/v1", "2001:db8::1"),
             ("localhost:11434/v1", "localhost:11434/v1"),
             ("", ""),
@@ -199,6 +223,7 @@ mod tests {
         let to = Destination::new(Summaries::Local, "http://GPU-box.lan:11434/v1", "gpt-oss:120b-cloud", "");
         assert!(to.is_other_computer() && !to.is_here());
         assert_eq!(to.sentence(), "Your transcript and notes are sent to gpu-box.lan (which passes text to Ollama's servers).");
+        assert_eq!(to.computer(), "gpu-box.lan");
         // Accepted before, when the question only named the computer.
         let error = llm("http://gpu-box.invalid/v1", &["host:gpu-box.invalid", "ollama-cloud"]).summarize("notes", &[], |_| {}).unwrap_err();
         assert!(error.contains("Nothing was sent") && error.contains("gpu-box.invalid") && error.contains("Ollama's servers"), "{error}");
@@ -310,5 +335,23 @@ mod tests {
         let pulled = ollama::pull(&url, model, |_, _| {});
         assert_eq!((summary, state, pulled), (Ok("- done".into()), State::Ready, Ok(())));
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["POST /v1/chat/completions HTTP/1.1", "GET /api/tags HTTP/1.1", "POST /api/pull HTTP/1.1"]);
+        // Connecting to 0.0.0.0 stays on this computer, so that must not use the proxy either.
+        let port = url.trim_start_matches("http://").split('/').next().unwrap().rsplit_once(':').unwrap().1;
+        let zero = format!("http://0.0.0.0:{port}/v1");
+        let summary = llm(&zero, &["ollama-cloud"]).summarize("notes", &[], |_| {});
+        assert_eq!(summary, Ok("- done".into()), "{zero}");
+    }
+
+    #[test]
+    fn a_copy_of_a_cloud_model_is_known_from_what_ollama_says() {
+        let copy = Destination::knowing_cloud(Summaries::Local, "http://localhost/v1", "my-notes", "", true);
+        assert_eq!(copy.label(), "Sent to Ollama's servers");
+        assert!(!copy.accepted(&[]));
+        let named = Destination::new(Summaries::Local, "http://localhost/v1", "my-notes", "");
+        assert!(named.is_here(), "the settings name alone does not mark a copy as cloud");
+        let remote = Destination::knowing_cloud(Summaries::Local, "http://gpu-box.lan/v1", "my-notes", "", true);
+        assert_eq!(remote.computer(), "gpu-box.lan");
+        assert!(remote.name().contains("Ollama's servers"));
+        assert!(!named_as_cloud("my-notes") && named_as_cloud("gpt-oss:120b-cloud"));
     }
 }
