@@ -803,6 +803,8 @@ impl Ui {
         // written there disappears from sight when it is, so the copies stay.
         let on_disk = store::list(&dir);
         let keep = on_disk.is_empty();
+        let in_folder = |k: &store::Kept| std::fs::read_to_string(&k.file).is_ok_and(|text| on_disk.iter().any(|m| m.source == text));
+        let there: Vec<PathBuf> = self.kept.iter().filter(|k| in_folder(k)).map(|k| k.file.clone()).collect();
         // The folder may have come back since Hushnote opened: its sessions have to be known here,
         // or a copy of one of them would be added again.
         for m in on_disk {
@@ -811,9 +813,10 @@ impl Ui {
             }
         }
         let missing = store::kept_copies(&crate::config::unsaved_dir(), &self.meetings);
-        let before = self.kept.len();
-        self.kept.retain(|k| missing.iter().any(|m| m.file == k.file));
-        let already = self.kept.len() < before;
+        let (left, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept).into_iter().partition(|k| missing.iter().any(|m| m.file == k.file));
+        self.kept = left;
+        // A copy also goes from the notice when the person moved or deleted it: that isn't said.
+        let already = !gone.is_empty() && gone.iter().all(|k| there.contains(&k.file));
         self.kept_problem = None;
         let mut added = Vec::new();
         for copy in std::mem::take(&mut self.kept) {
@@ -7065,6 +7068,19 @@ mod tests {
         assert!(!ui.kept.iter().any(|k| k.file == copy) && ui.kept_problem.is_none());
         assert_eq!(ui.status, Some(("Already in your notes folder.".into(), false)));
         let _ = (std::fs::remove_file(copy), std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_copy_the_person_deleted_is_not_said_to_be_in_the_notes() {
+        let (dir, moved, copy) = closed_without_the_folder("kept-deleted");
+        std::fs::rename(&moved, &dir).unwrap();
+        let mut ui = opened_again(&dir, &[&copy]);
+        ui.status = None;
+        std::fs::remove_file(&copy).unwrap();
+        ui.add_kept();
+        assert!(ui.status.is_none() && !ui.kept.iter().any(|k| k.file == copy));
+        assert_eq!(store::list(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
