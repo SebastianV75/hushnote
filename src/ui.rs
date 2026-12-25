@@ -17,6 +17,7 @@ use crate::export;
 use crate::inhibit::Awake;
 use crate::instance::{self, Launch};
 use crate::llm::{self, Llm, Scope, clock};
+use crate::run::Job;
 use crate::search;
 use crate::session::{Event, Line, Recording};
 use crate::store::{self, Card, Meeting, Mode, Saved, Turn};
@@ -126,6 +127,9 @@ const CLOSE_MAX_S: f64 = 600.0;
 /// How long the last phrases may take when the app is told to end from outside. What was already
 /// transcribed is saved before waiting: a logout may allow as little as two seconds.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// How long ending waits for a command or a server that was writing to stop. A bit more than
+/// what `run` gives a command before it forces it.
+const CANCEL_WAIT: Duration = Duration::from_secs(3);
 /// The most results the sidebar draws; a longer list asks for more letters.
 const SEARCH_SHOWN: usize = 100;
 /// In the warning about a conflict copy, which only shows once: other messages don't replace it.
@@ -223,7 +227,8 @@ enum LlmMsg {
     Delta(PathBuf, String),
     /// The summary, and who wrote it ("Qwen3 4B", "Claude"…).
     Done(PathBuf, Result<String, String>, String),
-    Title(PathBuf, String),
+    /// The title for the session, if it could be written, and the job that wrote it.
+    Title(PathBuf, Job, Option<String>),
     /// The review questions, or why they could not be written.
     Review(PathBuf, Result<Vec<Card>, String>),
     /// A piece of the answer to a question about the file's session.
@@ -381,6 +386,17 @@ pub struct Ui {
     wake: Waker,
     meters: Meters,
     summarizing: Option<PathBuf>,
+    /// What writes the summary, the title of each session that just got one, the review and the
+    /// answer: to cancel it.
+    summary_job: Job,
+    titling: Vec<(PathBuf, Job)>,
+    /// The job whose title may still be applied, for each session: the latest accepted summary.
+    title_job: HashMap<PathBuf, Job>,
+    review_job: Job,
+    ask_job: Job,
+    /// The last thing that couldn't be written: for which session, where it shows, and why. In
+    /// full there, because the footer cuts it.
+    failure: Option<(PathBuf, View, String)>,
     /// The summary being written; it replaces the stored one only once it is complete.
     summary_draft: String,
     closing: Option<Closing>,
@@ -396,6 +412,8 @@ pub struct Ui {
     /// Whether the Ask scope is all the classes of the subject (when that is possible).
     ask_all: bool,
     asking: Option<Asking>,
+    /// Clear asked to delete the saved questions of the open session.
+    clearing: bool,
     /// A message for the footer, and whether it is a warning.
     status: Option<(String, bool)>,
     /// Meetings with something new (a summary arrived while looking elsewhere).
@@ -471,6 +489,12 @@ impl Ui {
             wake: std::sync::Arc::new(|| {}),
             meters: Meters::new(),
             summarizing: None,
+            summary_job: Job::default(),
+            titling: Vec::new(),
+            title_job: HashMap::new(),
+            review_job: Job::default(),
+            ask_job: Job::default(),
+            failure: None,
             summary_draft: String::new(),
             closing: None,
             app: None,
@@ -480,6 +504,7 @@ impl Ui {
             ask_input: TextEdit::new(""),
             ask_all: false,
             asking: None,
+            clearing: false,
             status: None,
             unseen: HashSet::new(),
             warned: HashSet::new(),
@@ -617,11 +642,16 @@ impl Ui {
         });
     }
 
+    /// Whether a command or a server is writing something.
+    fn writing(&self) -> bool {
+        self.summarizing.is_some() || self.reviewing.is_some() || self.asking.is_some() || !self.titling.is_empty()
+    }
+
     /// Why the app must not install or restart now: it would interrupt or lose work.
     fn update_blocker(&self) -> Option<&'static str> {
         if !matches!(self.rec, Rec::Idle) {
             Some("Stop the recording first")
-        } else if self.summarizing.is_some() || self.reviewing.is_some() || self.asking.is_some() {
+        } else if self.writing() {
             Some("Wait for the summary or answer to finish")
         } else if self.download.is_some() {
             Some("Wait for the download to finish")
@@ -873,7 +903,8 @@ impl Ui {
             self.relocate_pending.remove(file);
             return;
         };
-        let busy = [self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
+        let mut busy = vec![self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
+        busy.extend(self.titling.iter().map(|(file, _)| Some(file.as_path())));
         if !store::may_relocate(file, &busy) {
             self.relocate_pending.insert(file.to_path_buf());
             return;
@@ -896,8 +927,19 @@ impl Ui {
                 if self.waiting.remove(&old) {
                     self.waiting.insert(new.clone());
                 }
+                if let Some((file, ..)) = self.failure.as_mut().filter(|f| f.0 == old) {
+                    *file = new.clone();
+                }
                 if self.warned.remove(&old) {
-                    self.warned.insert(new);
+                    self.warned.insert(new.clone());
+                }
+                if let Some(job) = self.title_job.remove(&old) {
+                    self.title_job.insert(new.clone(), job);
+                }
+                for (path, _) in &mut self.titling {
+                    if *path == old {
+                        *path = new.clone();
+                    }
                 }
             }
             Ok(None) => {}
@@ -921,6 +963,7 @@ impl Ui {
         self.selected = None;
         self.notebook = None;
         self.nb_review = false;
+        self.clearing = false;
     }
 
     /// Shows the cover of the notebook `key` (`store::Group::key`).
@@ -930,6 +973,7 @@ impl Ui {
         self.notebook = Some(key.to_string());
         self.nb_review = false;
         self.reset_review();
+        self.clearing = false;
     }
 
     /// The group on the cover on screen, if it still has sessions.
@@ -964,6 +1008,7 @@ impl Ui {
         self.reset_review();
         self.ask_all = false;
         self.ask_input = TextEdit::new("");
+        self.clearing = false;
         let file = self.meetings[i].file.clone();
         self.unseen.remove(&file);
     }
@@ -1096,6 +1141,14 @@ impl Ui {
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.summary_draft.clear();
         self.summarizing = Some(file.clone());
+        // A rewrite: the title of the summary it replaces must not land afterwards.
+        for (path, job) in &self.titling {
+            if *path == file {
+                job.cancel();
+            }
+        }
+        self.summary_job = llm.job.clone();
+        self.failure = None;
         self.view = View::Summary;
         std::thread::spawn(move || {
             let send = |msg: LlmMsg| {
@@ -1103,10 +1156,11 @@ impl Ui {
                 wake();
             };
             let result = llm.summarize(&notes, &lines, |delta| send(LlmMsg::Delta(file.clone(), delta.to_string())));
-            let title = result.as_ref().ok().and_then(|s| llm.title(s).ok()).filter(|t| !t.is_empty());
+            let summary = result.clone().ok();
             send(LlmMsg::Done(file.clone(), result, by));
-            if let Some(t) = title {
-                send(LlmMsg::Title(file, t));
+            // The summary is safe by now: a title that takes long, or fails, costs nothing.
+            if let Some(summary) = summary {
+                send(LlmMsg::Title(file, llm.job.clone(), llm.title(&summary).ok().filter(|t| !t.is_empty())));
             }
         });
     }
@@ -1148,6 +1202,8 @@ impl Ui {
         let file = m.file.clone();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.asking = Some(Asking { file: file.clone(), question: question.clone(), scope, partial: String::new() });
+        self.ask_job = llm.job.clone();
+        self.failure = None;
         self.ask_input = TextEdit::new("");
         self.view = View::Ask;
         std::thread::spawn(move || {
@@ -1160,7 +1216,29 @@ impl Ui {
         });
     }
 
+    /// Asks before deleting the saved questions. Nothing is written until the person says yes.
     fn clear_questions(&mut self) {
+        let Some(i) = self.selected else { return };
+        if self.asking.is_some() || self.meetings[i].questions.is_empty() {
+            return;
+        }
+        self.clearing = true;
+    }
+
+    /// Whether the Ask view is waiting for an answer to Clear.
+    fn asks_to_clear(&self) -> bool {
+        self.clearing && self.asking.is_none() && self.current().is_some_and(|m| !m.questions.is_empty())
+    }
+
+    /// "Delete", or anything else, which leaves the questions as they were.
+    fn answer_clear(&mut self, yes: bool) {
+        if !self.clearing {
+            return;
+        }
+        self.clearing = false;
+        if !yes {
+            return;
+        }
         let Some(i) = self.selected else { return };
         if self.asking.is_some() || self.meetings[i].questions.is_empty() {
             return;
@@ -1200,6 +1278,8 @@ impl Ui {
         let llm = self.llm_for(m.mode);
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.reviewing = Some(file.clone());
+        self.review_job = llm.job.clone();
+        self.failure = None;
         self.reset_review();
         self.view = View::Review;
         std::thread::spawn(move || {
@@ -1590,7 +1670,13 @@ impl Ui {
                     self.summary_draft.clear();
                     let i = self.index_of(&file);
                     match result {
+                        // Even if it was done by then: they asked for it not to be written.
+                        _ if self.summary_job.canceled() => self.status = Some(("Summary canceled.".into(), false)),
                         Ok(summary) => {
+                            if let Some(prev) = self.title_job.insert(file.clone(), self.summary_job.clone()) {
+                                prev.cancel();
+                            }
+                            self.titling.push((file.clone(), self.summary_job.clone()));
                             self.warned.remove(&file);
                             if let Some(i) = i {
                                 self.meetings[i].summary = summary;
@@ -1602,6 +1688,7 @@ impl Ui {
                             }
                         }
                         Err(e) => {
+                            self.failure = Some((file.clone(), View::Summary, e.clone()));
                             self.warned.insert(file);
                             self.warn(e);
                         }
@@ -1610,7 +1697,9 @@ impl Ui {
                 LlmMsg::Review(file, result) => {
                     self.reviewing = None;
                     let i = self.index_of(&file);
+                    let canceled = self.review_job.canceled();
                     match result {
+                        _ if canceled => self.status = Some(("Review canceled.".into(), false)),
                         Ok(cards) => {
                             self.warned.remove(&file);
                             if let Some(i) = i {
@@ -1624,13 +1713,15 @@ impl Ui {
                             }
                         }
                         Err(e) => {
+                            let empty = i.is_some_and(|i| self.meetings[i].review.is_empty());
+                            self.failure = Some((file.clone(), if empty { View::Summary } else { View::Review }, e.clone()));
                             self.warned.insert(file);
                             self.warn(e);
-                            // Nothing to show on the review screen: go back to the summary.
-                            if self.view == View::Review && self.current().is_some_and(|m| m.review.is_empty()) {
-                                self.view = View::Summary;
-                            }
                         }
+                    }
+                    // Nothing to show on the review screen: go back to the summary.
+                    if self.view == View::Review && self.current().is_some_and(|m| m.review.is_empty()) {
+                        self.view = View::Summary;
                     }
                 }
                 LlmMsg::AskDelta(file, delta) => {
@@ -1640,8 +1731,9 @@ impl Ui {
                 }
                 LlmMsg::Asked(file, result) => {
                     let Some(a) = self.asking.take().filter(|a| a.file == file) else { continue };
+                    let canceled = self.ask_job.canceled();
                     match result {
-                        Ok(answer) => {
+                        Ok(answer) if !canceled => {
                             if let Some(i) = self.index_of(&file) {
                                 self.meetings[i].questions.push(Turn { question: a.question, answer, scope: a.scope });
                                 self.save(i);
@@ -1650,18 +1742,32 @@ impl Ui {
                                 }
                             }
                         }
-                        Err(e) => {
+                        result => {
                             // Nothing is lost: the question goes back in the box to try again.
                             if self.selected == self.index_of(&file) && self.ask_input.text.trim().is_empty() {
                                 self.ask_input = TextEdit::new(a.question);
                             }
-                            self.warn(e);
+                            match result {
+                                Err(e) if !canceled => {
+                                    self.failure = Some((file, View::Ask, e.clone()));
+                                    self.warn(e);
+                                }
+                                _ => self.status = Some(("Answer canceled.".into(), false)),
+                            }
                         }
                     }
                 }
                 LlmMsg::State(state) => self.llm_state = Some(state),
-                LlmMsg::Title(file, title) => {
-                    if let Some(i) = self.index_of(&file) {
+                LlmMsg::Title(file, job, title) => {
+                    let Some(at) = self.titling.iter().position(|(_, live)| live.same(&job)) else { continue };
+                    self.titling.remove(at);
+                    // Only the title of the latest accepted summary, and only if that job is still wanted.
+                    let latest = self.title_job.get(&file).is_some_and(|live| live.same(&job));
+                    if !latest || job.canceled() || self.summarizing.as_ref() == Some(&file) {
+                        continue;
+                    }
+                    self.title_job.remove(&file);
+                    if let (Some(i), Some(title)) = (self.index_of(&file), title) {
                         if self.meetings[i].title.starts_with("Meeting on") || self.meetings[i].title.starts_with("Class on") {
                             self.meetings[i].title = title;
                             self.save(i);
@@ -1922,11 +2028,16 @@ impl Ui {
         // Set, no summary starts on the way out.
         let skip_wait = self.closing.get_or_insert_default().skip_wait;
         self.drain();
+        for job in [&self.summary_job, &self.review_job, &self.ask_job].into_iter().chain(self.titling.iter().map(|(_, job)| job)) {
+            job.cancel();
+        }
         self.save_current();
         self.retry_unsaved();
         self.stop_recording();
-        let deadline = Instant::now() + limit;
-        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline {
+        let (deadline, stopped) = (Instant::now() + limit, Instant::now() + CANCEL_WAIT.min(limit));
+        while (!skip_wait || crate::shutdown::requested()) && !matches!(self.rec, Rec::Idle) && Instant::now() < deadline
+            || self.writing() && Instant::now() < stopped
+        {
             if self.drain() {
                 self.save_current();
             }
@@ -2024,6 +2135,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(main_panel(s, narrow))
         .children(s.menu.map(|at| summaries_menu(s, at)))
         .children(s.question.as_ref().map(send_question))
+        .children(s.asks_to_clear().then(clear_question))
 }
 
 fn nav_item(key: &str, glyph: &'static Icon, label: &str, active: bool, on: impl Fn(&mut Ui) + 'static) -> El {
@@ -2749,6 +2861,22 @@ fn task_row(i: usize, line: usize, done: bool, label: &str, due: Option<&str>) -
     r
 }
 
+/// What is being written, and Cancel. The command may take a moment to stop.
+fn working(what: &str, key: &'static str, job: &Job) -> El {
+    let label = |t: &str| text(t.to_string()).font(sans(13.5, 400.0)).color(P::secondary());
+    if job.canceled() {
+        return row().key("working").center_y().child(label("Canceling…"));
+    }
+    let job = job.clone();
+    row().key("working").gap(6.0).center_y().child(label(what)).child(chip_button(key, "Cancel".into(), false, move |_: &mut Ui| job.cancel()))
+}
+
+/// Why the last try didn't work, next to the button to try again.
+fn failure(s: &Ui, m: &Meeting, view: View) -> Option<El> {
+    let (_, _, why) = s.failure.as_ref().filter(|(file, at, _)| *file == m.file && *at == view)?;
+    Some(text(why.clone()).font(sans(14.5, 400.0)).color(P::warn()).wrap().key("failure"))
+}
+
 fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
     let running = s.summarizing.as_deref() == Some(m.file.as_path());
     let mut c = col().w_full().gap(12.0).pt(6.0).pb(28.0);
@@ -2766,7 +2894,8 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
         }
         c = c
             .child(text("No summary yet").font(sans(17.0, 600.0)).color(P::text()))
-            .child(text(how).font(sans(15.0, 400.0)).color(P::secondary()).wrap());
+            .child(text(how).font(sans(15.0, 400.0)).color(P::secondary()).wrap())
+            .children(failure(s, m, View::Summary));
         if s.summaries_need_setup() {
             c = c.child(llm_row(s));
         } else if !m.lines.is_empty() || !m.notes.trim().is_empty() {
@@ -2790,9 +2919,9 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
         });
     }
     if running {
-        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(text("Writing the summary…").font(sans(13.5, 400.0)).color(P::secondary())));
+        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(working("Writing the summary…", "cancel-summary", &s.summary_job)));
     } else {
-        c = c.child(summary_actions(s, m));
+        c = c.children(failure(s, m, View::Summary)).child(summary_actions(s, m));
     }
     column("summary", c, running)
 }
@@ -2846,6 +2975,9 @@ fn export_row(s: &Ui, m: &Meeting, markdown: bool) -> El {
 fn review_button(s: &Ui, m: &Meeting) -> El {
     let label = if m.review.is_empty() { "Generate review" } else { "Regenerate review" };
     let key = if m.review.is_empty() { "generate-review" } else { "regenerate-review" };
+    if s.reviewing.as_deref() == Some(m.file.as_path()) {
+        return working("Writing review questions…", "cancel-review", &s.review_job);
+    }
     if s.reviewing.is_some() {
         return text("Writing review questions…").font(sans(13.5, 400.0)).color(P::secondary());
     }
@@ -2917,6 +3049,8 @@ fn ask_view(s: &Ui, m: &Meeting) -> El {
             row().w_full().child(Markdown::new(a.partial.clone()).render(&style).key("answer-live"))
         };
         c = c.child(turn_view("turn-live", &a.question, &a.scope, answer));
+    } else if let Some(why) = failure(s, m, View::Ask) {
+        c = c.child(why);
     } else if !m.questions.is_empty() {
         c = c.children(ask_note(s));
     }
@@ -2954,10 +3088,12 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
     }
     bar = bar.child(summaries_chip(s));
     if !m.questions.is_empty() && !busy {
-        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Delete the questions and answers saved in this session."));
+        bar = bar.child(chip_button("ask-clear", "Clear".into(), false, |s: &mut Ui| s.clear_questions()).help("Asks before deleting the questions and answers saved in this session."));
     }
     bar = bar.child(el().grow(1.0));
-    bar = bar.child(if busy {
+    bar = bar.child(if s.asking.as_ref().is_some_and(|a| a.file == m.file) {
+        working("Thinking…", "cancel-ask", &s.ask_job)
+    } else if busy {
         text("Thinking…").font(sans(13.5, 400.0)).color(P::secondary())
     } else {
         action_button("ask-send", "Ask", el(), |s: &mut Ui| s.ask())
@@ -2979,7 +3115,7 @@ fn ask_composer(s: &Ui, m: &Meeting) -> El {
 fn review_view(s: &Ui, m: &Meeting) -> El {
     let mut c = col().w_full().gap(16.0).pt(6.0).pb(28.0);
     if s.reviewing.as_deref() == Some(m.file.as_path()) {
-        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(text("Writing review questions…").font(sans(13.5, 400.0)).color(P::secondary())));
+        c = c.child(row().gap(8.0).center_y().child(dot(P::accent())).child(review_button(s, m)));
         return column("review", c, false);
     }
     let Some(card) = m.review.get(s.card) else {
@@ -2991,7 +3127,7 @@ fn review_view(s: &Ui, m: &Meeting) -> El {
         }
         return column("review", c.children(review_note(s)), false);
     };
-    c = c.child(flashcard(card, s.card, m.review.len(), s.revealed, None)).child(row().pt(10.0).child(review_button(s, m))).child(export_row(s, m, false));
+    c = c.child(flashcard(card, s.card, m.review.len(), s.revealed, None)).children(failure(s, m, View::Review)).child(row().pt(10.0).child(review_button(s, m))).child(export_row(s, m, false));
     column("review", c.children(review_note(s)), false)
 }
 
@@ -3793,6 +3929,40 @@ fn send_question(q: &Question) -> El {
     el().key("send-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
 }
 
+/// The question before Clear deletes the saved questions, over the window.
+fn clear_question() -> El {
+    let (yes, no) = (|s: &mut Ui| s.answer_clear(true), |s: &mut Ui| s.answer_clear(false));
+    let buttons = row()
+        .w_full()
+        .pt(6.0)
+        .gap(10.0)
+        .child(el().grow(1.0))
+        .child(with_keys(plain_button("clear-no", "Keep", no), no).autofocus())
+        .child(with_keys(plain_button("clear-yes", "Delete", yes), yes));
+    let panel = col()
+        .key("clear-question")
+        .role("dialog")
+        .label("Delete the saved questions?")
+        .modal(true, no)
+        .w(460.0)
+        .px(22.0)
+        .py(22.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(P::raised())
+        .border(1.0, P::line())
+        .child(text("Delete the saved questions?").font(sans(17.0, 600.0)).color(P::text()).wrap().w_full())
+        .child(
+            text("The questions and answers in this session will be taken out of its notes.")
+                .font(sans(14.0, 400.0).lh(21.0))
+                .color(P::secondary())
+                .wrap()
+                .w_full(),
+        )
+        .child(buttons);
+    el().key("clear-scrim").absolute(0.0, 0.0).w_full().h_full().center().fill(Color { a: 0.55, ..hex("#000000") }).child(panel)
+}
+
 /// The same question on the Summary view, when the recording ended and the summary waits for it.
 fn waiting_question(s: &Ui, m: &Meeting) -> El {
     let (provider, to) = (s.config.summaries, s.destination());
@@ -4187,6 +4357,12 @@ fn scene_ask(s: &mut Ui) {
     s.view = View::Ask;
 }
 
+/// Clear asked to delete the saved questions of the Ask view.
+fn scene_ask_clear(s: &mut Ui) {
+    scene_ask(s);
+    s.clear_questions();
+}
+
 /// The notebooks sidebar: Calculus I open with a class selected, Biology 101 closed, Meetings open.
 fn scene_notebooks(s: &mut Ui) {
     scene_class(s);
@@ -4317,6 +4493,45 @@ fn scene_summary_waiting_host(s: &mut Ui) {
     s.config.llm_url = DEMO_HOST.into();
 }
 
+/// A summary halfway, over the one there was.
+fn scene_summary_writing(s: &mut Ui) {
+    scene_demo(s);
+    s.summarizing = Some(s.meetings[0].file.clone());
+    let half = s.meetings[0].summary.len() / 2;
+    s.summary_draft = s.meetings[0].summary.chars().take(half).collect();
+}
+
+fn scene_summary_canceling(s: &mut Ui) {
+    scene_summary_writing(s);
+    s.summary_job.cancel();
+}
+
+/// The first summary didn't work.
+fn scene_summary_failed(s: &mut Ui) {
+    scene_no_summary_cloud(s);
+    let why = "Claude couldn't write the summary: it said nothing for 10 minutes. Try again later.";
+    s.failure = Some((s.meetings[0].file.clone(), View::Summary, why.into()));
+    s.warn(why);
+}
+
+/// Rewriting it didn't, and the old one is there.
+fn scene_summary_rewrite_failed(s: &mut Ui) {
+    let summary = demo_meetings().swap_remove(0).summary;
+    scene_summary_failed(s);
+    s.meetings[0].summary = summary;
+}
+
+fn scene_asking(s: &mut Ui) {
+    scene_ask(s);
+    let file = s.current().map(|m| m.file.clone()).unwrap_or_default();
+    s.asking = Some(Asking { file, question: "What does continuity mean?".into(), scope: String::new(), partial: String::new() });
+}
+
+fn scene_reviewing(s: &mut Ui) {
+    scene_class(s);
+    s.reviewing = s.current().map(|m| m.file.clone());
+}
+
 /// No summary yet, with each kind of destination.
 fn scene_no_summary(s: &mut Ui) {
     scene_demo(s);
@@ -4429,6 +4644,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("review", scene_review),
             ("review-revealed", scene_review_revealed),
             ("ask", scene_ask),
+            ("ask-clear", scene_ask_clear),
             ("notebooks", scene_notebooks),
             ("notebook", scene_notebook),
             ("notebook-review", scene_notebook_review),
@@ -4439,6 +4655,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("damaged-config", scene_damaged_config),
             ("summaries-menu", scene_summaries_menu),
             ("summaries-menu-host", scene_summaries_menu_host),
+            ("summary-writing", scene_summary_writing),
+            ("summary-canceling", scene_summary_canceling),
+            ("summary-failed", scene_summary_failed),
+            ("summary-rewrite-failed", scene_summary_rewrite_failed),
+            ("asking", scene_asking),
+            ("reviewing", scene_reviewing),
             ("send-question", scene_send_question),
             ("send-question-provider", scene_send_question_provider),
             ("send-question-host", scene_send_question_host),
@@ -4643,6 +4865,7 @@ mod tests {
         for result in [Err("model gone".to_string()), Ok("new summary".to_string())] {
             // As `summarize` does, without the model.
             ui.summarizing = Some(file.clone());
+            ui.failure = None;
             ui.llm.0.send(LlmMsg::Delta(file.clone(), "half a".into())).unwrap();
             ui.drain();
             assert_eq!(ui.summary_draft, "half a");
@@ -4651,9 +4874,175 @@ mod tests {
             assert_eq!((ui.meetings[0].summary.as_str(), stored().as_str()), ("- [ ] old summary", "- [ ] old summary"));
             ui.llm.0.send(LlmMsg::Done(file.clone(), result.clone(), "Test".into())).unwrap();
             ui.drain();
+            assert_eq!(ui.failure.is_some(), result.is_err());
             let want = result.unwrap_or_else(|_| "- [ ] old summary".into());
             assert_eq!((ui.meetings[0].summary.clone(), stored()), (want.clone(), want));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel, and closing, with a command that never answers.
+    #[test]
+    fn canceling_leaves_the_session_as_it_was() {
+        stopping("canceling_leaves_the_session_as_it_was", |dir| {
+            std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
+            let (mut ui, notes) = long_session("canceling");
+            ui.config = Config::load().0;
+            ui.config.notes_dir = notes.clone();
+            ui.meetings[0].mode = Mode::Class;
+            ui.save(0);
+            let file = ui.meetings[0].file.clone();
+            let before = std::fs::read(&file).unwrap();
+            std::fs::write(dir.join("hang"), "").unwrap();
+            let running = |count: usize| {
+                let started = Instant::now();
+                loop {
+                    let pids = std::fs::read_to_string(dir.join("pids")).unwrap_or_default();
+                    if pids.lines().count() == count {
+                        return PathBuf::from("/proc").join(pids.lines().last().unwrap());
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            type Case = (fn(&mut Ui), fn(&mut Ui), &'static str);
+            let cases: [Case; 3] = [
+                (|ui| ui.summarize(), |ui| ui.summary_job.cancel(), "Summary canceled."),
+                (|ui| ui.generate_review(), |ui| ui.review_job.cancel(), "Review canceled."),
+                (
+                    |ui| {
+                        ui.ask_input = TextEdit::new("When is it?");
+                        ui.ask();
+                    },
+                    |ui| ui.ask_job.cancel(),
+                    "Answer canceled.",
+                ),
+            ];
+            for (n, (start, cancel, says)) in cases.into_iter().enumerate() {
+                start(&mut ui);
+                let command = running(n + 1);
+                assert!(command.exists() && ui.writing(), "{says}");
+                cancel(&mut ui);
+                let asked = Instant::now();
+                while ui.writing() {
+                    assert!(asked.elapsed() < Duration::from_secs(5), "{says}");
+                    ui.drain();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(ui.status, Some((says.into(), false)));
+                assert!(!command.exists() && ui.failure.is_none() && !ui.warned.contains(&file), "{says}");
+                assert!(std::fs::read(&file).unwrap() == before, "{says}");
+            }
+            assert_eq!(ui.ask_input.text, "When is it?", "the question goes back in the box");
+
+            // Closing doesn't wait for it, and leaves nothing running.
+            ui.summarize();
+            let command = running(4);
+            assert!(ui.close_requested());
+            let closed = Instant::now();
+            ui.finish(QUIT_WAIT);
+            assert!(closed.elapsed() < CANCEL_WAIT && !command.exists());
+            assert!(std::fs::read(&file).unwrap() == before);
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn a_summary_done_as_it_is_canceled_is_dropped() {
+        let (mut ui, dir) = ui_with_session("late");
+        let file = ui.meetings[0].file.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file, Ok("too late".into()), "Test".into())).unwrap();
+        ui.summary_job.cancel();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "- [ ] old summary");
+        assert!(ui.titling.is_empty() && !ui.writing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_summary_is_saved_before_its_title() {
+        let (mut ui, dir) = ui_with_session("before-title");
+        let file = ui.meetings[0].file.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("the summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(Meeting::load(&file).unwrap().summary, "the summary");
+        assert!(ui.summarizing.is_none() && ui.update_blocker().is_some());
+        // The file can't move until then, or the title would find nobody.
+        ui.meetings[0].subject = "Biology".into();
+        ui.try_relocate(&file);
+        assert!(file.exists() && ui.relocate_pending.contains(&file));
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), None)).unwrap();
+        ui.drain();
+        assert!(ui.titling.is_empty() && ui.update_blocker().is_none());
+        ui.retry_relocations();
+        assert!(!file.exists() && ui.relocate_pending.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrite after the first summary is on screen, before its title arrives: that title must
+    /// not rename the session, and closing still has every live title job to cancel.
+    #[test]
+    fn a_rewrite_keeps_the_later_title_and_close_cancels_every_title_job() {
+        let (mut ui, dir) = ui_with_session("rewrite-title");
+        let file = ui.meetings[0].file.clone();
+        let default = ui.meetings[0].title.clone();
+        assert!(default.starts_with("Meeting on "), "{default}");
+
+        let first = Job::default();
+        ui.summary_job = first.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("first summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+
+        let second = Job::default();
+        ui.summarizing = Some(file.clone());
+        first.cancel();
+        ui.summary_job = second.clone();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), first.clone(), Some("Old title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].title, default);
+        assert_eq!(ui.meetings[0].file, file);
+        assert!(file.exists());
+
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("second summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "second summary");
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&second));
+
+        // The later title can finish first: its completion must not retire the earlier job.
+        let leftover = Job::default();
+        ui.titling.insert(0, (file.clone(), leftover.clone()));
+        ui.llm.0.send(LlmMsg::Title(file.clone(), second.clone(), Some("New title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&leftover), "the earlier title job is still tracked");
+        ui.finish(Duration::from_millis(50));
+        assert!(leftover.canceled(), "closing cancels every live title job");
+        assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().title, "New title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Done and Title both queued, then Cancel: the session keeps its title and its path.
+    #[test]
+    fn cancel_drops_a_queued_title_with_the_summary() {
+        let (mut ui, dir) = ui_with_session("cancel-title");
+        let file = ui.meetings[0].file.clone();
+        let before = std::fs::read(&file).unwrap();
+        let title = ui.meetings[0].title.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("too late".into()), "Test".into())).unwrap();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), Some("Should not stick".into()))).unwrap();
+        ui.summary_job.cancel();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "- [ ] old summary");
+        assert_eq!(ui.meetings[0].title, title);
+        assert_eq!(ui.meetings[0].file, file);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(ui.titling.is_empty() && !ui.writing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4777,7 +5166,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             // Each call leaves the file as `next.json` says, if there is one.
-            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\necho '- from claude'\n";
+            let script = "#!/bin/sh\ncd \"$HUSHNOTE_TEST_STOPPING_DIR\"\necho x >> calls\ncat > /dev/null\n[ -e next.json ] && mv next.json config.json\n[ -e hang ] && echo $$ >> pids && exec sleep 60\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"- from claude\"}'\n";
             std::fs::write(dir.join("bin/claude"), script).unwrap();
             std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4912,6 +5301,8 @@ mod tests {
                 // OpenCode is asked for its version first, and answers in events.
                 let answer = if name == "opencode" {
                     r#"{"type":"text","part":{"text":"- from opencode"}} {"type":"step_finish","part":{"reason":"stop"}}"#.replace("}} {", "}}\n{")
+                } else if name == "claude" {
+                    r#"{"type":"result","is_error":false,"result":"- from claude"}"#.into()
                 } else {
                     format!("- from {name}")
                 };
@@ -4941,7 +5332,7 @@ mod tests {
         };
         let work = |ui: &mut Ui| {
             let started = Instant::now();
-            while ui.summarizing.is_some() || ui.asking.is_some() || ui.reviewing.is_some() {
+            while ui.writing() {
                 assert!(started.elapsed() < Duration::from_secs(20));
                 ui.drain();
                 std::thread::sleep(Duration::from_millis(5));
@@ -5255,7 +5646,59 @@ mod tests {
         assert_eq!(ui.ask_input.text, "Who owns pricing?");
         assert!(ui.status.as_ref().unwrap().1);
         ui.clear_questions();
+        assert!(ui.asks_to_clear() && ui.meetings[0].questions.len() == 1, "Clear asks first");
+        ui.answer_clear(true);
         assert!(ui.meetings[0].questions.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_saved_questions_asks_first_and_writes_the_file() {
+        let (mut ui, dir) = ui_with_session("clear-ask");
+        ui.meetings[0].questions = vec![Turn { question: "When is the invoice due?".into(), answer: "On Friday.".into(), scope: String::new() }];
+        ui.save(0);
+        let file = ui.meetings[0].file.clone();
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        assert!(ui.asks_to_clear(), "Clear asks first");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+        assert!(on_disk().contains("When is the invoice due?"), "asking does not write");
+
+        ui.answer_clear(false);
+        assert!(!ui.clearing && ui.meetings[0].questions.len() == 1, "Keep leaves them");
+        assert!(on_disk().contains("When is the invoice due?"));
+
+        ui.clear_questions();
+        ui.answer_clear(true);
+        assert!(!ui.clearing && ui.meetings[0].questions.is_empty());
+        let md = on_disk();
+        assert!(!md.contains("hushnote:questions") && !md.contains("When is the invoice due?"), "Delete writes the file");
+
+        ui.meetings[0].questions = vec![Turn { question: "Who owns pricing?".into(), answer: "Maya.".into(), scope: String::new() }];
+        ui.save(0);
+        ui.clear_questions();
+        ui.go_home();
+        assert!(!ui.clearing, "leaving the session drops the question");
+        assert_eq!(ui.meetings[0].questions.len(), 1);
+
+        ui.select(0);
+        ui.asking = Some(Asking { file: file.clone(), question: "When?".into(), scope: String::new(), partial: String::new() });
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear while an answer is being written");
+        ui.asking = None;
+        ui.meetings[0].questions.clear();
+        ui.clear_questions();
+        assert!(!ui.clearing, "nothing to clear when there are no questions");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_clear_question_fits_in_the_smallest_window() {
+        let at = laid_out(scene_ask_clear, (860.0, 560.0));
+        let d = at["clear-question"];
+        assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= 860.0 && d[1] + d[3] <= 560.0, "{d:?}");
+        assert!(at.contains_key("clear-no") && at.contains_key("clear-yes") && at.contains_key("clear-scrim"));
     }
 
     #[test]
@@ -5854,12 +6297,41 @@ mod tests {
     /// that plays speech (see docs/plan.md), and `HUSHNOTE_TEST_CONFIG` pointing at a `config.json` whose
     /// `notes_dir` is scratch space:
     /// `cargo test --release e2e -- --ignored --nocapture`
+    ///
+    /// The speech model is loaded first (up to `HUSHNOTE_E2E_LOAD_TIMEOUT` seconds, 120 by
+    /// default) and reused when recording starts, so `HUSHNOTE_E2E_SECONDS` (26 by default)
+    /// counts only once the model is ready.
     #[test]
     #[ignore = "needs the speech model and a fake pw-record"]
     fn e2e_record_stop_and_save() {
-        let started = std::time::Instant::now();
         let mut ui = Ui::new(None);
         ui.config.llm_url = "http://127.0.0.1:9/v1".into(); // no LLM here: the summary must fail cleanly
+
+        // Load the speech model before starting the recording clock; `session::load_model` keeps
+        // it cached so `new_meeting` reuses it instead of loading it again.
+        let load_timeout_s: f64 = std::env::var("HUSHNOTE_E2E_LOAD_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &f64| v.is_finite() && *v > 0.0)
+            .unwrap_or(120.0);
+        let load_started = std::time::Instant::now();
+        let model = ui.config.speech_model.clone();
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = loaded_tx.send(crate::session::load_model(&model).map(|_| ()));
+        });
+        match loaded_rx.recv_timeout(Duration::from_secs_f64(load_timeout_s)) {
+            Ok(Ok(())) => eprintln!("[{:5.1}s] speech model loaded", load_started.elapsed().as_secs_f64()),
+            Ok(Err(e)) => panic!("speech model did not load: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("speech model did not finish loading within {load_timeout_s}s");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("speech model loader stopped before finishing");
+            }
+        }
+
+        let started = std::time::Instant::now();
         let tick = |ui: &mut Ui| {
             ui.now = started.elapsed().as_secs_f64();
             ui.drain();

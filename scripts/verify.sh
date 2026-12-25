@@ -135,7 +135,7 @@ cmd_doctor() {
   printf 'status: ok\n'
 }
 
-# Without `pesado`: one Hushnote build at a time, and only with about 3 GB to spare.
+# Without `heavy`: one Hushnote build at a time, and only with about 3 GB to spare.
 wait_for_turn() {
   if command -v flock >/dev/null 2>&1; then
     exec 9>"${SCRATCH_ROOT}/heavy-build-hushnote.lock"
@@ -149,19 +149,19 @@ wait_for_turn() {
   done
 }
 
-# Builds this checkout and keeps a copy of the binary in the evidence folder. `pesado`, where it is
+# Builds this checkout and keeps a copy of the binary in the evidence folder. `heavy`, where it is
 # installed, starts the build when the machine has room, next to other builds. For that each task
 # has its own target folder: in a shared one (build.target-dir) they would overwrite each other's
 # binary. Only one build writes to a folder at a time, also if CARGO_TARGET_DIR is shared.
 build() {
   mkdir -p "$EVIDENCE/bin"
   local cargo=(cargo build --locked --message-format=json-render-diagnostics)
-  if command -v pesado >/dev/null 2>&1; then
+  if command -v heavy >/dev/null 2>&1; then
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$EVIDENCE/target}"
     mkdir -p "$CARGO_TARGET_DIR"
     exec 9>"$CARGO_TARGET_DIR/verify.lock"
     flock -n 9 || { printf 'waiting for another build in %s...\n' "$CARGO_TARGET_DIR"; flock 9; }
-    cargo=(pesado hushnote:build -- "${cargo[@]}")
+    cargo=(heavy hushnote:build -- "${cargo[@]}")
   else
     wait_for_turn
     cargo+=(-j4)
@@ -380,6 +380,39 @@ app_flow() {
   # Open it again: what was saved is what comes back.
   drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
   shows reopen notes-input "Ask about the invoice today"
+
+  # Clear asks before it deletes the saved questions. Keep and Escape leave them; Delete writes.
+  python3 - "$SESSION" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+block = """<!-- hushnote:questions -->
+## Questions I asked
+
+### When is the invoice due?
+
+On Friday.
+
+"""
+if "hushnote:questions" not in text:
+    p.write_text(text.replace("<!-- hushnote:transcript -->", block + "<!-- hushnote:transcript -->"))
+PY
+  saved "When is the invoice due?"
+  drive ask-clear 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"}]'
+  shows ask-clear clear-question "Delete the saved questions?"
+  shows ask-clear clear-no "Keep"
+  saved "When is the invoice due?"
+  drive ask-keep 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-no"}]'
+  shows ask-keep ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-escape 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"key","name":"Escape"}]'
+  shows ask-escape ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-delete 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-yes"}]'
+  grep -qF "hushnote:questions" "$SESSION" && die "Delete left the saved questions in the session file"
+  grep -qF "When is the invoice due?" "$SESSION" && die "Delete left the question text in the session file"
+  printf 'ok: Delete took the saved questions out of the session file\n'
 
   # Change the disk between two edits: once the first edit is saved, rename the notes folder
   # while the app is still open, then type again. The moved file must keep the first edit and
