@@ -46,6 +46,7 @@ EOF
       cat <<'EOF'
 Usage: scripts/verify.sh app
 Builds, then searches, edits and saves a session in a throwaway home. Never opens your notes.
+Between two edits it also renames the notes folder, once the first edit is on disk.
 
 Examples:
   scripts/verify.sh app
@@ -230,13 +231,74 @@ hushnote() {
     XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
-# drive NAME SECONDS [SCRIPT [ARGS...]] : plays the script (JSON) and saves NAME.png and NAME.json.
+# drive NAME SECONDS [SCRIPT] [--when-saved TEXT --then COMMAND] [ARGS...]
+# Plays the script (JSON) and saves NAME.png and NAME.json. ARGS go to Hushnote.
+# --when-saved TEXT --then COMMAND holds the run to the wall clock (--realtime). Once TEXT is
+# in the session file, COMMAND runs in this shell, while the app is still open, so the disk
+# can change between two edits. COMMAND sees PERSON, SESSION and EVIDENCE.
 drive() {
-  local out="$EVIDENCE/app/$1"
-  printf '%s\n' "${3:-[]}" >"$out.script.json"
-  hushnote "${@:4}" --script "$out.script.json" --at "$2" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
-    die "the app failed, see $out.log"
-  [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $1, see $out.log"
+  local name=$1 seconds=$2 out="$EVIDENCE/app/$1" script='[]'
+  shift 2
+  if [[ $# -gt 0 && $1 != --* ]]; then
+    script=$1
+    shift
+  fi
+  local when_saved='' then_cmd='' hush_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --when-saved)
+        [[ $# -ge 2 ]] || die "drive --when-saved needs the text to wait for"
+        when_saved=$2
+        shift 2
+        ;;
+      --then)
+        [[ $# -ge 2 ]] || die "drive --then needs a command"
+        then_cmd=$2
+        shift 2
+        ;;
+      *)
+        hush_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [[ -z $when_saved && -z $then_cmd ]] ||
+    [[ -n $when_saved && -n $then_cmd ]] ||
+    die "drive --when-saved and --then go together"
+  printf '%s\n' "$script" >"$out.script.json"
+  if [[ -z $when_saved ]]; then
+    hushnote "${hush_args[@]}" --script "$out.script.json" --at "$seconds" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 ||
+      die "the app failed, see $out.log"
+  else
+    drive_when_saved "$name" "$seconds" "$when_saved" "$then_cmd" "${hush_args[@]}"
+  fi
+  [[ -s "$out.png" && -s "$out.json" ]] || die "no picture of $name, see $out.log"
+}
+
+# drive_when_saved NAME SECONDS TEXT COMMAND [ARGS...] : background the app, wait until TEXT is
+# saved, run COMMAND, then wait for the app. Fails if TEXT never lands while the app is open.
+drive_when_saved() {
+  local name=$1 seconds=$2 text=$3 command=$4 out="$EVIDENCE/app/$1"
+  shift 4
+  local pid ran=0 status=0 deadline=$((SECONDS + ${seconds%%.*} + 20))
+  hushnote "$@" --realtime --script "$out.script.json" --at "$seconds" --scale 1 --snap "$out.png" --tree "$out.json" >"$out.log" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ $ran -eq 0 && -f $SESSION ]] && grep -qF -- "$text" "$SESSION"; then
+      kill -0 "$pid" 2>/dev/null || die "$name: the app ended before \"$text\" could be acted on"
+      eval "$command" || die "$name: --then failed"
+      ran=1
+    fi
+    if ((SECONDS >= deadline)); then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      die "$name: timed out waiting for the app"
+    fi
+    sleep 0.05
+  done
+  wait "$pid" || status=$?
+  [[ $status -eq 0 ]] || die "the app failed, see $out.log"
+  [[ $ran -eq 1 ]] || die "$name: \"$text\" was never saved while the app was open"
 }
 
 # shows NAME KEY [TEXT] : the window has the element, and its text or label contains TEXT.
@@ -276,6 +338,13 @@ saved() {
   printf 'ok: saved "%s"\n' "$1"
 }
 
+# Called by drive --then while the app is still open: the first edit is on disk, the second is not.
+rename_notes_after_first_edit() {
+  grep -qF -- "Ask about the invoice today" "$SESSION" || return 1
+  grep -qF -- " later" "$SESSION" && return 1
+  mv -- "$PERSON/notes" "$EVIDENCE/app/notes-moved"
+}
+
 # refuses CODE TEXT ARGS... : checks the exit code and that it says TEXT.
 refuses() {
   local code=$1 text=$2 said got=0
@@ -311,6 +380,56 @@ app_flow() {
   # Open it again: what was saved is what comes back.
   drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
   shows reopen notes-input "Ask about the invoice today"
+
+  # Clear asks before it deletes the saved questions. Keep and Escape leave them; Delete writes.
+  python3 - "$SESSION" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+block = """<!-- hushnote:questions -->
+## Questions I asked
+
+### When is the invoice due?
+
+On Friday.
+
+"""
+if "hushnote:questions" not in text:
+    p.write_text(text.replace("<!-- hushnote:transcript -->", block + "<!-- hushnote:transcript -->"))
+PY
+  saved "When is the invoice due?"
+  drive ask-clear 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"}]'
+  shows ask-clear clear-question "Delete the saved questions?"
+  shows ask-clear clear-no "Keep"
+  saved "When is the invoice due?"
+  drive ask-keep 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-no"}]'
+  shows ask-keep ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-escape 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"key","name":"Escape"}]'
+  shows ask-escape ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-delete 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-yes"}]'
+  grep -qF "hushnote:questions" "$SESSION" && die "Delete left the saved questions in the session file"
+  grep -qF "When is the invoice due?" "$SESSION" && die "Delete left the question text in the session file"
+  printf 'ok: Delete took the saved questions out of the session file\n'
+
+  # Change the disk between two edits: once the first edit is saved, rename the notes folder
+  # while the app is still open, then type again. The moved file must keep the first edit and
+  # not the second, which is what the hook is for.
+  fresh_home
+  drive moved 12 "[$find,
+    {\"t\":2,\"type\":\"key\",\"name\":\"Enter\"},
+    {\"t\":3,\"type\":\"click\",\"key\":\"notes-input\"},
+    {\"t\":3.3,\"type\":\"key\",\"name\":\"End\",\"cmd\":true},
+    {\"t\":3.5,\"type\":\"type\",\"text\":\" today\"},
+    {\"t\":8,\"type\":\"type\",\"text\":\" later\"}]" \
+    --when-saved "Ask about the invoice today" --then rename_notes_after_first_edit
+  local moved="$EVIDENCE/app/notes-moved/2026-01-15 0900 Budget call.md"
+  grep -qF -- "Ask about the invoice today" "$moved" || die "the moved session lost the first edit"
+  ! grep -qF -- " later" "$moved" || die "the notes folder was renamed after the second edit"
+  printf 'ok: renamed the notes folder between two edits\n'
+  fresh_home
 
   # Answering the question that waits on the Summary view leaves no field focused: what is typed
   # next must not move the session to another notebook.
