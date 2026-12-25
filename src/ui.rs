@@ -4535,6 +4535,18 @@ mod tests {
     }
 
     #[test]
+    fn the_capsule_shows_only_while_recording_out_of_focus() {
+        let mut ui = Ui::new(None);
+        scene_transcript(&mut ui);
+        assert!(!ui.wants_capsule(false), "nothing is being recorded");
+        scene_recording(&mut ui);
+        assert!(ui.wants_capsule(false), "the person is in another window");
+        assert!(!ui.wants_capsule(true), "it would cover the title of the focused window");
+        ui.stop_recording();
+        assert!(!ui.wants_capsule(false), "the recording ended");
+    }
+
+    #[test]
     fn nothing_covers_the_title_nor_leaves_the_header() {
         let scenes: [(&str, fn(&mut Ui)); 6] = [
             ("demo", scene_demo),
