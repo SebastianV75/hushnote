@@ -2426,6 +2426,7 @@ fn subject_input(s: &Ui) -> El {
     row().key("subject-box").w(190.0).h(28.0).px(8.0).center_y().radius(6.0).fill(P::raised()).border(1.0, P::line()).child(
         text_input(&s.subject, sans(13.0, 400.0))
             .key("subject-input")
+            .single_line()
             .grow(1.0)
             .min_w(0.0)
             .color(P::text())
@@ -4469,6 +4470,9 @@ mod tests {
                 };
                 for key in ["header-title", "subject-box", "view-transcript", "view-ask", "header-date", "rec-clock"] {
                     inside(key);
+                }
+                if let Some(input) = at.get("subject-input") {
+                    assert!(input[3] <= at["subject-box"][3], "{name} at {width}: the subject takes more than its line");
                 }
                 assert!(title[2] >= if name.contains("long") { 300.0 } else { 30.0 }, "{name} at {width}: only {} of the title", title[2]);
             }
