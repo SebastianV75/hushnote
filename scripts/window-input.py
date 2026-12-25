@@ -3,11 +3,14 @@
 
 Headless sway has neither device. Without a pointer, `swaymsg seat cursor` does
 nothing; without a keyboard, a window never learns that it has the focus.
-`scripts/verify.sh window` starts this helper and leaves it running.
+`scripts/verify.sh window` starts this helper and leaves it running. A line on its
+standard input, `ctrl+r SECONDS`, holds those keys down that long and lets them go; the
+window repeats them by itself, as with a real keyboard. It answers `done` on its output.
 """
 
 import array
 import os
+import select
 import signal
 import socket
 import struct
@@ -29,8 +32,15 @@ _VP_DESTROY = 8
 # zwp_virtual_keyboard_manager_v1 / zwp_virtual_keyboard_v1
 _VK_MANAGER_CREATE = 0
 _VK_KEYMAP = 0
-_VK_DESTROY = 1
+_VK_KEY = 1
+_VK_MODIFIERS = 2
+_VK_DESTROY = 3
 _KEYMAP_XKB_V1 = 1
+
+# linux/input-event-codes.h, and the bit of Control in the keymap below.
+_KEY_LEFTCTRL = 29
+_KEY_R = 19
+_MOD_CONTROL = 4
 
 KEYMAP = """xkb_keymap {
 	xkb_keycodes  { include "evdev+aliases(qwerty)" };
@@ -150,6 +160,22 @@ def _keymap_fd():
     return fd, len(data)
 
 
+def _press_ctrl_r(conn, keyboard, seconds):
+    def key(code, down):
+        now = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        conn.send(keyboard, _VK_KEY, _uint(now, code, int(down)))
+
+    key(_KEY_LEFTCTRL, True)
+    conn.send(keyboard, _VK_MODIFIERS, _uint(_MOD_CONTROL, 0, 0, 0))
+    key(_KEY_R, True)
+    conn.roundtrip()
+    time.sleep(seconds)
+    key(_KEY_R, False)
+    key(_KEY_LEFTCTRL, False)
+    conn.send(keyboard, _VK_MODIFIERS, _uint(0, 0, 0, 0))
+    conn.roundtrip()
+
+
 def hold():
     display = os.environ.get("WAYLAND_DISPLAY")
     if not display:
@@ -184,8 +210,19 @@ def hold():
     signal.signal(signal.SIGINT, _stop)
     sys.stdout.write("ready\n")
     sys.stdout.flush()
+    orders = [sys.stdin]
     while not stop:
-        time.sleep(0.2)
+        ready, _, _ = select.select(orders, [], [], 0.2)
+        if ready:
+            line = sys.stdin.readline()
+            if not line:
+                orders = []  # nobody can ask for more keys
+            elif line.startswith("ctrl+r "):
+                _press_ctrl_r(conn, keyboard, float(line.split()[1]))
+                sys.stdout.write("done\n")
+                sys.stdout.flush()
+            else:
+                raise WaylandError(f"unknown order: {line.strip()}")
         # Drain events so the compositor does not fill the socket.
         conn.sock.settimeout(0)
         try:
