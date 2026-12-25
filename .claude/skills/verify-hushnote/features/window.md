@@ -41,6 +41,9 @@ The throwaway home already has settings. To see a first run, as `app` does with 
 delete `$E/home/.config/hushnote/config.json`. `verify.sh run` passes no `LANG`, so it starts in Spanish, and
 the update check is on: keep it off the network with `unshare -rn`.
 
+`app` also looks at Home with the speech model and no voice detector. The model there is an empty file
+of the right size (`truncate -s`), which is all Home checks; it can't transcribe.
+
 ## Look at it
 
 `scenes` draws made-up data, in 1280x840 and in 860x560, the smallest window. Check that nothing is

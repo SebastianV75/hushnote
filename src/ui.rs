@@ -466,6 +466,7 @@ pub struct Ui {
     llm_runs_elsewhere: bool,
     /// Screenshot scenes decide this instead of the disk.
     speech_ready_override: Option<bool>,
+    detector_missing_override: Option<bool>,
     /// What "New session" creates; chosen before the recording starts.
     new_mode: Mode,
     /// The subject box in the header, for the open session.
@@ -546,6 +547,7 @@ impl Ui {
             llm_state: None,
             llm_runs_elsewhere: false,
             speech_ready_override: None,
+            detector_missing_override: None,
             new_mode: Mode::Meeting,
             subject,
             closed: HashSet::new(),
@@ -564,6 +566,12 @@ impl Ui {
 
     fn speech_ready(&self) -> bool {
         self.speech_ready_override.unwrap_or_else(|| models::ready(&self.config.speech_model))
+    }
+
+    /// Whether the voice detector is missing: canceled, failed, or never downloaded. Recording works
+    /// without it, so it doesn't count for `speech_ready`.
+    fn detector_missing(&self) -> bool {
+        self.detector_missing_override.unwrap_or_else(|| !self.demo && !models::VAD.installed())
     }
 
     /// The catalog entry for the configured model (the language's for a path outside it).
@@ -587,14 +595,16 @@ impl Ui {
         }
     }
 
-    /// Downloads the configured speech model (and Silero VAD) in the background.
+    /// Downloads the configured speech model and Silero VAD in the background, or only Silero VAD
+    /// if the model is already there.
     fn download_speech(&mut self) {
         if self.download.is_some() || self.demo {
             return;
         }
-        let artifact = self.speech_artifact();
+        let only_detector = self.speech_ready();
+        let artifact = if only_detector { &models::VAD } else { self.speech_artifact() };
         // It goes to the standard folder: a model missing from another one is used from there.
-        if self.config.speech_model != artifact.path() {
+        if !only_detector && self.config.speech_model != artifact.path() {
             self.config.speech_model = artifact.path();
             self.save_config();
         }
@@ -606,14 +616,16 @@ impl Ui {
             let mut shown = 0u64;
             let result = artifact
                 .download(&cancel, |have, total| {
-                    if have - shown >= total / 300 || have == total {
+                    if have.abs_diff(shown) >= total / 300 || have == total {
                         shown = have;
                         let _ = tx.send(DlMsg::Progress(have, total));
                         wake();
                     }
                 })
-                .and_then(|_| models::VAD.download(&cancel, |_, _| {}))
-                .map(|_| format!("{} is ready. Press New session to start.", artifact.name));
+                .map(|_| match only_detector {
+                    true => "The voice detector is ready.".to_string(),
+                    false => format!("{} is ready. Press New session to start.", artifact.name),
+                });
             let _ = tx.send(DlMsg::Done(Fetch::Speech, result));
             wake();
         });
@@ -3487,7 +3499,7 @@ fn home_view(s: &Ui) -> El {
     } else {
         c.child(stats.pt(8.0)).child(start.pt(10.0))
     };
-    if !s.speech_ready() || s.summaries_need_setup() || s.download.is_some() {
+    if !s.speech_ready() || s.detector_missing() || s.summaries_need_setup() || s.download.is_some() {
         c = c.child(
             col()
                 .key("setup")
@@ -4058,13 +4070,19 @@ fn speech_row(s: &Ui) -> El {
             .help("The language of your sessions. Each one downloads its own model once.");
         row().gap(6.0).center_y().child(action).child(language)
     };
+    let only_detector = s.speech_ready() && s.detector_missing();
     let right = match &s.download {
         // The language can't change now, and there is no room for it: Cancel brings it back.
         Some(d) if d.what == Fetch::Speech => download_progress(d, 140.0),
-        _ if s.speech_ready() => with_language(ready()),
-        _ => with_language(action_button("setup-speech", &format!("Download · {}", models::megabytes(a.bytes)), el(), |s: &mut Ui| s.download_speech())),
+        _ if s.speech_ready() && !only_detector => with_language(ready()),
+        _ => with_language(action_button("setup-speech", &format!("Download · {}", models::megabytes(if only_detector { models::VAD.bytes } else { a.bytes })), el(), |s: &mut Ui| s.download_speech())),
     };
-    setup_row("setup-speech-row", format!("Transcription · {}", a.name), format!("{}. Runs on this machine.", a.note), right)
+    let detail = if only_detector {
+        "The voice detector is missing. Without it, silence can turn into made-up text.".to_string()
+    } else {
+        format!("{}. Runs on this machine.", a.note)
+    };
+    setup_row("setup-speech-row", format!("Transcription · {}", a.name), detail, right)
 }
 
 /// What writes the summary, by name. "Local" is only this computer.
@@ -5696,23 +5714,50 @@ mod tests {
 
     #[test]
     fn the_speech_download_does_not_start_the_other_one() {
+        let cases: [(bool, fn(&mut Ui)); 3] = [
+            (false, scene_setup),
+            (true, |s| {
+                scene_setup(s);
+                s.speech_ready_override = Some(true);
+                s.detector_missing_override = Some(true);
+                s.download = Some(Download { what: Fetch::Speech, have: 500_000, total: models::VAD.bytes, cancel: Arc::new(AtomicBool::new(false)) });
+            }),
+            (true, |s| {
+                scene_setup(s);
+                s.speech_ready_override = Some(true);
+                s.detector_missing_override = Some(true);
+                s.llm_state = Some(ollama::State::Ready);
+                s.download = Some(Download { what: Fetch::Speech, have: 500_000, total: models::VAD.bytes, cancel: Arc::new(AtomicBool::new(false)) });
+            }),
+        ];
         for key in [rune::Key::Enter, space()] {
-            let mut rt = window(scene_setup);
-            let mut download = None;
-            change(&mut rt, |s| download = s.download.take());
-            tab_to(&mut rt, "setup-speech");
-            press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
-            change(&mut rt, |s| s.download = download);
-            nothing_else_is_pressed(&mut rt, "Download");
-            for ends in [false, true] {
-                let mut rt = window(scene_setup);
-                tab_to(&mut rt, "cancel-download");
-                if !ends {
-                    press(&mut rt, key.clone());
-                    assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+            for (only_detector, setup) in cases {
+                let mut rt = window(setup);
+                let mut download = None;
+                change(&mut rt, |s| download = s.download.take());
+                tab_to(&mut rt, "setup-speech");
+                press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
+                change(&mut rt, |s| s.download = download);
+                nothing_else_is_pressed(&mut rt, "Download");
+                for ends in [false, true] {
+                    let mut rt = window(setup);
+                    tab_to(&mut rt, "cancel-download");
+                    if !ends {
+                        press(&mut rt, key.clone());
+                        assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+                    }
+                    change(&mut rt, |s| {
+                        s.download = None;
+                        if ends {
+                            if only_detector {
+                                s.detector_missing_override = Some(false);
+                            } else {
+                                s.speech_ready_override = Some(true);
+                            }
+                        }
+                    });
+                    nothing_else_is_pressed(&mut rt, "the end of the download");
                 }
-                change(&mut rt, |s| s.download = None);
-                nothing_else_is_pressed(&mut rt, "the end of the download");
             }
         }
     }
