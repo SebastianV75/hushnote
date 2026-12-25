@@ -725,6 +725,7 @@ impl Ui {
                 }
             }
         }
+        self.retry_relocations();
     }
 
     fn index_of(&self, file: &Path) -> Option<usize> {
@@ -808,6 +809,7 @@ impl Ui {
             }
             Err(e) => {
                 self.unsaved.insert(file);
+                self.dirty.get_or_insert(self.now);
                 self.warn(format!("{SAVE_FAILED}: {e}"));
             }
         }
@@ -874,13 +876,14 @@ impl Ui {
             return;
         };
         let busy = [self.rec_file(), self.summarizing.as_deref(), self.reviewing.as_deref(), self.asking.as_ref().map(|a| a.file.as_path())];
-        if !store::may_relocate(file, &busy) {
+        if !store::may_relocate(file, &busy) || self.unsaved.contains(file) {
             self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         self.relocate_pending.remove(file);
         self.save(i); // take in outside edits before the file moves
         if self.unsaved.contains(file) {
+            self.relocate_pending.insert(file.to_path_buf());
             return;
         }
         let taken: Vec<PathBuf> = self.meetings.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.file.clone()).collect();
@@ -4607,7 +4610,8 @@ mod tests {
 
     /// A UI over one saved session in a scratch folder.
     fn ui_with_session(tag: &str) -> (Ui, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}", std::process::id()));
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("hushnote-test-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut m = Meeting::new(&dir, Mode::Meeting);
@@ -5962,5 +5966,58 @@ mod tests {
         assert!(ui.close_requested());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn a_subject_or_title_change_while_unsaved_moves_the_file_when_the_folder_returns() {
+        // Subject change while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-subject");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].subject = "Calculus I".into();
+        ui.subject_touched = true;
+        ui.dirty = Some(0.0);
+        assert_eq!(ui.autosave(AUTOSAVE_S), Some(AUTOSAVE_S));
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "relocation waits until the save works");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        // Retrying relocations while still unsaved must not bring back a dismissed warning.
+        ui.status = None;
+        ui.retry_relocations();
+        assert!(ui.status.is_none());
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(2.0 * AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.starts_with(dir.join("Calculus I")), "moved into subject folder: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().subject, "Calculus I");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Title from summary while folder is gone.
+        let (mut ui, dir, moved) = open_folder("moved-title");
+        ui.rec = Rec::Idle;
+        let old = ui.meetings[0].file.clone();
+        ui.meetings[0].title = "Meeting on Nov 17, 10:00".into();
+        ui.now = 50.0;
+        ui.llm.0.send(LlmMsg::Title(old.clone(), "Budget review".into())).unwrap();
+        ui.drain();
+        assert!(ui.unsaved.contains(&old));
+        assert!(ui.relocate_pending.contains(&old), "title relocation waits until the save works");
+        assert!(ui.dirty.is_some(), "autosave is scheduled to retry the failed title save");
+        let copy = ui.meetings[0].rescued.clone().expect("rescued copy");
+        assert_eq!(Meeting::load(&copy).unwrap().title, "Budget review");
+
+        std::fs::rename(&moved, &dir).unwrap();
+        assert_eq!(ui.autosave(50.0 + AUTOSAVE_S), None);
+        let relocated = ui.meetings[0].file.clone();
+        assert!(relocated.file_name().unwrap().to_string_lossy().ends_with("Budget review.md"), "renamed to title: {}", relocated.display());
+        assert!(!old.exists() && relocated.exists());
+        assert!(ui.relocate_pending.is_empty() && ui.unsaved.is_empty());
+        assert!(!copy.exists() && ui.meetings[0].rescued.is_none());
+        assert_eq!(Meeting::load(&relocated).unwrap().title, "Budget review");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

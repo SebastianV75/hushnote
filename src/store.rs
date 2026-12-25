@@ -112,45 +112,66 @@ fn short(path: &Path) -> String {
     }
 }
 
-/// The notes folders opened by [`list`], and the disk each one was on when last seen: `None` until
-/// it exists, because the first session creates it.
-static FOLDERS: Mutex<Option<HashMap<PathBuf, Option<u64>>>> = Mutex::new(None);
+/// The notes folders opened by [`list`], and the disk and inode each one had when last seen:
+/// `None` until it exists, because the first session creates it.
+static FOLDERS: Mutex<Option<HashMap<PathBuf, Option<(u64, u64)>>>> = Mutex::new(None);
 
-fn folders() -> MutexGuard<'static, Option<HashMap<PathBuf, Option<u64>>>> {
+fn folders() -> MutexGuard<'static, Option<HashMap<PathBuf, Option<(u64, u64)>>>> {
     FOLDERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Takes note that `dir` is there, and returns whether it is. One that was there and is now
-/// missing was moved, renamed or disconnected; so was one that is now an empty folder on another
-/// disk, which is what is left where a disk was mounted.
-fn is_there(dir: &Path, seen: &mut Option<u64>) -> bool {
-    let Ok(now) = std::fs::metadata(dir) else { return false };
+/// Returns the folder's `(dev, ino)` when `dir` is still there. One that was there and is now
+/// missing was moved, renamed or disconnected; so was one that is now an empty folder with a
+/// different disk or inode (a replacement folder at the same path, or the empty mountpoint left
+/// behind when a disk is unmounted). Emptying the original folder in place keeps its `(dev, ino)`
+/// and still counts.
+fn folder_id(dir: &Path, seen: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let now = std::fs::metadata(dir).ok()?;
+    let id = (now.dev(), now.ino());
     let empty = || std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-    if !now.is_dir() || (seen.is_some_and(|disk| disk != now.dev()) && empty()) {
-        return false;
+    if !now.is_dir() || (seen.is_some_and(|was| was != id) && empty()) {
+        return None;
     }
-    *seen = Some(now.dev());
-    true
+    Some(id)
 }
 
 /// Creates `dir` to write in it, except a notes folder that was there before and is gone: a second
 /// one in its place would split the notes in two.
 pub fn make_folder(dir: &Path) -> Result<(), String> {
     let error = |d: &Path, e: std::io::Error| format!("{}: {e}", d.display());
-    let mut folders = folders();
-    let Some((root, seen)) = folders.iter_mut().flatten().filter(|(root, _)| dir.starts_with(root)).max_by_key(|(root, _)| root.as_os_str().len()) else {
+    // Release `FOLDERS` before doing filesystem I/O so a hung network folder doesn't hold it.
+    let watched = {
+        let folders = folders();
+        folders
+            .iter()
+            .flatten()
+            .filter(|(root, _)| dir.starts_with(root))
+            .max_by_key(|(root, _)| root.as_os_str().len())
+            .map(|(root, seen)| (root.clone(), *seen))
+    };
+    let Some((root, seen)) = watched else {
         return std::fs::create_dir_all(dir).map_err(|e| error(dir, e));
     };
-    if !is_there(root, seen) {
-        if seen.is_some() {
-            return Err(format!("{} is gone", short(root)));
+    if let Some(id) = folder_id(&root, seen) {
+        if seen != Some(id) {
+            if let Some(slot) = folders().get_or_insert_default().get_mut(&root) {
+                *slot = Some(id);
+            }
         }
-        std::fs::create_dir_all(root).map_err(|e| error(root, e))?;
-        is_there(root, seen);
+    } else {
+        if seen.is_some() {
+            return Err(format!("{} is gone", short(&root)));
+        }
+        std::fs::create_dir_all(&root).map_err(|e| error(&root, e))?;
+        if let Some(id) = folder_id(&root, None) {
+            if let Some(slot) = folders().get_or_insert_default().get_mut(&root) {
+                *slot = Some(id);
+            }
+        }
     }
     // One at a time, so that the notes folder doesn't come back if it goes right now.
     let mut at = root.clone();
-    for part in dir.strip_prefix(root).unwrap_or(Path::new("")) {
+    for part in dir.strip_prefix(&root).unwrap_or(Path::new("")) {
         at.push(part);
         match std::fs::create_dir(&at) {
             Err(e) if !at.is_dir() => return Err(error(&at, e)),
@@ -242,9 +263,15 @@ impl Meeting {
         self.rescued = rescued;
         match result {
             Ok(saved) => {
-                if self.file.exists() {
-                    if let Some(copy) = self.rescued.take() {
-                        let _ = std::fs::remove_file(copy);
+                if self.rescued.is_some() {
+                    let on_disk = match &saved {
+                        Saved::Unchanged => !self.source.is_empty() && std::fs::read_to_string(&self.file).is_ok_and(|d| d == self.source),
+                        Saved::Written | Saved::Recreated | Saved::Conflict(_) | Saved::Reloaded => true,
+                    };
+                    if on_disk {
+                        if let Some(copy) = self.rescued.take() {
+                            let _ = std::fs::remove_file(copy);
+                        }
                     }
                 }
                 Ok(saved)
@@ -265,13 +292,31 @@ impl Meeting {
 
     /// Writes the session where Hushnote keeps its own data, always to the same file.
     fn rescue(&mut self) -> Result<PathBuf, String> {
-        let copy = self.rescued.clone().unwrap_or_else(|| {
-            let name = self.file.file_name().unwrap_or_default();
-            unique_path(&unsaved_dir().join(name), Path::new(""), &[])
-        });
-        write_atomic(&copy, &self.to_markdown())?;
-        self.rescued = Some(copy.clone());
-        Ok(copy)
+        let md = self.to_markdown();
+        if let Some(copy) = &self.rescued {
+            write_atomic(copy, &md)?;
+            return Ok(copy.clone());
+        }
+        let dir = unsaved_dir();
+        make_folder(&dir)?;
+        let base = dir.join(self.file.file_name().unwrap_or_default());
+        let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        for n in 1usize.. {
+            let candidate = if n == 1 { base.clone() } else { dir.join(format!("{stem} ({n}).md")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(_) => {
+                    if let Err(e) = write_atomic(&candidate, &md) {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(e);
+                    }
+                    self.rescued = Some(candidate.clone());
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        }
+        unreachable!()
     }
 
     fn write_changes(&mut self) -> Result<Saved, String> {
@@ -732,7 +777,12 @@ const EXPORTS_DIR: &str = "exports";
 /// folder and one level of subfolders (one per subject), skipping `exports/`, hidden folders
 /// and files that are not Hushnote sessions.
 pub fn list(dir: &Path) -> Vec<Meeting> {
-    is_there(dir, folders().get_or_insert_default().entry(dir.to_path_buf()).or_default());
+    let seen = *folders().get_or_insert_default().entry(dir.to_path_buf()).or_default();
+    if let Some(id) = folder_id(dir, seen) {
+        if seen != Some(id) {
+            folders().get_or_insert_default().insert(dir.to_path_buf(), Some(id));
+        }
+    }
     let mut files: Vec<PathBuf> = Vec::new();
     let collect = |d: &Path, files: &mut Vec<PathBuf>| {
         let Ok(entries) = std::fs::read_dir(d) else { return Vec::new() };
@@ -1786,7 +1836,7 @@ mod tests {
         let elsewhere = notes.with_file_name("real");
         std::fs::rename(&notes, &elsewhere).unwrap();
         std::fs::create_dir(&notes).unwrap();
-        let other_disk = || folders().as_mut().unwrap().insert(notes.clone(), Some(u64::MAX));
+        let other_disk = || folders().as_mut().unwrap().insert(notes.clone(), Some((u64::MAX, u64::MAX)));
         other_disk();
         m.notes = "after".into();
         assert!(m.save().is_err());
@@ -1809,5 +1859,92 @@ mod tests {
         for (m, text) in twins.iter().zip(["a", "b"]) {
             assert_eq!(Meeting::load(m.rescued.as_ref().unwrap()).unwrap().notes, text);
         }
+    }
+
+    #[test]
+    fn a_new_empty_folder_at_the_same_path_is_not_the_notes_folder() {
+        // Case 1: folder moved and replaced immediately by a new empty folder on the same disk.
+        let (tmp, notes, mut m) = opened("replaced");
+        let moved = tmp.0.join("moved-away");
+        std::fs::rename(&notes, &moved).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+
+        m.notes = "typed after replacement".into();
+        let err = m.save().unwrap_err();
+        assert!(err.contains(&format!("{} is gone", short(&notes))), "{err}");
+        assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0, "nothing written to the replacement folder");
+        let copy = m.rescued.clone().expect("rescued copy");
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "typed after replacement");
+
+        // Saving again while the empty replacement is still there updates the copy and keeps it.
+        m.notes = "latest text".into();
+        m.save().unwrap_err();
+        assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+        assert!(copy.exists() && m.rescued.as_ref() == Some(&copy));
+        assert_eq!(Meeting::load(&copy).unwrap().notes, "latest text");
+
+        // A new session started while the replacement is there is also rescued, not split.
+        let mut fresh = Meeting::new(&notes, Mode::Meeting);
+        fresh.notes = "new session".into();
+        fresh.save().unwrap_err();
+        assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+
+        // Remove the empty replacement and bring back the original folder: all text lands in one file.
+        std::fs::remove_dir(&notes).unwrap();
+        std::fs::rename(&moved, &notes).unwrap();
+        assert_eq!(m.save(), Ok(Saved::Written));
+        assert_eq!(fresh.save(), Ok(Saved::Written));
+        assert_eq!(Meeting::load(&m.file).unwrap().notes, "latest text");
+        assert!(!copy.exists() && m.rescued.is_none(), "copy removed only after writing to original");
+        assert_eq!(list(&notes).len(), 2);
+
+        // Case 2: rescued while missing, then an empty folder is created at the old path.
+        let (tmp2, notes2, mut m2) = opened("replaced-after-rescue");
+        let moved2 = tmp2.0.join("moved-away");
+        std::fs::rename(&notes2, &moved2).unwrap();
+        m2.notes = "while missing".into();
+        m2.save().unwrap_err();
+        let copy2 = m2.rescued.clone().expect("rescued copy");
+        std::fs::create_dir(&notes2).unwrap();
+        m2.notes = "after empty appears".into();
+        m2.save().unwrap_err();
+        assert_eq!(std::fs::read_dir(&notes2).unwrap().count(), 0);
+        assert!(copy2.exists() && m2.rescued.as_ref() == Some(&copy2));
+        assert_eq!(Meeting::load(&copy2).unwrap().notes, "after empty appears");
+        std::fs::remove_dir(&notes2).unwrap();
+        std::fs::rename(&moved2, &notes2).unwrap();
+        assert_eq!(m2.save(), Ok(Saved::Written));
+        assert_eq!(Meeting::load(&m2.file).unwrap().notes, "after empty appears");
+        assert!(!copy2.exists() && m2.rescued.is_none());
+    }
+
+    #[test]
+    fn an_emptied_notes_folder_in_place_still_accepts_saves() {
+        let (_tmp, notes, mut m) = opened("emptied");
+        std::fs::remove_dir_all(notes.join("Calculus")).unwrap();
+        assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+        m.notes = "after emptying".into();
+        assert_eq!(m.save(), Ok(Saved::Recreated));
+        assert_eq!(Meeting::load(&m.file).unwrap().notes, "after emptying");
+        let mut fresh = Meeting::new(&notes, Mode::Meeting);
+        fresh.notes = "brand new".into();
+        assert_eq!(fresh.save(), Ok(Saved::Written));
+    }
+
+    #[test]
+    fn a_rescued_copy_stays_when_the_file_on_disk_is_no_longer_a_session() {
+        let (tmp, notes, mut m) = opened("not-session");
+        let moved = tmp.0.join("elsewhere");
+        std::fs::rename(&notes, &moved).unwrap();
+        m.notes = "edited".into();
+        m.save().unwrap_err();
+        let copy = m.rescued.clone().expect("rescued copy");
+        // Folder comes back, but the file was overwritten with non-session text while user undid edits.
+        std::fs::rename(&moved, &notes).unwrap();
+        std::fs::write(&m.file, "not a hushnote session\n").unwrap();
+        m.notes = "before".into();
+        assert_eq!(m.save(), Ok(Saved::Unchanged));
+        assert!(copy.exists() && m.rescued.is_some(), "the copy stays because the file does not hold the session");
+        let _ = std::fs::remove_file(copy);
     }
 }
