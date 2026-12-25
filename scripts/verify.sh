@@ -68,7 +68,7 @@ EOF
 Usage: scripts/verify.sh focus SCENE...
 Builds, then presses Tab in each scene and prints the key of the control that has the focus at each
 stop, until it comes back to one it already printed (or after 40). Stop 0 is before the first Tab.
-"no ring" means that the control has the focus but the window doesn't show it.
+"no ring" means that no ring is drawn around it; a text field can still show its cursor.
 
 Examples:
   scripts/verify.sh focus home
@@ -253,7 +253,8 @@ focused_in() {
 import json, sys
 found = [e for e in json.load(open(sys.argv[1]))["elements"] if e.get("focused")]
 for e in found:
-    print((e.get("key") or e.get("path") or "?") + ("" if e.get("focusVisible") else " (no ring)"))
+    # Some keys have a zero byte, which the shell can't hold.
+    print((e.get("key") or e.get("path") or "?").replace("\0", "") + ("" if e.get("focusVisible") else " (no ring)"))
 if not found:
     print("nothing")
 PY
@@ -290,7 +291,7 @@ app_flow() {
 
   drive search 3 "[$find]"
   shows search hit-0 "Budget call"
-  focuses search nav-search
+  focuses search search-input
 
   # Open the result, add to the notes, and tick the task in the summary.
   drive edit 7 "[$find,
@@ -382,10 +383,12 @@ cmd_focus() {
   build
   fresh_home
   known=$(hushnote --list-scenes 2>/dev/null)
+  for name in "$@"; do
+    grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
+  done
   rm -rf -- "${EVIDENCE:?}/focus"
   mkdir -p "$out"
   for name in "$@"; do
-    grep -qxF -- "$name" <<<"$known" || die "unknown scene '$name'; there are: ${known//$'\n'/ }"
     printf '%s\n' "$name"
     local -A seen=()
     for ((first = 0; first <= most; first += jobs)); do
