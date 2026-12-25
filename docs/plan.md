@@ -78,8 +78,10 @@ on the machine.** Main target: Linux on Omarchy (Hyprland, Wayland, PipeWire).
     decides which one it is and `Llm::answer`, which everything sent
     goes through, refuses the ones not accepted, so a new button can't skip the question. A service
     chosen before this existed is asked about too. Every request to this computer ignores
-    `HTTP_PROXY`, also with a `cloud` model: the question doesn't name the proxy. `localhost.`,
-    `0.0.0.0` and `::` count as this computer.
+    `HTTP_PROXY`, also with a `cloud` model. `localhost.`, `0.0.0.0` and `::` count as this computer.
+    With another computer at an `http://` address, a proxy can read the text, so it is part of the
+    destination: named, and accepted together with that computer. Its port counts, because two
+    proxies on this computer differ only in that. With `https://` it can't read it and isn't named.
   - **OpenCode, both versions:** 2 dropped `--pure`, and 1 (what `opencode-ai` still installs from
     npm) rejects `--standalone`, so the app asks for the version first. Both get an empty
     configuration folder and a database in memory. Version 2 keeps accounts in the same database as

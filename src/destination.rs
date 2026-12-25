@@ -1,5 +1,5 @@
-//! Where the text of a summary goes: this computer, a company, or another computer. The window
-//! names it, and `Llm::answer`, which everything that is sent goes through, sends nothing to one
+//! Where the text of a summary goes: this computer, a company, or another computer, and the proxy
+//! that can read it on the way. The window names it, and `Llm::answer`, which everything that is sent goes through, sends nothing to one
 //! the person hasn't accepted.
 
 use crate::config::{Config, Summaries};
@@ -10,8 +10,12 @@ use ureq::http::Uri;
 pub struct Destination {
     /// How the settings remember that it was accepted. `None` is this computer.
     key: Option<String>,
-    /// Who gets the text: "Anthropic", "gpu-box.lan".
+    /// Who gets the text: "Anthropic", "gpu-box.lan through the proxy proxy.lan:3128".
     name: String,
+    /// The same, without who passes it on.
+    computer: String,
+    /// The proxy that can read the text on its way to another computer: "proxy.lan:3128".
+    proxy: Option<String>,
 }
 
 impl Destination {
@@ -31,7 +35,7 @@ impl Destination {
     /// `runs_elsewhere` is what `/api/show` said: a copy of a cloud model keeps that mark even
     /// when its name does not end in `cloud`. The name is still enough on its own.
     pub fn knowing_cloud(provider: Summaries, url: &str, model: &str, cli_model: &str, runs_elsewhere: bool) -> Destination {
-        let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into() };
+        let to = |key: &str, name: &str| Destination { key: Some(key.into()), name: name.into(), computer: name.into(), proxy: None };
         // Ollama runs "gpt-oss:120b-cloud" on its own servers, through the one in `url`.
         let in_the_cloud = named_as_cloud(model) || runs_elsewhere;
         match provider {
@@ -51,16 +55,26 @@ impl Destination {
                 }
             },
             Summaries::Local => match host(url) {
-                // That computer's Ollama passes the text on, so accepting the computer alone is
-                // not enough.
-                Some(host) if !is_this_computer(&host) && in_the_cloud => {
-                    to(&format!("ollama-cloud:{host}"), &format!("{host}{PASSES_ON}"))
+                Some(host) if !is_this_computer(&host) => {
+                    // That computer's Ollama passes the text on, so accepting the computer alone is
+                    // not enough.
+                    let (mut key, mut name) = if in_the_cloud {
+                        (format!("ollama-cloud:{host}"), format!("{host} (which passes text to Ollama's servers)"))
+                    } else {
+                        (format!("host:{host}"), host.clone())
+                    };
+                    // Nor is it when a proxy reads the text first. No host has a space.
+                    let proxy = proxy_that_reads(url);
+                    if let Some(proxy) = &proxy {
+                        key += &format!(" proxy:{proxy}");
+                        name += &format!(" through the proxy {proxy}");
+                    }
+                    Destination { key: Some(key), name, computer: host, proxy }
                 }
-                Some(host) if !is_this_computer(&host) => to(&format!("host:{host}"), &host),
                 // Not an address that a request can go to; asking first is the safe side.
                 None => to(&format!("host:{url}"), url),
                 Some(_) if in_the_cloud => to("ollama-cloud", "Ollama's servers"),
-                Some(_) => Destination { key: None, name: "this computer".into() },
+                Some(_) => Destination { key: None, ..to("", "this computer") },
             },
         }
     }
@@ -78,9 +92,14 @@ impl Destination {
         &self.name
     }
 
-    /// The computer or service, without the note that Ollama passes the text on.
+    /// The computer or service, without the proxy or the note that Ollama passes the text on.
     pub fn computer(&self) -> &str {
-        self.name.strip_suffix(PASSES_ON).unwrap_or(&self.name)
+        &self.computer
+    }
+
+    /// The proxy that can read the text on its way there.
+    pub fn proxy(&self) -> Option<&str> {
+        self.proxy.as_deref()
     }
 
     /// For the menu: "On this computer", "Sent to Anthropic".
@@ -109,14 +128,43 @@ impl Destination {
     }
 }
 
-/// The proxy for a request to `url`. Never one for this computer, whatever the model: the text would
-/// go through somebody the question doesn't name.
+/// Where ureq looks for a proxy.
+const PROXY_VARS: [&str; 6] = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+
+/// The proxy for a request to `url`, or `None` when it goes straight there. Both the request and
+/// the name of the destination come from here, so they can't disagree. Never one for this computer,
+/// whatever the model.
 pub fn proxy(url: &str) -> Option<ureq::Proxy> {
-    if host(url).is_some_and(|host| is_this_computer(&host)) { None } else { ureq::Proxy::try_from_env() }
+    let uri: Uri = url.parse().ok()?;
+    if is_this_computer(&host(url)?) {
+        return None;
+    }
+    // ureq takes the first variable with a valid address, whether `url` is http or https, and
+    // `is_no_proxy` is what it asks before it connects.
+    let proxy = ureq::Proxy::try_from_env()?;
+    // Hushnote builds ureq without SOCKS, and it would connect without that proxy.
+    let connects = matches!(proxy.protocol(), ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https);
+    (connects && !proxy.is_no_proxy(&uri) && !is_cut(&proxy)).then_some(proxy)
 }
 
-/// Appended to another computer's name when its Ollama passes the text on.
-const PASSES_ON: &str = " (which passes text to Ollama's servers)";
+/// Whether the address of the proxy has a `/`, `?` or `#` in its password. It ends there, so the
+/// host would be a piece of the user or the password. It is ignored, as ureq does with one that it
+/// can't read.
+fn is_cut(proxy: &ureq::Proxy) -> bool {
+    let ats = |text: &str| text.matches('@').count();
+    let read = proxy.uri().authority().map_or(0, |authority| ats(authority.as_str()));
+    let is_this = |address: &str| ureq::Proxy::new(address).is_ok_and(|other| other.uri() == proxy.uri());
+    PROXY_VARS.iter().filter_map(|name| std::env::var(name).ok()).any(|address| ats(&address) > read && is_this(&address))
+}
+
+/// The host and port of the proxy that can read what is sent to `url`, never its user or password.
+/// With https it only sees where the text goes.
+fn proxy_that_reads(url: &str) -> Option<String> {
+    if url.parse::<Uri>().ok()?.scheme_str() == Some("https") {
+        return None;
+    }
+    proxy(url).map(|proxy| format!("{}:{}", proxy.host().to_lowercase(), proxy.port()))
+}
 
 /// Ollama's own cloud names end in `cloud`. A copy under another name does not.
 pub fn named_as_cloud(model: &str) -> bool {
@@ -259,10 +307,12 @@ mod tests {
             let file = serde_json::json!({ "llm_url": "http://gpu-box.invalid/v1", "llm_model": "gpt-oss:120b-cloud", "accepted_destinations": accepted });
             std::fs::write(dir.join("config.json"), file.to_string()).unwrap();
         };
-        write(&["host:gpu-box.invalid", "ollama-cloud:gpu-box.invalid"]);
+        let proxy = std::env::var("ALL_PROXY").unwrap().replace("http://", "proxy:");
+        let (computer, both) = (format!("host:gpu-box.invalid {proxy}"), format!("ollama-cloud:gpu-box.invalid {proxy}"));
+        write(&[&computer, &both]);
         let config = Config::load().0;
         assert!(Destination::of(Summaries::Local, &config).accepted(&config.accepted_destinations));
-        write(&["host:gpu-box.invalid"]);
+        write(&[&computer]);
         let error = Llm::from_config(&config).summarize("notes", &[], |_| {}).unwrap_err();
         assert!(error.starts_with("Stopped.") && error.contains("Ollama's servers"), "{error}");
     }
@@ -298,6 +348,12 @@ mod tests {
         (url, rx)
     }
 
+    fn without_proxies(child: &mut std::process::Command) {
+        for name in PROXY_VARS.iter().chain(&["NO_PROXY", "no_proxy"]) {
+            child.env_remove(name);
+        }
+    }
+
     /// Runs itself again as a child: the proxy is in the environment, which is of the whole process.
     #[test]
     fn a_request_to_this_computer_never_goes_through_the_proxy() {
@@ -315,9 +371,7 @@ mod tests {
             });
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["destination::tests::a_request_to_this_computer_never_goes_through_the_proxy", "--exact"]).env(CHILD, "1");
-            for name in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "http_proxy"] {
-                child.env_remove(name);
-            }
+            without_proxies(&mut child);
             let status = child.env("HTTP_PROXY", url).status().unwrap();
             let seen: Vec<String> = rx.try_iter().collect();
             assert!(seen.iter().all(|line| line.contains("gpu-box.invalid")), "the proxy got what was for this computer: {seen:?}");
@@ -340,6 +394,148 @@ mod tests {
         let zero = format!("http://0.0.0.0:{port}/v1");
         let summary = llm(&zero, &["ollama-cloud"]).summarize("notes", &[], |_| {});
         assert_eq!(summary, Ok("- done".into()), "{zero}");
+    }
+
+    /// As a child, which has the environment for itself.
+    #[test]
+    fn a_proxy_that_can_read_the_text_is_part_of_the_destination() {
+        const CHILD: &str = "HUSHNOTE_TEST_NAMED_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["destination::tests::a_proxy_that_can_read_the_text_is_part_of_the_destination", "--exact"]).env(CHILD, "1");
+            without_proxies(&mut child);
+            assert!(child.status().unwrap().success());
+            return;
+        }
+        let set = |vars: &[(&str, &str)]| {
+            // SAFETY: this process runs this test only, and nothing else in it uses the environment.
+            unsafe {
+                PROXY_VARS.iter().chain(&["NO_PROXY", "no_proxy"]).for_each(|name| std::env::remove_var(name));
+                vars.iter().for_each(|(name, value)| std::env::set_var(name, value));
+            }
+        };
+        let http = "http://GPU-box.lan:11434/v1";
+        let cloud = |url: &str| Destination::new(Summaries::Local, url, "gpt-oss:120b-cloud", "");
+
+        set(&[]);
+        let (alone, cloud_alone) = (local(http), cloud(http));
+        assert_eq!((alone.name(), alone.proxy()), ("gpu-box.lan", None));
+
+        // Which proxy it is, and that the request uses the same one.
+        for (vars, want) in [
+            (&[("HTTP_PROXY", "http://Proxy.lan:3128")][..], Some("proxy.lan:3128")),
+            (&[("http_proxy", "proxy.lan:3128")], Some("proxy.lan:3128")),
+            (&[("ALL_PROXY", "http://proxy.lan")], Some("proxy.lan:80")),
+            (&[("HTTPS_PROXY", "https://proxy.lan")], Some("proxy.lan:443")),
+            (&[("HTTP_PROXY", "http://b.lan:1"), ("HTTPS_PROXY", "http://a.lan:1")], Some("a.lan:1")),
+            (&[("HTTP_PROXY", "http://b.lan:1"), ("ALL_PROXY", "")], Some("b.lan:1")),
+            // On this computer too: it passes the text on.
+            (&[("HTTP_PROXY", "http://127.0.0.1:8080")], Some("127.0.0.1:8080")),
+            (&[("HTTP_PROXY", "http://[::1]:8080")], Some("[::1]:8080")),
+            (&[("HTTP_PROXY", "http://ana:s3cret@proxy.lan:3128")], Some("proxy.lan:3128")), // not-a-secret
+            (&[("HTTP_PROXY", "http://ana:s3%2Fcret@proxy.lan:3128")], Some("proxy.lan:3128")), // not-a-secret
+            (&[("HTTP_PROXY", "ana:s3cret@proxy.lan:3128")], Some("proxy.lan:3128")),
+            // These end before the host.
+            (&[("HTTP_PROXY", "http://ana:s3/cret@proxy.lan:3128")], None),
+            (&[("HTTP_PROXY", "http://ana:s3#cret@proxy.lan:3128")], None), // not-a-secret
+            (&[("HTTP_PROXY", "http://ana:s3@cr/et@proxy.lan:3128")], None),
+            (&[("HTTP_PROXY", "http://s3?cret@proxy.lan:3128")], None),
+            // ureq is built without SOCKS and goes straight to the computer.
+            (&[("ALL_PROXY", "socks5://proxy.lan:1080"), ("HTTP_PROXY", "http://b.lan:1")], None),
+            (&[("HTTP_PROXY", "http://proxy.lan:3128"), ("NO_PROXY", "other.lan,gpu-box.lan")], None),
+            (&[("HTTP_PROXY", "http://proxy.lan:3128"), ("no_proxy", ".lan")], None),
+            (&[("HTTP_PROXY", "http://proxy.lan:3128"), ("NO_PROXY", "*")], None),
+            (&[("HTTP_PROXY", "http://proxy.lan:3128"), ("NO_PROXY", "other.lan")], Some("proxy.lan:3128")),
+        ] {
+            set(vars);
+            let used = proxy(http).map(|proxy| format!("{}:{}", proxy.host().to_lowercase(), proxy.port()));
+            for (to, before) in [(local(http), &alone), (cloud(http), &cloud_alone)] {
+                assert_eq!((to.proxy(), used.as_deref()), (want, want), "{vars:?}");
+                assert_eq!(to == *before, want.is_none(), "{vars:?}");
+                assert!(to.is_other_computer() && to.computer() == "gpu-box.lan", "{vars:?}");
+                let shown = format!("{to:?} {} {}", to.label(), to.sentence());
+                assert!(!["ana", "s3", "cret"].iter().any(|secret| shown.contains(secret)), "{shown}");
+            }
+            assert!(local("http://localhost/v1").is_here() && proxy("http://localhost/v1").is_none(), "{vars:?}");
+        }
+
+        // Each one is accepted on its own, and what is saved has no password.
+        set(&[("HTTP_PROXY", "http://ana:s3cret@proxy.lan:3128")]); // not-a-secret
+        let (through, cloud_through) = (local(http), cloud(http));
+        assert_eq!(through.sentence(), "Your transcript and notes are sent to gpu-box.lan through the proxy proxy.lan:3128.");
+        assert_eq!(cloud_through.label(), "Sent to gpu-box.lan (which passes text to Ollama's servers) through the proxy proxy.lan:3128");
+        // The proxy sees where an https request goes, not the text.
+        let https = "https://gpu-box.lan/v1";
+        assert!(proxy(https).is_some());
+        assert_eq!((local(https), cloud(https)), (alone.clone(), cloud_alone.clone()));
+        let error = llm("http://gpu-box.lan/v1", &["host:gpu-box.lan", "ollama-cloud:gpu-box.lan"]).summarize("notes", &[], |_| {}).unwrap_err();
+        assert!(error.starts_with("Nothing was sent") && error.contains("the proxy proxy.lan:3128") && !error.contains("s3cret"), "{error}");
+        set(&[("HTTP_PROXY", "http://proxy.lan:8080")]);
+        let another = local(http);
+        let all = [alone, cloud_alone, through, cloud_through, another];
+        for (i, to) in all.iter().enumerate() {
+            let mut list = Vec::new();
+            to.accept(&mut list);
+            assert!(!list.concat().contains("s3cret"), "{list:?}");
+            for (j, other) in all.iter().enumerate() {
+                assert_eq!(other.accepted(&list), i == j, "{list:?} accepted, {other:?}");
+            }
+        }
+    }
+
+    /// A proxy that opens the tunnel and then answers as the Ollama behind it. Each connection is
+    /// everything that it could read.
+    fn fake_proxy() -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut from = BufReader::new(socket.try_clone().unwrap());
+                let mut read = String::new();
+                while from.read_line(&mut read).unwrap() > 2 {}
+                write!(socket, "HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let head = read.len();
+                while from.read_line(&mut read).unwrap() > 2 {}
+                let length = read[head..].lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                let mut body = vec![0; length.unwrap_or(0)];
+                from.read_exact(&mut body).unwrap();
+                read += &String::from_utf8(body).unwrap();
+                let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"- done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let _ = tx.send(read);
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{answer}");
+            }
+        });
+        (address, rx)
+    }
+
+    #[test]
+    fn the_proxy_gets_the_text_only_after_it_is_accepted() {
+        const CHILD: &str = "HUSHNOTE_TEST_PROXY_ACCEPTED";
+        const URL: &str = "http://gpu-box.invalid/v1";
+        if let Ok(accepted) = std::env::var(CHILD) {
+            let answer = llm(URL, &[&accepted]).summarize("the zanahoria budget", &[], |_| {});
+            match answer {
+                Ok(text) => assert!(accepted.contains("proxy:") && text == "- done", "{accepted}: {text}"),
+                Err(e) => assert!(!accepted.contains("proxy:") && e.starts_with("Nothing was sent") && !e.contains("s3cret"), "{accepted}: {e}"),
+            }
+            return;
+        }
+        let (address, seen) = fake_proxy();
+        let run = |accepted: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["destination::tests::the_proxy_gets_the_text_only_after_it_is_accepted", "--exact"]);
+            without_proxies(&mut child);
+            let status = child.env(CHILD, accepted).env("HTTP_PROXY", format!("http://ana:s3cret@{address}")).status().unwrap(); // not-a-secret
+            (status.success(), seen.try_iter().collect::<Vec<_>>())
+        };
+        let (ok, read) = run("ollama-cloud:gpu-box.invalid");
+        assert_eq!(read, [""; 0], "the proxy was reached with the permission for the computer alone");
+        assert!(ok);
+        let (ok, read) = run(&format!("ollama-cloud:gpu-box.invalid proxy:{address}"));
+        assert!(ok);
+        assert!(read.len() == 1 && read[0].starts_with("CONNECT gpu-box.invalid:80") && read[0].contains("the zanahoria budget"), "{read:?}");
     }
 
     #[test]

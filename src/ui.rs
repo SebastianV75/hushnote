@@ -4297,6 +4297,7 @@ fn question_text(to: &Destination) -> El {
             "To write summaries, review questions and answers, Hushnote sends the transcript, your notes, the summaries and what you ask to {}. The audio stays on this computer.",
             to.name()
         )))
+        .children(to.proxy().map(|_| line("The proxy can read all of it, because the address of that computer starts with http and not https.".into())))
         .child(line("If you allow it, Hushnote won't ask again. It also sends them by itself when a recording ends, to write the summary.".into()))
 }
 
@@ -5042,7 +5043,8 @@ fn scene_kept_no_folder(s: &mut Ui) {
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
 }
 
-/// Each screen by name, for pictures and tests.
+/// Each screen by name, for pictures and tests. The `-proxy` ones are the `-host` ones with a proxy,
+/// which `scripts/verify.sh scenes` puts in the environment.
 const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("demo", scene_demo),
     ("summary", scene_demo),
@@ -5071,6 +5073,7 @@ const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("kept-no-folder", scene_kept_no_folder),
     ("summaries-menu", scene_summaries_menu),
     ("summaries-menu-host", scene_summaries_menu_host),
+    ("summaries-menu-proxy", scene_summaries_menu_host),
     ("summary-writing", scene_summary_writing),
     ("summary-canceling", scene_summary_canceling),
     ("summary-failed", scene_summary_failed),
@@ -5080,8 +5083,10 @@ const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("send-question", scene_send_question),
     ("send-question-provider", scene_send_question_provider),
     ("send-question-host", scene_send_question_host),
+    ("send-question-proxy", scene_send_question_host),
     ("summary-waiting", scene_summary_waiting),
     ("summary-waiting-host", scene_summary_waiting_host),
+    ("summary-waiting-proxy", scene_summary_waiting_host),
     ("summary-waiting-unsaved", scene_summary_waiting_unsaved),
     ("summary-waiting-writing", scene_summary_waiting_writing),
     ("send-question-waiting", scene_send_question_waiting),
@@ -5090,6 +5095,7 @@ const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("no-summary-host", scene_no_summary_host),
     ("home-cloud", scene_home_cloud),
     ("home-host", scene_home_host),
+    ("home-proxy", scene_home_host),
     ("update", scene_update),
     ("updating", scene_updating),
     ("updated", scene_updated),
