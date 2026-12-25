@@ -712,9 +712,13 @@ app_has_ended() {
   ! kill -0 "$WINDOW_APP_PID" 2>/dev/null
 }
 
-# A function and not `bash -c`, whose own command line would match the pattern.
+# Functions and not `bash -c`, whose own command line would match the pattern.
+capture_is_running() {
+  pgrep -f -- "$EVIDENCE/window/bin/pw-record" >/dev/null
+}
+
 capture_has_ended() {
-  ! pgrep -f -- "$EVIDENCE/window/bin/pw-record" >/dev/null
+  ! capture_is_running
 }
 
 notes_grew() {
@@ -919,7 +923,7 @@ dump_tree() {
 
 # Click New session when a speech model is in the throwaway home; otherwise say so.
 check_click_recording() {
-  local model notes_before notes_after
+  local model
   model="$PERSON/.local/share/hushnote/models"
   if ! compgen -G "$model/*.gguf" >/dev/null; then
     printf 'warning: no speech model; click-driven recording can not be checked here\n'
@@ -933,14 +937,17 @@ check_click_recording() {
   dump_tree home
   WINDOW_NOTES_BEFORE=$(find "$PERSON/notes" -name '*.md' | wc -l)
   window_click_key "$EVIDENCE/window/home.tree.json" nav-new
-  wait_until 15 notes_grew || die "clicking New session did not start a recording"
-  notes_after=$(find "$PERSON/notes" -name '*.md' | wc -l)
-  [[ "$notes_after" -gt "$WINDOW_NOTES_BEFORE" ]] || die "clicking New session wrote no session file"
+  # The file comes later: with nothing said, it is written on the next save or on Stop.
+  wait_until 15 capture_is_running || die "clicking New session did not start a recording"
   printf 'ok: a click on New session started a recording\n'
   dump_tree recording --scene recording
+  # A model that can't be loaded ends the capture too, and Stop would get the credit.
+  capture_is_running || die "the recording ended before Stop, see $EVIDENCE/window/hushnote.log"
   window_click_key "$EVIDENCE/window/recording.tree.json" stop
   wait_until 20 capture_has_ended || die "clicking Stop left the capture running"
   printf 'ok: a click on Stop ended the capture\n'
+  wait_until 15 notes_grew || die "the recording left no session file"
+  printf 'ok: the recording left a session file\n'
 }
 
 check_close() {
