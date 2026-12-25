@@ -6528,10 +6528,10 @@ mod tests {
         let (mut ui, dir) = ui_with_session("waiting-unsaved");
         (ui.config.summaries, ui.config.llm_url) = (Summaries::Local, DEMO_HOST.into());
         ui.meetings[0].summary.clear();
-        let blocker = dir.join("blocked");
-        std::fs::write(&blocker, "a file where a folder should be").unwrap();
-        let file = blocker.join("a.md");
-        ui.meetings[0].file = file.clone();
+        let file = ui.meetings[0].file.clone();
+        let folder = file.parent().unwrap().to_path_buf();
+        let writable = |mode| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        writable(0o555);
         ui.rec = Rec::Finishing { offset_ms: 0, end_ms: 1000, file: file.clone() };
         let line = Line { speaker: Speaker::Me, t_ms: 500, text: "the last words".into() };
         ui.events.0.send(Event::Line(line)).unwrap();
@@ -6546,7 +6546,7 @@ mod tests {
         change(&mut rt, |s| s.status = None);
         assert_eq!(waiting_says(&rt), "The summary is waiting for your answer.");
         // The next try works, without anybody touching the window.
-        std::fs::remove_file(&blocker).unwrap();
+        writable(0o755);
         // A resting window is only drawn again if `poll` says that something changed.
         rt.update(|s, tx| assert!(poll(s, s.now + AUTOSAVE_S + 1.0, tx), "the saved session is not drawn"));
         later(&mut rt);
