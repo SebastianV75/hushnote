@@ -6,8 +6,9 @@
 //! assistant's answer: Key points, Decisions, Action items (checkboxes, due day on the right)
 //! and Open questions, with the headings in the meeting's language.
 //!
-//! While recording, a capsule overlay at the top centre of the screen shows a red dot, the time
-//! and the last phrase (on Wayland it is a layer-shell surface and takes no clicks).
+//! While recording with another window in front, a capsule overlay at the top centre of the screen
+//! shows a red dot, the time and the last phrase (on Wayland it is a layer-shell surface and takes
+//! no clicks).
 
 use crate::audio::{Signal, Speaker};
 use crate::config::{Config, Summaries};
@@ -1044,9 +1045,7 @@ impl Ui {
                 self.awake.set(true);
                 self.view = View::Transcript;
                 self.clear_status();
-                if let Some(c) = &self.capsule {
-                    c.show();
-                }
+                self.place_capsule(FOCUSED.load(Ordering::Relaxed));
             }
             Err(e) => self.warn(e),
         }
@@ -1730,6 +1729,22 @@ impl Ui {
         if self.capsule_shown != now {
             self.capsule_shown = now.clone();
             c.update(move |cap, _| *cap = now);
+        }
+    }
+
+    /// The capsule is for when the person is looking at something else: over the focused window it
+    /// would only cover the title.
+    fn wants_capsule(&self, focused: bool) -> bool {
+        !focused && matches!(self.rec, Rec::Live { .. })
+    }
+
+    fn place_capsule(&mut self, focused: bool) {
+        self.update_capsule(); // what it said when it was last seen is old
+        let Some(c) = &self.capsule else { return };
+        if self.wants_capsule(focused) {
+            c.show();
+        } else {
+            c.hide();
         }
     }
 
@@ -4346,6 +4361,11 @@ fn scene_empty(s: &mut Ui) {
 /// Whether the window has the keyboard.
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 
+fn on_focus(s: &mut Ui, focused: bool, _: &mut Tx) {
+    FOCUSED.store(focused, Ordering::Relaxed);
+    s.place_capsule(focused);
+}
+
 /// Shows the window on the workspace the person is on. Compositors that accept the launcher's
 /// `token` focus it where it is; the others only mark it urgent, so then it is closed and opened
 /// again, which always lands in front.
@@ -4438,7 +4458,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         ],
         ..AppSpec::new("Hushnote", (1280.0, 840.0), || Ui::new(None), view)
     };
-    let mut app = App::new(spec).on_focus(|_, on, _| FOCUSED.store(on, Ordering::Relaxed)).on_close(on_close).on_quit(on_quit).keep_running();
+    let mut app = App::new(spec).on_focus(on_focus).on_close(on_close).on_quit(on_quit).keep_running();
     let capsule = app.overlay(capsule_spec(), capsule_demo());
     let handle = app.handle();
     if let Some(listener) = first {
@@ -4528,6 +4548,18 @@ mod tests {
         scene(&mut rt.state);
         rt.frame(0.0);
         rt.elements().into_iter().filter_map(|e| Some((e.key?, e.target))).collect()
+    }
+
+    #[test]
+    fn the_capsule_shows_only_while_recording_out_of_focus() {
+        let mut ui = Ui::new(None);
+        scene_transcript(&mut ui);
+        assert!(!ui.wants_capsule(false), "nothing is being recorded");
+        scene_recording(&mut ui);
+        assert!(ui.wants_capsule(false), "the person is in another window");
+        assert!(!ui.wants_capsule(true), "it would cover the title of the focused window");
+        ui.stop_recording();
+        assert!(!ui.wants_capsule(false), "the recording ended");
     }
 
     #[test]
