@@ -2905,20 +2905,12 @@ fn summary_view(s: &Ui, i: usize, m: &Meeting) -> El {
     let running = s.summarizing.as_deref() == Some(m.file.as_path());
     let mut c = col().w_full().gap(12.0).pt(6.0).pb(28.0);
     if m.summary.trim().is_empty() && !running {
-        let how = match s.config.summaries {
-            Summaries::Local if s.destination().is_here() => format!(
-                "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this computer.",
-                s.config.llm_model, s.config.llm_url
-            ),
-            Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
-            p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
-        };
         if s.asks_in_summary() {
             return column("summary", c.child(waiting_question(s, m)), false);
         }
         c = c
             .child(text("No summary yet").font(sans(17.0, 600.0)).color(P::text()))
-            .child(text(how).font(sans(15.0, 400.0)).color(P::secondary()).wrap())
+            .child(text(summary_intro(s)).font(sans(15.0, 400.0)).color(P::secondary()).wrap())
             .children(failure(s, m, View::Summary));
         if s.summaries_need_setup() {
             c = c.child(llm_row(s));
@@ -3239,12 +3231,7 @@ fn home_view(s: &Ui) -> El {
         .center_y()
         .child(action_button("home-new", "New session", dot(P::rec()).size(9.0, 9.0).radius(4.5), |s: &mut Ui| s.new_meeting()))
         .child(chip_button("home-mode", format!("Mode · {}", s.new_mode.label()), true, |s: &mut Ui| s.new_mode = s.new_mode.next()));
-    let intro = if s.destination().is_here() {
-        "Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.".to_string()
-    } else {
-        format!("Meeting notes saved as Markdown, transcribed live on this computer with Parakeet. {}", sending(s))
-    };
-    let intro = text(intro)
+    let intro = text(home_intro(s))
         .font(sans(15.0, 400.0))
         .color(P::secondary())
         .wrap()
@@ -3801,12 +3788,48 @@ fn summaries_note(s: &Ui) -> String {
     }
 }
 
+/// Whether Ollama hasn't said yet where the local model runs. It can run one on its own servers
+/// under any name, so until then nothing here may say that the text stays.
+fn place_unknown(s: &Ui, provider: Summaries, to: &Destination) -> bool {
+    provider == Summaries::Local && to.is_here() && !matches!(s.llm_state, Some(ollama::State::Ready | ollama::State::Missing))
+}
+
+/// Whether what the settings send is known to stay on this computer.
+fn stays_here(s: &Ui) -> bool {
+    let to = s.destination();
+    to.is_here() && !place_unknown(s, s.config.summaries, &to)
+}
+
+/// For the menu: where the text goes with `provider`.
+fn place_label(s: &Ui, provider: Summaries, to: &Destination) -> String {
+    if place_unknown(s, provider, to) { "Asks Ollama first where the model runs".into() } else { to.label() }
+}
+
+/// What Home says about the app, and about where the notes go.
+fn home_intro(s: &Ui) -> String {
+    if stays_here(s) {
+        "Meeting notes that never leave your machine. Transcribed live with Parakeet, summarized by a local LLM, saved as Markdown.".into()
+    } else {
+        format!("Meeting notes saved as Markdown, transcribed live on this computer with Parakeet. {}", sending(s))
+    }
+}
+
+/// What the Summary view says before there is a summary.
+fn summary_intro(s: &Ui) -> String {
+    match s.config.summaries {
+        Summaries::Local if stays_here(s) => format!(
+            "Hushnote writes it with a local LLM ({} at {}) when the session ends. Nothing leaves this computer.",
+            s.config.llm_model, s.config.llm_url
+        ),
+        Summaries::Local => format!("Hushnote writes it with {} when the session ends. {}", s.config.llm_model, sending(s)),
+        p => format!("Hushnote writes it with {} when the session ends. {} {}", p.label(), summaries_note(s), sending(s)),
+    }
+}
+
 /// What the settings send, in a sentence.
 fn sending(s: &Ui) -> String {
     let to = s.destination();
-    let asked = matches!(s.llm_state, Some(ollama::State::Ready | ollama::State::Missing));
-    if s.config.summaries == Summaries::Local && to.is_here() && !asked {
-        // Ollama can run a model on its own servers under any name.
+    if place_unknown(s, s.config.summaries, &to) {
         "Before it sends anything, Hushnote asks Ollama whether the model runs on this computer.".into()
     } else if s.accepted() {
         to.sentence()
@@ -3872,7 +3895,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
     for p in Summaries::ALL {
         let to = Destination::of_cloud(p, &s.config, p == Summaries::Local && s.llm_runs_elsewhere);
         let (name, current, on) = (summaries_name(p, &to), p == s.config.summaries, usable(p));
-        let detail = if on { to.label() } else { "Not installed".into() };
+        let detail = if on { place_label(s, p, &to) } else { "Not installed".into() };
         let mark = el().size(16.0, 16.0).children(current.then(|| icon(&CHECK, 16.0).color(P::accent())));
         let mut item = row()
             .key(format!("summaries-{}", p.label().to_lowercase()))
@@ -5514,8 +5537,20 @@ mod tests {
     #[test]
     fn the_texts_say_where_the_notes_go() {
         let (mut ui, dir) = ui_with_session("texts");
-        assert!(sending(&ui).contains("asks Ollama whether"), "not known yet");
+        let menu = |ui: &Ui| place_label(ui, Summaries::Local, &ui.destination());
+        // An allowed copy of a cloud model looks local until Ollama is there to say otherwise.
+        ui.config.accepted_destinations = vec!["ollama-cloud".into()];
+        for state in [None, Some(ollama::State::NotRunning)] {
+            ui.llm_state = state;
+            for said in [sending(&ui), home_intro(&ui), summary_intro(&ui)] {
+                assert!(said.contains("asks Ollama whether") && !said.contains("leave"), "not known yet: {said}");
+            }
+            assert_eq!(menu(&ui), "Asks Ollama first where the model runs");
+        }
+        ui.config.accepted_destinations.clear();
         ui.llm_state = Some(ollama::State::Ready);
+        assert!(home_intro(&ui).contains("never leave your machine") && summary_intro(&ui).contains("Nothing leaves this computer."));
+        assert_eq!(menu(&ui), "On this computer");
         assert_eq!((summaries_label(&ui).as_str(), sending(&ui).as_str()), ("Summary · Local", "Nothing leaves this computer."));
         ui.config.llm_url = "http://gpu-box.lan:11434/v1".into();
         assert_eq!(summaries_label(&ui), "Summary · Another computer");

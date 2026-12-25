@@ -146,7 +146,8 @@ Hushnote is writing something at that moment, it stops and sends nothing more).
 **The summary starts by itself when you stop recording**, with what the **Summary ·** button under
 your notes shows. Press it to see where the text goes with each option, and to change it. If you
 haven't allowed that place yet, the summary waits for your answer. If a conversation must stay in
-the room, check that it says **Summary · Local** before you press Stop.
+the room, press that button before you press Stop, and check that **Local** is marked and says
+"On this computer". If it says "Asks Ollama first where the model runs", Hushnote doesn't know yet.
 
 **Cancel**, next to "Writing the summary…", stops it and leaves the session as it was. It works the
 same for Review and Ask. What was already sent can't be taken back. If a service doesn't answer,
