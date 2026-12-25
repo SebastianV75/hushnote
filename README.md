@@ -67,9 +67,9 @@ captured separately, so the transcript says who spoke.
 **Your notes plus the transcript.** Write what matters to you while the meeting runs.
 Hushnote combines it with everything that was said and writes the summary around it.
 
-**English and Spanish.** It starts in Spanish, and **New session** starts recording right away.
-To change the language, press **Stop** and click it under your notes; each language downloads its
-own model once.
+**English and Spanish.** It starts in your system's language if it is one of these two, and in Spanish if
+not. To change it, click it in Home › **Set up** before the first download, or later under your notes
+with the recording stopped. Each language downloads its own model once.
 
 **Plain Markdown files.** Every meeting is one `.md` file in your Documents folder.
 Open it in any editor, sync it with the tools you already use, keep it forever.

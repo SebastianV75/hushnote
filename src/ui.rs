@@ -3588,10 +3588,17 @@ fn ready() -> El {
 
 fn speech_row(s: &Ui) -> El {
     let a = s.speech_artifact();
+    let with_language = |action: El| {
+        let next = |s: &mut Ui| s.cycle_language();
+        let language = with_keys(chip_button("setup-language", language_label(&s.config.language), true, next), next)
+            .help("The language of your sessions. Each one downloads its own model once.");
+        row().gap(6.0).center_y().child(action).child(language)
+    };
     let right = match &s.download {
+        // The language can't change now, and there is no room for it: Cancel brings it back.
         Some(d) if d.what == Fetch::Speech => download_progress(d, 140.0),
-        _ if s.speech_ready() => ready(),
-        _ => action_button("setup-speech", &format!("Download · {}", models::megabytes(a.bytes)), el(), |s: &mut Ui| s.download_speech()),
+        _ if s.speech_ready() => with_language(ready()),
+        _ => with_language(action_button("setup-speech", &format!("Download · {}", models::megabytes(a.bytes)), el(), |s: &mut Ui| s.download_speech())),
     };
     setup_row("setup-speech-row", format!("Transcription · {}", a.name), format!("{}. Runs on this machine.", a.note), right)
 }
@@ -4200,6 +4207,14 @@ fn scene_setup(s: &mut Ui) {
     s.download = Some(Download { what: Fetch::Speech, have: 312_000_000, total: models::PARAKEET_V3.bytes, cancel: Arc::new(AtomicBool::new(false)) });
 }
 
+/// First run with the system in English, before downloading anything.
+fn scene_setup_language(s: &mut Ui) {
+    scene_setup(s);
+    s.download = None;
+    s.cycle_language();
+    s.status = None;
+}
+
 /// A newer release is known: the notice in the sidebar and the Updates row on Home.
 fn scene_update(s: &mut Ui) {
     scene_home(s);
@@ -4400,6 +4415,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ("empty", scene_empty),
             ("search", scene_search),
             ("setup", scene_setup),
+            ("setup-language", scene_setup_language),
             ("damaged-config", scene_damaged_config),
             ("summaries-menu", scene_summaries_menu),
             ("summaries-menu-host", scene_summaries_menu_host),
@@ -5408,6 +5424,19 @@ mod tests {
         assert!(ui.meetings[0].summary.contains("- [x] Dani fixes the sign-up bug · Thu"));
         ui.toggle_task(0, line);
         assert!(ui.meetings[0].summary.contains("- [ ] Dani fixes the sign-up bug · Thu"));
+    }
+
+    #[test]
+    fn the_language_waits_for_the_speech_download_and_takes_its_model_along() {
+        let mut ui = Ui::new(None);
+        scene_setup(&mut ui);
+        let chosen = |ui: &Ui| (ui.config.language.clone(), ui.config.speech_model.clone());
+        ui.cycle_language();
+        assert_eq!(chosen(&ui), ("es".into(), models::PARAKEET_V3.path()), "the download goes on");
+        ui.download = None; // what Cancel ends in
+        ui.cycle_language();
+        assert_eq!(chosen(&ui), ("en".into(), models::PARAKEET_EN.path()));
+        assert_eq!(ui.speech_artifact().name, "Parakeet English");
     }
 
     #[test]
