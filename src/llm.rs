@@ -801,8 +801,10 @@ impl Llm {
     }
 
     fn unreachable(&self, e: ureq::Error) -> String {
+        let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
+        let through = to.proxy().map(|proxy| format!(" through the proxy {proxy}")).unwrap_or_default();
         format!(
-            "Could not reach the local LLM at {} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
+            "Could not reach the local LLM at {}{through} ({e}). Is Ollama running? Start it with `sudo systemctl enable --now ollama`, then download {} from Home.",
             self.url, self.model
         )
     }
