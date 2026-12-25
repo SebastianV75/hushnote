@@ -15,6 +15,7 @@ mod instance;
 mod llm;
 mod models;
 mod ollama;
+mod run;
 mod search;
 mod segmenter;
 mod session;

@@ -9,19 +9,32 @@
 
 use crate::config::{Config, Summaries};
 use crate::destination::{self, Destination};
+use crate::run::{self, Job, Limits, Sign, Stop};
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
 use std::cell::RefCell;
 use std::ffi::{CString, OsString};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long the local server may stay silent. A model that has to load and read a long prompt
 /// on a CPU takes minutes to say its first word, so this only catches one that hung.
 const LOCAL_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+/// For a service. It may think for minutes before its first word, and some commands say nothing
+/// meanwhile.
+const LIMITS: Limits = Limits { silence: Duration::from_secs(10 * 60), retrying: Duration::from_secs(2 * 60), total: Duration::from_secs(30 * 60) };
+
+/// A title is a line that the session can do without.
+const TITLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+
+/// Only to ask a command for its version.
+const VERSION_LIMIT: Duration = Duration::from_secs(30);
+
+const CANCELED: &str = "Canceled.";
 
 const EMPTY: &str = "The local LLM returned an empty answer. Try again.";
 
@@ -166,6 +179,7 @@ fn format(s: &Sections) -> String {
     )
 }
 
+#[derive(Clone)]
 pub struct Llm {
     pub provider: Summaries,
     /// The local server and model.
@@ -180,6 +194,9 @@ pub struct Llm {
     /// The settings it started with, for the accepted destinations: the person can take one out of
     /// the file while this works, so they are looked up again before each request.
     pub config: RefCell<Config>,
+    /// Cancels what it is writing.
+    pub job: Job,
+    limits: Limits,
 }
 
 impl Llm {
@@ -192,6 +209,8 @@ impl Llm {
             language: c.language.clone(),
             mode: Mode::Meeting,
             config: RefCell::new(c.clone()),
+            job: Job::default(),
+            limits: LIMITS,
         }
     }
 
@@ -466,6 +485,47 @@ fn opencode_text(stdout: &str) -> Result<String, &'static str> {
     }
 }
 
+/// The answer in `claude -p --output-format stream-json`, or why there isn't one: its last event
+/// has either.
+fn claude_text(stdout: &str) -> Result<String, String> {
+    let events = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    let Some(end) = events.filter(|j| j["type"] == "result").last() else { return Ok(String::new()) };
+    let text = end["result"].as_str().or(end["errors"][0].as_str()).unwrap_or_default();
+    if end["is_error"] != true {
+        return Ok(text.to_string());
+    }
+    Err(if text.is_empty() { "it reported an error.".into() } else { brief(text.to_string()) })
+}
+
+/// What a line of a service's command says about how it is doing.
+fn sign(provider: Summaries, line: &str) -> Sign {
+    let json = || serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    let wait = match provider {
+        Summaries::Claude if line.contains("api_retry") => {
+            let event = json();
+            (event["subtype"] == "api_retry").then(|| event["retry_delay_ms"].as_u64().unwrap_or(0))
+        }
+        Summaries::OpenCode if line.contains("retry") => {
+            let event = json();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            (event["type"] == "retry").then(|| event["nextRetryAt"].as_u64().unwrap_or(0).saturating_sub(now))
+        }
+        // It only says so to people, without a time.
+        Summaries::Codex => line.contains("Reconnecting...").then_some(0),
+        _ => None,
+    };
+    match wait {
+        None => Sign::Progress,
+        Some(ms) if ms > LIMITS.retrying.as_millis() as u64 => Sign::RetryLater,
+        Some(_) => Sign::Retry,
+    }
+}
+
+/// "10 minutes", for the errors.
+fn minutes(time: Duration) -> String {
+    format!("{} minutes", time.as_secs() / 60)
+}
+
 /// Strips the `<think>…</think>` blocks some models (Qwen3, DeepSeek-R1) write.
 #[derive(Default)]
 struct ThinkFilter {
@@ -614,6 +674,9 @@ impl Llm {
 
     /// Everything that is sent goes through here, so this is where it is checked.
     fn answer(&self, system: &str, user: &str, mut on_delta: impl FnMut(&str)) -> Result<Answer, String> {
+        if self.job.canceled() {
+            return Err(CANCELED.into());
+        }
         let to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
         let (before, now) = {
             let mut config = self.config.borrow_mut();
@@ -656,7 +719,8 @@ impl Llm {
         let stdin = match self.provider {
             Summaries::Claude => {
                 cmd.args(["-p", "--system-prompt", system, "--tools", "", "--no-session-persistence", "--setting-sources", ""]);
-                cmd.args(["--output-format", "text"]);
+                // As text it says nothing until the end, which looks the same as hanging.
+                cmd.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
                 if !model.is_empty() {
                     cmd.args(["--model", model]);
                 }
@@ -675,8 +739,12 @@ impl Llm {
             }
             Summaries::OpenCode => {
                 // From the same folder as the summary: mise can choose another version in each.
-                let version = Command::new(exe).arg("--version").current_dir(dir).stdin(Stdio::null()).output();
-                let version = version.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                let limits = Limits { total: VERSION_LIMIT, ..LIMITS };
+                let version = match run::run(Command::new(exe).arg("--version").current_dir(dir), Vec::new(), limits, &self.job, |_| Sign::Progress) {
+                    Ok(out) => out.stdout,
+                    Err(Stop::Canceled) => return Err(CANCELED.into()),
+                    Err(_) => String::new(),
+                };
                 let config_dir = dir.join("config");
                 std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
                 opencode_command(&mut cmd, &version, model, &config_dir)?;
@@ -684,17 +752,17 @@ impl Llm {
             }
             Summaries::Local => unreachable!(),
         };
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Couldn't start {binary}: {e}"))?;
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(stdin.as_bytes());
-        }
-        let out = child.wait_with_output().map_err(|e| format!("{binary}: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let out = run::run(&mut cmd, stdin.into_bytes(), self.limits, &self.job, |line| sign(self.provider, line)).map_err(|stop| {
+            let why = match stop {
+                Stop::Canceled => return CANCELED.to_string(),
+                Stop::Failed(e) => return format!("Couldn't start {binary}: {e}"),
+                Stop::Silent => format!("it said nothing for {}.", minutes(self.limits.silence)),
+                Stop::Retrying => "its service isn't answering.".into(),
+                Stop::TooLong => format!("it didn't finish in {}.", minutes(self.limits.total)),
+            };
+            format!("{name} couldn't write the summary: {why} Try again later.")
+        })?;
+        let stdout = out.stdout;
         let mut cut = None;
         let answer = match self.provider {
             Summaries::Codex => std::fs::read_to_string(&answer_file).unwrap_or_default(),
@@ -702,7 +770,7 @@ impl Llm {
                 cut = Some(why);
                 String::new()
             }),
-            _ => stdout.clone(),
+            _ => claude_text(&stdout).map_err(|told| format!("{name} couldn't write the summary: {told}"))?,
         };
         let answer = answer.trim().to_string();
         // OpenCode 1.3.4 can fail and still say all went well. A retry that worked prints no error.
@@ -710,14 +778,13 @@ impl Llm {
             return Err(format!("{name} couldn't write the summary: {told}"));
         }
         if !out.status.success() || answer.is_empty() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            // Without events OpenCode never got to answer, and the last line says why.
-            let events = self.provider == Summaries::OpenCode && stdout.starts_with('{');
+            // Without events it never got to answer, and the last line says why.
+            let events = self.provider != Summaries::Codex && stdout.starts_with('{');
             if let Some(why) = cut.filter(|_| events) {
                 return Err(format!("{name} couldn't write the summary: {why}"));
             }
             let stdout = if events { "" } else { &stdout };
-            let last = err.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
+            let last = out.stderr.lines().chain(stdout.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("no answer").trim().to_string();
             return Err(format!("{name} couldn't write the summary: {last}"));
         }
         Ok(answer)
@@ -740,14 +807,25 @@ impl Llm {
         });
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(destination::proxy(&url))
+            .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global((self.limits.total < LIMITS.total).then_some(self.limits.total))
             .timeout_per_read(Some(LOCAL_SILENCE))
             .http_status_as_error(false)
             .build()
             .into();
-        let response = agent.post(&url).send_json(&body).map_err(|e| match e {
+        if !self.job.uses(&agent) {
+            return Err(CANCELED.into());
+        }
+        let answer = self.ask_local(&agent, &url, &body, on_delta);
+        // A connection cut by Cancel can look like any other error, or like a normal end.
+        if self.job.canceled() { Err(CANCELED.into()) } else { answer }
+    }
+
+    fn ask_local(&self, agent: &ureq::Agent, url: &str, body: &serde_json::Value, on_delta: impl FnMut(&str)) -> Result<Answer, String> {
+        let response = agent.post(url).send_json(body).map_err(|e| match e {
             ureq::Error::Timeout(ureq::Timeout::PerRead) => {
-                format!("The local LLM took the request but said nothing for {} minutes.", LOCAL_SILENCE.as_secs() / 60)
+                format!("The local LLM took the request but said nothing for {}.", minutes(LOCAL_SILENCE))
             }
             ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {
                 "The local LLM closed the connection without answering. Try again.".into()
@@ -834,7 +912,8 @@ impl Llm {
             "Write a 3 to 6 word title for this {what}, in {}, without quotes or a final period:\n\n{summary}",
             sections(&self.language, self.mode).language
         );
-        let t = self.chat(system(self.mode), &prompt, |_| {})?;
+        let short = Llm { limits: Limits { total: TITLE_LIMIT, ..self.limits }, ..self.clone() };
+        let t = short.chat(system(self.mode), &prompt, |_| {})?;
         Ok(t.lines().next().unwrap_or("").trim_matches(['"', '#', ' ', '*']).to_string())
     }
 
@@ -1164,7 +1243,7 @@ pub mod tests {
     }
 
     fn local(url: String) -> Llm {
-        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default() }
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default(), job: Job::default(), limits: LIMITS }
     }
 
     /// A server that gives each of `responses` to one request.
@@ -1189,7 +1268,7 @@ pub mod tests {
                 }
                 std::io::Read::read_exact(&mut request, &mut vec![0; length]).unwrap();
                 got(n + 1);
-                socket.write_all(response.as_bytes()).unwrap();
+                std::io::Write::write_all(&mut socket, response.as_bytes()).unwrap();
             }
         });
         url
@@ -1407,6 +1486,69 @@ pub mod tests {
     }
 
     #[test]
+    fn claude_answer_or_its_error() {
+        let start = "{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"stream_event\"}\n";
+        let end = |json: &str| claude_text(&format!("{start}{json}\n"));
+        assert_eq!(end(r###"{"type":"result","subtype":"success","is_error":false,"result":"## Decisions\n- Ship it"}"###).as_deref(), Ok("## Decisions\n- Ship it"));
+        // It calls a failure a "success" too.
+        assert_eq!(end(r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: Overloaded"}"#), Err("API Error: Overloaded".into()));
+        assert_eq!(end(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No room"]}"#), Err("No room".into()));
+        assert_eq!(claude_text(start).as_deref(), Ok(""));
+    }
+
+    #[test]
+    fn a_retry_is_told_from_progress() {
+        let soon = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 5_000;
+        let open = |at: u64| format!(r#"{{"type":"retry","attempt":2,"nextRetryAt":{at},"error":{{"message":"429"}}}}"#);
+        let claude = |ms: u64| format!(r#"{{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":{ms}}}"#);
+        assert!(matches!(sign(Summaries::OpenCode, &open(soon)), Sign::Retry));
+        assert!(matches!(sign(Summaries::OpenCode, &open(soon + 900_000)), Sign::RetryLater));
+        assert!(matches!(sign(Summaries::Claude, &claude(500)), Sign::Retry));
+        assert!(matches!(sign(Summaries::Claude, &claude(900_000)), Sign::RetryLater));
+        assert!(matches!(sign(Summaries::Codex, "ERROR: Reconnecting... 2/5"), Sign::Retry));
+        // The answer may talk about it.
+        let talk = r#"{"type":"text","part":{"text":"type retry api_retry"}}"#;
+        assert!([Summaries::OpenCode, Summaries::Claude].into_iter().all(|p| matches!(sign(p, talk), Sign::Progress)));
+    }
+
+    #[test]
+    fn a_service_that_does_not_answer_is_an_error() {
+        let quick = Duration::from_millis(300);
+        let ask = |script: &str, limits: Limits| {
+            let llm = Llm { provider: Summaries::Claude, limits, ..local(String::new()) };
+            let home = std::env::temp_dir().join(format!("hushnote-test-hang-{script}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let exe = home.join(script);
+            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/claude-stuck"), &exe).unwrap();
+            let answer = llm.run_exe(&exe, "SYSTEM", "text").unwrap_err();
+            let _ = std::fs::remove_dir_all(&home);
+            answer
+        };
+        assert_eq!(ask("silent", Limits { silence: quick, ..LIMITS }), "Claude couldn't write the summary: it said nothing for 0 minutes. Try again later.");
+        assert_eq!(ask("retrying", Limits { retrying: quick, ..LIMITS }), "Claude couldn't write the summary: its service isn't answering. Try again later.");
+        assert_eq!(ask("endless", Limits { total: quick, ..LIMITS }), "Claude couldn't write the summary: it didn't finish in 0 minutes. Try again later.");
+    }
+
+    #[test]
+    fn cancel_ends_a_local_answer_without_an_error_of_its_own() {
+        // Silent from the start, and halfway through an answer.
+        for sent in ["", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let llm = local(format!("http://{}/v1", listener.local_addr().unwrap()));
+            let job = llm.job.clone();
+            let writing = std::thread::spawn(move || llm.summarize("notes", &[], |_| {}));
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut buf = [0; 1 << 16];
+            assert!(std::io::Read::read(&mut connection, &mut buf).unwrap() > 0);
+            std::io::Write::write_all(&mut connection, sent.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            job.cancel();
+            assert_eq!(writing.join().unwrap(), Err(CANCELED.into()));
+        }
+    }
+
+    #[test]
     fn mise_keeps_its_folder() {
         let dir = |vars: &[(&str, &str)]| mise_config_dir(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()));
         assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.config/mise".into()));
@@ -1427,7 +1569,7 @@ pub mod tests {
         ];
         let wanted = std::env::var("HUSHNOTE_CLI").unwrap_or_else(|_| "claude,codex,opencode".into());
         for provider in Summaries::ALL.into_iter().filter(|p| wanted.contains(&p.label().to_lowercase())) {
-            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }) };
+            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }), job: Job::default(), limits: LIMITS };
             let start = std::time::Instant::now();
             let summary = llm.summarize("", &lines, |_| {}).unwrap_or_else(|e| panic!("{e}"));
             let title = llm.title(&summary).unwrap();
@@ -1602,7 +1744,7 @@ pub mod tests {
         let h = history_text(&turns);
         assert!(!h.contains("question 3") && h.contains("question 4") && h.contains("question 9"));
         assert!(used(&h) < HISTORY_TURNS * (HISTORY_ANSWER_CHARS + 60));
-        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default() };
+        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default(), job: Job::default(), limits: LIMITS };
         assert!(local.ask_budget(&turns, "q") < LOCAL_ASK_CHARS - used(&h));
         assert!(ask_system("es").contains("Spanish") || ask_system("es").contains("español") || ask_system("es").contains("wasn't"));
     }
