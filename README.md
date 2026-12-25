@@ -161,7 +161,9 @@ Hushnote gives up by itself and says why.
 another one, the app names that computer instead, and asks you before it sends anything there.
 Models that Ollama runs on its own servers are asked about too: their name ends in `cloud`, or
 Ollama says that they have a remote host, which a copy under another name still has. If Ollama
-doesn't say it in time, nothing is sent. On another computer the question names both.
+doesn't say it in time, nothing is sent. On another computer the question names both. Behind a
+proxy that only lets `/v1` through, Hushnote can't tell whether a model runs on another server, so
+a copy of a cloud model under another name isn't recognised.
 If you use a proxy (`HTTP_PROXY`), what is for this computer never goes through it; what is for
 another computer does, unless it is in `NO_PROXY`, and the question doesn't name the proxy.
 

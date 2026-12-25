@@ -14,16 +14,22 @@ use crate::run::{self, Job, Limits, Sign, Stop};
 use crate::session::Line;
 use crate::store::{Card, Meeting, Mode, Turn};
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsString};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long the local server may stay silent. A model that has to load and read a long prompt
 /// on a CPU takes minutes to say its first word, so this only catches one that hung.
 const LOCAL_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+/// How long `/api/show` may take to say where a local model runs. Generous so a busy computer
+/// doesn't lose local summaries, while still catching a server that isn't answering.
+const SHOW_LIMIT: Duration = Duration::from_secs(30);
 
 /// For a service. It may think for minutes before its first word, and some commands say nothing
 /// meanwhile.
@@ -198,6 +204,7 @@ pub struct Llm {
     /// Cancels what it is writing.
     pub job: Job,
     limits: Limits,
+    show_limit: Duration,
 }
 
 impl Llm {
@@ -212,6 +219,7 @@ impl Llm {
             config: RefCell::new(c.clone()),
             job: Job::default(),
             limits: LIMITS,
+            show_limit: SHOW_LIMIT,
         }
     }
 
@@ -666,6 +674,45 @@ impl Drop for Folder {
     }
 }
 
+/// Per-server FIFO queue so local requests from this app take turns on a server that handles one
+/// request at a time, instead of timing out `/api/show` behind our own summary.
+#[derive(Default)]
+struct LocalTurns {
+    next: u64,
+    queues: HashMap<String, VecDeque<u64>>,
+}
+
+fn local_turns() -> &'static (Mutex<LocalTurns>, Condvar) {
+    static TURNS: OnceLock<(Mutex<LocalTurns>, Condvar)> = OnceLock::new();
+    TURNS.get_or_init(|| (Mutex::new(LocalTurns::default()), Condvar::new()))
+}
+
+struct LocalTurn {
+    key: String,
+    ticket: u64,
+}
+
+impl Drop for LocalTurn {
+    fn drop(&mut self) {
+        let (lock, cvar) = local_turns();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = state.queues.get_mut(&self.key) {
+            queue.retain(|&t| t != self.ticket);
+            if queue.is_empty() {
+                state.queues.remove(&self.key);
+            }
+        }
+        cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn local_turn_queue_len(url: &str) -> usize {
+    let key = ollama::base(url).to_lowercase();
+    let state = local_turns().0.lock().unwrap_or_else(|e| e.into_inner());
+    state.queues.get(&key).map_or(0, VecDeque::len)
+}
+
 impl Llm {
     /// An answer with something in it, even if it ran out of room.
     fn chat(&self, system: &str, user: &str, on_delta: impl FnMut(&str)) -> Result<String, String> {
@@ -680,26 +727,61 @@ impl Llm {
         }
         let mut to = Destination::new(self.provider, &self.url, &self.model, &self.cli_model);
         self.allowed(&to)?;
-        // A copy of a cloud model keeps any name. Ask Ollama, but only after the place in
-        // `llm_url` is already accepted, so another computer is not contacted first.
-        if self.provider == Summaries::Local && !destination::named_as_cloud(&self.model) {
-            if self.runs_elsewhere()? {
-                to = Destination::knowing_cloud(self.provider, &self.url, &self.model, &self.cli_model, true);
-            }
-            self.allowed(&to)?; // again: the question took a while
-        }
         if self.provider != Summaries::Local {
             let text = self.run_cli(system, user)?;
             on_delta(&text);
             return Ok(Answer { text, whole: true });
         }
+        let _turn = self.local_turn()?;
+        self.allowed(&to)?; // again: permissions may have been revoked while waiting
+        // A copy of a cloud model keeps any name. Ask Ollama, but only after the place in
+        // `llm_url` is already accepted, so another computer is not contacted first.
+        if !destination::named_as_cloud(&self.model) {
+            if self.runs_elsewhere()? {
+                to = Destination::knowing_cloud(self.provider, &self.url, &self.model, &self.cli_model, true);
+            }
+            self.allowed(&to)?; // again: the question took a while
+        }
         self.chat_local(system, user, on_delta)
+    }
+
+    /// Waits for any in-flight local request from this app to the same server to finish, so
+    /// `/api/show` doesn't time out behind our own work on a one-request-at-a-time server.
+    /// Returns immediately when nothing else is running, respects Cancel and `self.limits.total`.
+    fn local_turn(&self) -> Result<LocalTurn, String> {
+        let key = ollama::base(&self.url).to_lowercase();
+        let (lock, cvar) = local_turns();
+        let ticket = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let ticket = state.next;
+            state.next += 1;
+            state.queues.entry(key.clone()).or_default().push_back(ticket);
+            ticket
+        };
+        let guard = LocalTurn { key: key.clone(), ticket };
+        let started = std::time::Instant::now();
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.queues.get(&key).and_then(VecDeque::front) != Some(&ticket) {
+                if self.job.canceled() {
+                    return Err(CANCELED.into());
+                }
+                let Some(left) = self.limits.total.checked_sub(started.elapsed()) else {
+                    return Err("Nothing was sent: the local LLM is still busy with another request. Try again.".into());
+                };
+                let wait = left.min(Duration::from_millis(25));
+                state = cvar.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        if self.job.canceled() {
+            return Err(CANCELED.into());
+        }
+        Ok(guard)
     }
 
     /// Whether Ollama runs the model on another server. Without a clear answer nothing is sent.
     fn runs_elsewhere(&self) -> Result<bool, String> {
-        // Generous: a busy computer must not lose its local summaries over this.
-        let agent = ollama::agent(&self.url, Duration::from_secs(30).min(self.limits.total));
+        let agent = ollama::agent(&self.url, self.show_limit.min(self.limits.total));
         if !self.job.uses(&agent) {
             return Err(CANCELED.into());
         }
@@ -709,7 +791,7 @@ impl Llm {
         }
         answer.map_err(|unsure| {
             let why = match unsure {
-                Unsure::NoAnswer(ureq::Error::Timeout(t)) if !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) => "it took too long".into(),
+                Unsure::NoAnswer(e) if ollama::is_busy_timeout(&e) => "it took too long".into(),
                 Unsure::NoAnswer(ureq::Error::Io(e)) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => "it closed the connection".into(),
                 Unsure::NoAnswer(e) => return self.unreachable(e),
                 Unsure::Unclear(why) => why,
@@ -1288,7 +1370,7 @@ pub mod tests {
     }
 
     fn local(url: String) -> Llm {
-        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default(), job: Job::default(), limits: LIMITS }
+        Llm { provider: Summaries::Local, url, model: "qwen3:4b".into(), cli_model: String::new(), language: "en".into(), mode: Mode::Meeting, config: RefCell::default(), job: Job::default(), limits: LIMITS, show_limit: SHOW_LIMIT }
     }
 
     /// A server that gives each of `responses` to one request.
@@ -1399,6 +1481,236 @@ pub mod tests {
         assert_eq!(writing.join().unwrap(), Err(CANCELED.into()));
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0, "the text was sent");
+    }
+
+    /// Reads one full HTTP request from `socket`, returning the request line and raw request text.
+    fn read_http(socket: &mut std::net::TcpStream) -> (String, String) {
+        let mut request = BufReader::new(socket.try_clone().unwrap());
+        let (mut first, mut headers, mut line, mut length) = (String::new(), String::new(), String::new(), 0);
+        if request.read_line(&mut first).unwrap_or(0) == 0 {
+            return (String::new(), String::new());
+        }
+        headers.push_str(&first);
+        while request.read_line(&mut line).unwrap_or(0) > 2 {
+            if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+                length = len.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&line);
+            line.clear();
+        }
+        let mut body = vec![0u8; length];
+        let _ = std::io::Read::read_exact(&mut request, &mut body);
+        let raw = format!("{headers}\r\n{}", String::from_utf8_lossy(&body));
+        (first, raw)
+    }
+
+    #[test]
+    fn a_question_waits_its_turn_behind_a_local_summary_on_a_one_request_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let answer = |text: &str| stream(delta(text) + "data: [DONE]\n\n");
+        let shows = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (in_chat_tx, in_chat_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let shows_srv = shows.clone();
+        // One request at a time, holding each `/v1/chat/completions` until the test releases it.
+        let _server = std::thread::spawn(move || {
+            let mut chats = 0usize;
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let (first, _) = read_http(&mut socket);
+                if first.is_empty() {
+                    continue;
+                }
+                if first.contains(" /api/show ") {
+                    shows_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = std::io::Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                    continue;
+                }
+                chats += 1;
+                let _ = in_chat_tx.send(());
+                let _ = release_rx.recv();
+                let reply = answer(&format!("reply-{chats}"));
+                let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+            }
+        });
+
+        let wait_queued = |url: &str| {
+            let started = std::time::Instant::now();
+            while local_turn_queue_len(url) < 2 {
+                assert!(started.elapsed() < Duration::from_secs(5), "second request never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Summary holds the server busy longer than Ask's `/api/show` limit: Ask waits its turn,
+        // then asks `/api/show` fresh and succeeds once Summary finishes.
+        let summary_llm = local(url.clone());
+        let mut ask_llm = local(url.clone());
+        ask_llm.show_limit = Duration::from_millis(150);
+        let summary = std::thread::spawn(move || summary_llm.summarize("notes", &[], |_| {}));
+        in_chat_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ask = std::thread::spawn(move || ask_llm.ask("notes", &[], "what?", |_| {}));
+        wait_queued(&url);
+        // Hold longer than `show_limit`: without turn waiting, Ask would time out `/api/show` here.
+        std::thread::sleep(Duration::from_millis(350));
+        release_tx.send(()).unwrap();
+        assert_eq!(summary.join().unwrap().unwrap(), "reply-1");
+        in_chat_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(ask.join().unwrap().unwrap(), "reply-2");
+        assert_eq!(shows.load(Ordering::SeqCst), 2, "each local send still asks /api/show");
+
+        // 2. Cancel works while waiting its turn, without disturbing the running summary.
+        let summary_llm = local(url.clone());
+        let ask_llm = local(url.clone());
+        let ask_job = ask_llm.job.clone();
+        let summary = std::thread::spawn(move || summary_llm.summarize("notes", &[], |_| {}));
+        in_chat_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ask = std::thread::spawn(move || ask_llm.ask("notes", &[], "what?", |_| {}));
+        wait_queued(&url);
+        ask_job.cancel();
+        assert_eq!(ask.join().unwrap(), Err(CANCELED.into()));
+        release_tx.send(()).unwrap();
+        assert_eq!(summary.join().unwrap().unwrap(), "reply-3");
+
+        // 3. Waiting still obeys a finite limit when another local request never finishes.
+        let summary_llm = local(url.clone());
+        let mut ask_llm = local(url.clone());
+        ask_llm.limits.total = Duration::from_millis(150);
+        let summary = std::thread::spawn(move || summary_llm.summarize("notes", &[], |_| {}));
+        in_chat_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let err = ask_llm.ask("notes", &[], "what?", |_| {}).unwrap_err();
+        assert!(err.starts_with("Nothing was sent") && err.contains("busy"), "{err}");
+        release_tx.send(()).unwrap();
+        assert_eq!(summary.join().unwrap().unwrap(), "reply-4");
+    }
+
+    #[test]
+    fn no_text_bytes_leave_when_show_fails_or_reports_another_server() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        const SECRET: &str = "SECRET-MEETING-TEXT-94821";
+        let start_server = |mode: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_srv = seen.clone();
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else { break };
+                    let (first, raw) = read_http(&mut socket);
+                    if first.is_empty() {
+                        continue;
+                    }
+                    seen_srv.lock().unwrap().push(raw);
+                    match mode {
+                        "hang" => {
+                            held.push(socket);
+                            if held.len() == 4 {
+                                let _ = stop_rx.recv();
+                                break;
+                            }
+                        }
+                        "eof" => {}
+                        "500" => {
+                            let _ = std::io::Write::write_all(&mut socket, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        "remote_host" => {
+                            let body = r#"{"remote_host":"https://ollama.com"}"#;
+                            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                        }
+                        "remote_model" => {
+                            let body = r#"{"remote_model":"gpt-oss:120b"}"#;
+                            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            });
+            (url, seen, stop_tx)
+        };
+
+        let line = vec![Line { speaker: crate::audio::Speaker::Me, t_ms: 0, text: SECRET.into() }];
+        for (mode, expected) in [
+            ("hang", "too long"),
+            ("eof", "closed the connection"),
+            ("500", "500"),
+            ("remote_host", "Ollama's servers"),
+            ("remote_model", "Ollama's servers"),
+        ] {
+            let (url, seen, stop_tx) = start_server(mode);
+            let mut llm = local(url);
+            llm.model = "my-notes".into();
+            llm.show_limit = Duration::from_millis(120);
+            for result in [
+                llm.summarize(SECRET, &line, |_| {}),
+                llm.ask(SECRET, &[], SECRET, |_| {}),
+                llm.review(SECRET, SECRET, &line).map(|_| String::new()),
+                llm.title(SECRET),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.starts_with("Nothing was sent") && err.contains(expected), "{mode}: {err}");
+            }
+            drop(stop_tx);
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 4, "{mode}: expected one /api/show per call, got {requests:?}");
+            assert!(requests.iter().all(|r| !r.contains("/chat/completions") && !r.contains(SECRET)), "{mode}: user text was sent: {requests:?}");
+        }
+
+        // Also after waiting its turn behind an accepted local summary: if the waiting request's
+        // `/api/show` says the model runs elsewhere, zero bytes of the question leave.
+        const ASK_SECRET: &str = "SECRET-QUESTION-73192";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let (in_chat_tx, in_chat_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let (first, raw) = read_http(&mut socket);
+                if first.is_empty() {
+                    continue;
+                }
+                seen_srv.lock().unwrap().push(raw.clone());
+                if first.contains(" /api/show ") {
+                    let body = if raw.contains("cloud-copy") { r#"{"remote_host":"https://ollama.com"}"# } else { "{}" };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                } else {
+                    let _ = in_chat_tx.send(());
+                    let _ = release_rx.recv();
+                    let reply = stream(delta("summary") + "data: [DONE]\n\n");
+                    let _ = std::io::Write::write_all(&mut socket, reply.as_bytes());
+                }
+            }
+        });
+        let summary_llm = local(url.clone());
+        let mut ask_llm = local(url.clone());
+        ask_llm.model = "cloud-copy".into();
+        let summary = std::thread::spawn(move || summary_llm.summarize("notes", &[], |_| {}));
+        in_chat_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ask = std::thread::spawn(move || ask_llm.ask(ASK_SECRET, &[], ASK_SECRET, |_| {}));
+        let started = std::time::Instant::now();
+        while local_turn_queue_len(&url) < 2 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(summary.join().unwrap().unwrap(), "summary");
+        let err = ask.join().unwrap().unwrap_err();
+        assert!(err.starts_with("Nothing was sent") && err.contains("Ollama's servers"), "{err}");
+        let requests = seen.lock().unwrap();
+        assert!(requests.iter().all(|r| !r.contains(ASK_SECRET)), "question text leaked: {requests:?}");
     }
 
     #[test]
@@ -1704,7 +2016,7 @@ pub mod tests {
         ];
         let wanted = std::env::var("HUSHNOTE_CLI").unwrap_or_else(|_| "claude,codex,opencode".into());
         for provider in Summaries::ALL.into_iter().filter(|p| wanted.contains(&p.label().to_lowercase())) {
-            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }), job: Job::default(), limits: LIMITS };
+            let llm = Llm { provider, url: String::new(), model: String::new(), cli_model: String::new(), language: "es".into(), mode: Mode::Meeting, config: RefCell::new(Config { accepted_destinations: ["claude", "codex", "opencode"].map(String::from).into(), ..Config::default() }), job: Job::default(), limits: LIMITS, show_limit: SHOW_LIMIT };
             let start = std::time::Instant::now();
             let summary = llm.summarize("", &lines, |_| {}).unwrap_or_else(|e| panic!("{e}"));
             let title = llm.title(&summary).unwrap();
@@ -1879,7 +2191,7 @@ pub mod tests {
         let h = history_text(&turns);
         assert!(!h.contains("question 3") && h.contains("question 4") && h.contains("question 9"));
         assert!(used(&h) < HISTORY_TURNS * (HISTORY_ANSWER_CHARS + 60));
-        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default(), job: Job::default(), limits: LIMITS };
+        let local = Llm { provider: Summaries::Local, url: String::new(), model: String::new(), cli_model: String::new(), language: "en".into(), mode: Mode::Class, config: RefCell::default(), job: Job::default(), limits: LIMITS, show_limit: SHOW_LIMIT };
         assert!(local.ask_budget(&turns, "q") < LOCAL_ASK_CHARS - used(&h));
         assert!(ask_system("es").contains("Spanish") || ask_system("es").contains("español") || ask_system("es").contains("wasn't"));
     }

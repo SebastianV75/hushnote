@@ -242,7 +242,7 @@ enum LlmMsg {
     AskDelta(PathBuf, String),
     /// The whole answer, or why there is none.
     Asked(PathBuf, Result<String, String>),
-    State(ollama::State, bool),
+    State(ollama::Look),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -678,8 +678,7 @@ impl Ui {
         let (url, model) = (self.config.llm_url.clone(), self.config.llm_model.clone());
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let (state, elsewhere) = ollama::look(&url, &model);
-            let _ = tx.send(LlmMsg::State(state, elsewhere));
+            let _ = tx.send(LlmMsg::State(ollama::look(&url, &model)));
             wake();
         });
     }
@@ -1843,7 +1842,7 @@ impl Ui {
                         Ok(msg) => {
                             self.status = Some((msg, false));
                             if what == Fetch::Llm {
-                                self.llm_state = Some(ollama::State::Ready);
+                                self.check_llm();
                             }
                         }
                         Err(e) => self.warn(e),
@@ -1951,7 +1950,13 @@ impl Ui {
                         }
                     }
                 }
-                LlmMsg::State(state, elsewhere) => {
+                LlmMsg::State(ollama::Look::TimedOut) => {
+                    // A busy server can miss the short refresh timeout; keep Ready, don't flash "Needs Ollama".
+                    if self.llm_state != Some(ollama::State::Ready) {
+                        self.llm_state = Some(ollama::State::NotRunning);
+                    }
+                }
+                LlmMsg::State(ollama::Look::Known(state, elsewhere)) => {
                     if state != ollama::State::NotRunning {
                         self.llm_runs_elsewhere = elsewhere; // without an answer, what was known stays
                     }
@@ -8067,5 +8072,93 @@ mod tests {
             }
             assert!(notice[1] + notice[3] <= 560.0 && at["nav-notebook"][1] + at["nav-notebook"][3] <= notice[1]);
         }
+    }
+
+    #[test]
+    fn a_slow_refresh_keeps_ready_while_connection_refused_clears_it() {
+        let wait_msg = |ui: &mut Ui| {
+            let started = Instant::now();
+            while !ui.drain() {
+                assert!(started.elapsed() < Duration::from_secs(15), "refresh_llm never replied");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Hold `/api/tags` open without answering so the 3 s refresh timeout fires.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for socket in listener.incoming().take(2) {
+                if let Ok(socket) = socket {
+                    held.push(socket);
+                }
+            }
+            let _ = stop_rx.recv();
+        });
+
+        let (mut ready_ui, dir1) = ui_with_session("refresh-ready");
+        ready_ui.config.summaries = Summaries::Local;
+        ready_ui.config.saved = None;
+        ready_ui.config.llm_url = slow_url.clone();
+        ready_ui.llm_state = Some(ollama::State::Ready);
+
+        let (mut unknown_ui, dir2) = ui_with_session("refresh-unknown");
+        unknown_ui.config.summaries = Summaries::Local;
+        unknown_ui.config.saved = None;
+        unknown_ui.config.llm_url = slow_url;
+        unknown_ui.llm_state = None;
+
+        // Run both concurrently so the test only waits one 3 s timeout.
+        ready_ui.refresh_llm();
+        unknown_ui.check_llm();
+        wait_msg(&mut ready_ui);
+        wait_msg(&mut unknown_ui);
+        drop(stop_tx);
+
+        assert_eq!(ready_ui.llm_state, Some(ollama::State::Ready), "timeout must not replace Ready");
+        assert_eq!(unknown_ui.llm_state, Some(ollama::State::NotRunning), "timeout when not Ready still reports NotRunning");
+
+        // Connection refused (Ollama actually stopped) must still clear Ready.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_url = format!("http://{}/v1", closed.local_addr().unwrap());
+        drop(closed);
+        ready_ui.config.llm_url = refused_url;
+        ready_ui.refresh_llm();
+        wait_msg(&mut ready_ui);
+        assert_eq!(ready_ui.llm_state, Some(ollama::State::NotRunning), "connection refused must clear Ready");
+
+        let _ = (std::fs::remove_dir_all(&dir1), std::fs::remove_dir_all(&dir2));
+    }
+
+    #[test]
+    fn finishing_an_llm_download_checks_where_the_model_runs() {
+        let url = llm::tests::serve_shown(vec![], r#"{"remote_host":"https://ollama.com"}"#, Duration::ZERO, |_| {});
+        let (mut ui, dir) = ui_with_session("dl-done-check");
+        ui.config.summaries = Summaries::Local;
+        ui.config.accepted_destinations.clear();
+        ui.config.saved = None;
+        ui.config.llm_url = url;
+        ui.config.llm_model = "my-notes".into();
+        ui.llm_state = Some(ollama::State::Missing);
+        ui.llm_runs_elsewhere = false;
+
+        ui.dl.0.send(DlMsg::Done(Fetch::Llm, Ok("my-notes is ready for summaries.".into()))).unwrap();
+        assert!(ui.drain());
+        assert_eq!(ui.llm_state, None, "DlMsg::Done must call check_llm instead of blindly setting Ready");
+
+        let started = Instant::now();
+        while ui.llm_state.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(15), "check_llm never replied");
+            ui.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ui.llm_state, Some(ollama::State::Ready));
+        assert!(ui.llm_runs_elsewhere, "check_llm must discover that the downloaded model runs elsewhere");
+        assert!(ui.destination().name().contains("Ollama's servers"));
+        assert!(!ui.accepted());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
