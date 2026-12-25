@@ -140,11 +140,18 @@ impl Artifact {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.into());
+        }
         let folder = dest.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(folder).map_err(|e| self.disk_error(e, folder, self.bytes))?;
         let part = dest.with_extension("gguf.part");
         let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let missing = self.bytes.saturating_sub(have);
+        if have > self.bytes {
+            let _ = std::fs::remove_file(&part);
+            have = 0;
+        }
+        let missing = self.bytes - have;
         if let Some(free) = free_space(folder).filter(|free| *free < missing) {
             return Err(format!(
                 "Not enough disk space: {} needs {}{} and only {} is free. Free some space and try again.",
@@ -153,9 +160,6 @@ impl Artifact {
                 if have > 0 { " more" } else { "" },
                 megabytes(free)
             ));
-        }
-        if have > self.bytes {
-            have = 0;
         }
         if have < self.bytes {
             let messages = receive(url, have, self, stall);
@@ -245,28 +249,34 @@ fn send_all(
     if have > 0 {
         request = request.header("Range", &format!("bytes={have}-"));
     }
-    let response = request.call().map_err(|e| match e {
-        ureq::Error::Timeout(_) => "huggingface.co isn't answering. Check your connection and try again.".to_string(),
-        e => format!("Couldn't reach huggingface.co: {e}"),
-    })?;
     let something_else = || {
         let kept = if have > 0 { " What was already downloaded is kept." } else { "" };
         format!("huggingface.co sent something that isn't {name}.{kept} Try again later.")
     };
-    let resumed = response.status() == 206;
-    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
-    let right_size = if resumed {
-        // "bytes 100-299/300": where it starts, where it ends and the size of the whole file.
-        header("content-range").is_some_and(|r| r.starts_with(&format!("bytes {have}-")) && r.ends_with(&format!("/{bytes}")))
-    } else {
-        header("content-length").is_none_or(|n| n == bytes.to_string())
+    let response = request.call().map_err(|e| match e {
+        ureq::Error::Timeout(_) => "huggingface.co isn't answering. Check your connection and try again.".to_string(),
+        ureq::Error::StatusCode(416) => something_else(),
+        e => format!("Couldn't reach huggingface.co: {e}"),
+    })?;
+    let resumed = match response.status().as_u16() {
+        206 if have > 0 => true,
+        200 => false,
+        _ => return Err(something_else()),
     };
+    let expected = if resumed { bytes - have } else { bytes };
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let right_length = header("content-length").is_none_or(|n| n == expected.to_string());
+    let right_size = right_length
+        && (!resumed
+            || header("content-range")
+                .is_some_and(|r| r.eq_ignore_ascii_case(&format!("bytes {have}-{}/{bytes}", bytes.saturating_sub(1)))));
     if !right_size {
         return Err(something_else());
     }
-    let mut body = response.into_body().into_with_config().limit(bytes + 1).reader();
+    let mut body = response.into_body().into_with_config().limit(expected).reader();
     let interrupted = |e: std::io::Error| match ureq::Error::from(e) {
         ureq::Error::Timeout(_) => "The download stopped: huggingface.co went quiet. Try again to resume it.".to_string(),
+        ureq::Error::BodyExceedsLimit(_) => something_else(),
         e => format!("Download interrupted ({e}). Try again to resume it."),
     };
     // Some proxies leave the length out, so an answer from the beginning also has to start as
@@ -405,8 +415,10 @@ mod tests {
         silent: bool,
         /// Pieces the body goes in, and the pause after each.
         pieces: (usize, Duration),
-        /// Answers a `Range` with the whole file, but says it goes on from there (206).
-        restarts: bool,
+        /// Answers a `Range` with a 206 starting at this byte instead of the one asked for.
+        range_from: Option<usize>,
+        /// Sends this HTTP status line instead of 200/206.
+        status: Option<&'static str>,
         /// Has this instead of the model.
         other: Option<&'static [u8]>,
     }
@@ -418,7 +430,8 @@ mod tests {
         sends: usize::MAX,
         silent: false,
         pieces: (1, Duration::ZERO),
-        restarts: false,
+        range_from: None,
+        status: None,
         other: None,
     };
 
@@ -437,11 +450,13 @@ mod tests {
             let from = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-')?.parse().ok());
             seen.lock().unwrap().push(range);
             let asked: usize = from.filter(|_| self.resumes).unwrap_or(0);
-            let from = if self.restarts { 0 } else { asked };
+            let from = if self.status.is_some() { 0 } else { self.range_from.unwrap_or(asked) };
             let body = self.other.unwrap_or(body);
             if self.answers {
                 let total = body.len();
-                let status = if asked > 0 {
+                let status = if let Some(status) = self.status {
+                    status.to_string()
+                } else if asked > 0 || self.range_from.is_some() {
                     format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}", total - 1)
                 } else {
                     "200 OK".to_string()
@@ -673,7 +688,47 @@ mod tests {
 
     #[test]
     fn a_rest_that_starts_elsewhere_leaves_the_partial_file_alone() {
-        Fake::assert_kept("elsewhere", Reply { restarts: true, ..ALL });
+        Fake::assert_kept("elsewhere-zero", Reply { range_from: Some(0), ..ALL });
+        Fake::assert_kept("elsewhere-mid", Reply { range_from: Some(50_000), ..ALL });
+    }
+
+    #[test]
+    fn a_416_leaves_the_partial_file_alone() {
+        Fake::assert_kept("range-416", Reply { status: Some("416 Range Not Satisfiable"), other: Some(b""), ..ALL });
+    }
+
+    #[test]
+    fn a_206_without_a_range_is_rejected() {
+        let html = vec![b'<'; 300_000].leak();
+        let fake = Fake::new("unexpected-206", &[Reply { range_from: Some(0), other: Some(html), ..ALL }, ALL]);
+        let error = fake.fetch(LONG, |_| None).unwrap_err();
+        assert_eq!(error, "huggingface.co sent something that isn't Fake. Try again later.");
+        assert!(!fake.part().exists());
+        fake.fetch(LONG, |_| None).unwrap();
+        fake.assert_complete();
+    }
+
+    #[test]
+    fn an_oversized_partial_file_checks_space_and_starts_over() {
+        let fake = Fake::new("oversized", &[ALL]);
+        std::fs::write(fake.part(), gguf(310_000)).unwrap();
+        let error = fake.fetch(LONG, |_| Some(200_000)).unwrap_err();
+        assert_eq!(error, "Not enough disk space: Fake needs 0.3 MB and only 0.2 MB is free. Free some space and try again.");
+        assert!(!fake.part().exists(), "the oversized file was removed");
+        assert!(fake.ranges.lock().unwrap().is_empty(), "nothing was asked for");
+        fake.fetch(LONG, |_| Some(300_000)).unwrap();
+        assert_eq!(*fake.ranges.lock().unwrap(), [""]);
+        fake.assert_complete();
+    }
+
+    #[test]
+    fn canceling_before_the_model_starts_sends_no_request() {
+        let fake = Fake::new("cancel-between", &[ALL]);
+        std::fs::write(fake.dir.join("detector.gguf"), &fake.data).unwrap();
+        let error = fake.download_with_detector(&AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error, CANCELED);
+        assert!(!fake.dest().exists());
+        assert!(fake.ranges.lock().unwrap().is_empty());
     }
 
     #[test]

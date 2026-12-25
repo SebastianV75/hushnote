@@ -466,6 +466,7 @@ pub struct Ui {
     llm_runs_elsewhere: bool,
     /// Screenshot scenes decide this instead of the disk.
     speech_ready_override: Option<bool>,
+    detector_missing_override: Option<bool>,
     /// What "New session" creates; chosen before the recording starts.
     new_mode: Mode,
     /// The subject box in the header, for the open session.
@@ -546,6 +547,7 @@ impl Ui {
             llm_state: None,
             llm_runs_elsewhere: false,
             speech_ready_override: None,
+            detector_missing_override: None,
             new_mode: Mode::Meeting,
             subject,
             closed: HashSet::new(),
@@ -569,7 +571,7 @@ impl Ui {
     /// Whether the voice detector is missing: canceled, failed, or never downloaded. Recording works
     /// without it, so it doesn't count for `speech_ready`.
     fn detector_missing(&self) -> bool {
-        !self.demo && !models::VAD.installed()
+        self.detector_missing_override.unwrap_or_else(|| !self.demo && !models::VAD.installed())
     }
 
     /// The catalog entry for the configured model (the language's for a path outside it).
@@ -614,13 +616,12 @@ impl Ui {
             let mut shown = 0u64;
             let result = artifact
                 .download(&cancel, |have, total| {
-                    if have - shown >= total / 300 || have == total {
+                    if have.abs_diff(shown) >= total / 300 || have == total {
                         shown = have;
                         let _ = tx.send(DlMsg::Progress(have, total));
                         wake();
                     }
                 })
-                .and_then(|_| models::VAD.download(&cancel, |_, _| {}))
                 .map(|_| match only_detector {
                     true => "The voice detector is ready.".to_string(),
                     false => format!("{} is ready. Press New session to start.", artifact.name),
@@ -5514,23 +5515,50 @@ mod tests {
 
     #[test]
     fn the_speech_download_does_not_start_the_other_one() {
+        let cases: [(bool, fn(&mut Ui)); 3] = [
+            (false, scene_setup),
+            (true, |s| {
+                scene_setup(s);
+                s.speech_ready_override = Some(true);
+                s.detector_missing_override = Some(true);
+                s.download = Some(Download { what: Fetch::Speech, have: 500_000, total: models::VAD.bytes, cancel: Arc::new(AtomicBool::new(false)) });
+            }),
+            (true, |s| {
+                scene_setup(s);
+                s.speech_ready_override = Some(true);
+                s.detector_missing_override = Some(true);
+                s.llm_state = Some(ollama::State::Ready);
+                s.download = Some(Download { what: Fetch::Speech, have: 500_000, total: models::VAD.bytes, cancel: Arc::new(AtomicBool::new(false)) });
+            }),
+        ];
         for key in [rune::Key::Enter, space()] {
-            let mut rt = window(scene_setup);
-            let mut download = None;
-            change(&mut rt, |s| download = s.download.take());
-            tab_to(&mut rt, "setup-speech");
-            press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
-            change(&mut rt, |s| s.download = download);
-            nothing_else_is_pressed(&mut rt, "Download");
-            for ends in [false, true] {
-                let mut rt = window(scene_setup);
-                tab_to(&mut rt, "cancel-download");
-                if !ends {
-                    press(&mut rt, key.clone());
-                    assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+            for (only_detector, setup) in cases {
+                let mut rt = window(setup);
+                let mut download = None;
+                change(&mut rt, |s| download = s.download.take());
+                tab_to(&mut rt, "setup-speech");
+                press(&mut rt, key.clone()); // starts nothing here: the scenes don't download
+                change(&mut rt, |s| s.download = download);
+                nothing_else_is_pressed(&mut rt, "Download");
+                for ends in [false, true] {
+                    let mut rt = window(setup);
+                    tab_to(&mut rt, "cancel-download");
+                    if !ends {
+                        press(&mut rt, key.clone());
+                        assert!(rt.state.download.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+                    }
+                    change(&mut rt, |s| {
+                        s.download = None;
+                        if ends {
+                            if only_detector {
+                                s.detector_missing_override = Some(false);
+                            } else {
+                                s.speech_ready_override = Some(true);
+                            }
+                        }
+                    });
+                    nothing_else_is_pressed(&mut rt, "the end of the download");
                 }
-                change(&mut rt, |s| s.download = None);
-                nothing_else_is_pressed(&mut rt, "the end of the download");
             }
         }
     }
