@@ -48,6 +48,10 @@ always update by hand by running the new release's `install.sh`, or, in a clone,
 | Summary model in Ollama (if downloaded), 2.5 GB | Ollama's store | `--uninstall --purge`, only if you say yes |
 | Ollama itself (if you installed it for Hushnote) | system package | `sudo pacman -Rns ollama` |
 
+To keep your meetings in another folder, change `notes_dir` in `~/.config/hushnote/config.json` and
+open Hushnote again: until then it uses the folder shown at the bottom of the window. The meetings
+you already have are not moved; close Hushnote and move them yourself.
+
 ## Uninstall
 
 Remove the app and keep your meetings, models and settings (to reinstall later):
