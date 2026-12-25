@@ -3976,6 +3976,7 @@ fn summaries_menu(s: &Ui, at: &'static str) -> El {
         item = if let Some(n) = options.iter().position(|o| *o == p) {
             let near = |by: usize| format!("summaries-{}", options[(n + by) % options.len()].label().to_lowercase());
             let (next, before) = (near(1), near(options.len() - 1));
+            item = if current { item.autofocus() } else { item };
             item.focusable(true)
                 .focus_selected(current)
                 .focus_highlight(P::line())
@@ -5080,6 +5081,21 @@ mod tests {
         assert!(rt.state.notebook == cover && rt.state.selected.is_none(), "a second Enter pressed {:?}", focused(&rt));
         press(&mut rt, rune::Key::Tab);
         assert_eq!(focused(&rt).as_deref(), Some("nb-new"), "Tab goes on in the folder, not from the sidebar");
+    }
+
+    #[test]
+    fn a_menu_opens_on_what_is_chosen_and_gives_the_focus_back() {
+        for key in [rune::Key::Enter, space()] {
+            let mut rt = window(scene_transcript);
+            tab_to(&mut rt, "summaries");
+            press(&mut rt, key);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-local"));
+            press(&mut rt, rune::Key::Down);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries-claude"));
+            press(&mut rt, rune::Key::Escape);
+            assert!(rt.state.menu.is_none() && rt.state.config.summaries == Summaries::Local);
+            assert_eq!(focused(&rt).as_deref(), Some("summaries"));
+        }
     }
 
     #[test]
