@@ -277,6 +277,39 @@ app_flow() {
   drive reopen 3 "[$find,{\"t\":2,\"type\":\"key\",\"name\":\"Enter\"}]"
   shows reopen notes-input "Ask about the invoice today"
 
+  # Clear asks before it deletes the saved questions. Keep and Escape leave them; Delete writes.
+  python3 - "$SESSION" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+block = """<!-- hushnote:questions -->
+## Questions I asked
+
+### When is the invoice due?
+
+On Friday.
+
+"""
+if "hushnote:questions" not in text:
+    p.write_text(text.replace("<!-- hushnote:transcript -->", block + "<!-- hushnote:transcript -->"))
+PY
+  saved "When is the invoice due?"
+  drive ask-clear 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"}]'
+  shows ask-clear clear-question "Delete the saved questions?"
+  shows ask-clear clear-no "Keep"
+  saved "When is the invoice due?"
+  drive ask-keep 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-no"}]'
+  shows ask-keep ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-escape 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"key","name":"Escape"}]'
+  shows ask-escape ask-clear "Clear"
+  saved "When is the invoice due?"
+  drive ask-delete 3 '[{"t":0.4,"type":"click","key":"view-ask"},{"t":0.8,"type":"click","key":"ask-clear"},{"t":1.2,"type":"click","key":"clear-yes"}]'
+  grep -qF "hushnote:questions" "$SESSION" && die "Delete left the saved questions in the session file"
+  grep -qF "When is the invoice due?" "$SESSION" && die "Delete left the question text in the session file"
+  printf 'ok: Delete took the saved questions out of the session file\n'
+
   # Answering the question that waits on the Summary view leaves no field focused: what is typed
   # next must not move the session to another notebook.
   drive answered 2 '[{"t":0.5,"type":"click","key":"waiting-no"},{"t":1,"type":"type","text":"xy"},{"t":1.3,"type":"key","name":"Enter"}]' --scene summary-waiting

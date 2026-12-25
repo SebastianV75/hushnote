@@ -5,7 +5,7 @@ Written by a local model through Ollama, or by Claude, Codex or OpenCode if the 
 ## Check it
 
 - `cargo test --locked` covers the prompts, reading the answer and the errors.
-- `scripts/verify.sh scenes summary review review-revealed ask notebook-review` shows the screens.
+- `scripts/verify.sh scenes summary review review-revealed ask ask-clear notebook-review` shows the screens.
 - In the throwaway home the summary server doesn't exist, so asking for a summary there shows the
   error a person without Ollama sees.
 
