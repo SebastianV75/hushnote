@@ -296,8 +296,9 @@ SYSTEM=()
 
 # Runs the built binary as somebody else: none of the person's settings, notes or variables.
 hushnote() {
-  env -i "${SYSTEM[@]}" PATH=/usr/bin:/bin HOME="$PERSON" XDG_CONFIG_HOME="$PERSON/.config" \
-    XDG_DATA_HOME="$PERSON/.local/share" XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
+  env -i "${SYSTEM[@]}" PATH=/usr/bin:/bin HOME="$PERSON" HUSHNOTE_DEV_HOME="$PERSON" \
+    XDG_CONFIG_HOME="$PERSON/.config" XDG_DATA_HOME="$PERSON/.local/share" \
+    XDG_CACHE_HOME="$PERSON/.cache" "$EVIDENCE/bin/hushnote" "$@"
 }
 
 # drive NAME SECONDS [SCRIPT] [--when-saved TEXT --then COMMAND] [ARGS...]
@@ -820,7 +821,7 @@ window_click_key() {
 
 # Runs the built binary on the private compositor, in the throwaway home.
 hushnote_window() {
-  env -i "${WINDOW_EXTRA[@]}" PATH="$WINDOW_PATH" HOME="$PERSON" \
+  env -i "${WINDOW_EXTRA[@]}" PATH="$WINDOW_PATH" HOME="$PERSON" HUSHNOTE_DEV_HOME="$PERSON" \
     XDG_CONFIG_HOME="$PERSON/.config" XDG_DATA_HOME="$PERSON/.local/share" \
     XDG_CACHE_HOME="$PERSON/.cache" XDG_RUNTIME_DIR="$WINDOW_RUNTIME" \
     WAYLAND_DISPLAY="$WINDOW_WAYLAND" SWAYSOCK="$WINDOW_SWAYSOCK" \
