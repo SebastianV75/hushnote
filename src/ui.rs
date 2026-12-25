@@ -226,8 +226,8 @@ enum LlmMsg {
     Delta(PathBuf, String),
     /// The summary, and who wrote it ("Qwen3 4B", "Claude"…).
     Done(PathBuf, Result<String, String>, String),
-    /// The title for the session, if it could be written.
-    Title(PathBuf, Option<String>),
+    /// The title for the session, if it could be written, and the job that wrote it.
+    Title(PathBuf, Job, Option<String>),
     /// The review questions, or why they could not be written.
     Review(PathBuf, Result<Vec<Card>, String>),
     /// A piece of the answer to a question about the file's session.
@@ -389,6 +389,8 @@ pub struct Ui {
     /// answer: to cancel it.
     summary_job: Job,
     titling: Vec<(PathBuf, Job)>,
+    /// The job whose title may still be applied, for each session: the latest accepted summary.
+    title_job: HashMap<PathBuf, Job>,
     review_job: Job,
     ask_job: Job,
     /// The last thing that couldn't be written: for which session, where it shows, and why. In
@@ -486,6 +488,7 @@ impl Ui {
             summarizing: None,
             summary_job: Job::default(),
             titling: Vec::new(),
+            title_job: HashMap::new(),
             review_job: Job::default(),
             ask_job: Job::default(),
             failure: None,
@@ -924,7 +927,15 @@ impl Ui {
                     *file = new.clone();
                 }
                 if self.warned.remove(&old) {
-                    self.warned.insert(new);
+                    self.warned.insert(new.clone());
+                }
+                if let Some(job) = self.title_job.remove(&old) {
+                    self.title_job.insert(new.clone(), job);
+                }
+                for (path, _) in &mut self.titling {
+                    if *path == old {
+                        *path = new.clone();
+                    }
                 }
             }
             Ok(None) => {}
@@ -1125,6 +1136,12 @@ impl Ui {
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.summary_draft.clear();
         self.summarizing = Some(file.clone());
+        // A rewrite: the title of the summary it replaces must not land afterwards.
+        for (path, job) in &self.titling {
+            if *path == file {
+                job.cancel();
+            }
+        }
         self.summary_job = llm.job.clone();
         self.failure = None;
         self.view = View::Summary;
@@ -1138,7 +1155,7 @@ impl Ui {
             send(LlmMsg::Done(file.clone(), result, by));
             // The summary is safe by now: a title that takes long, or fails, costs nothing.
             if let Some(summary) = summary {
-                send(LlmMsg::Title(file, llm.title(&summary).ok().filter(|t| !t.is_empty())));
+                send(LlmMsg::Title(file, llm.job.clone(), llm.title(&summary).ok().filter(|t| !t.is_empty())));
             }
         });
     }
@@ -1629,6 +1646,9 @@ impl Ui {
                         // Even if it was done by then: they asked for it not to be written.
                         _ if self.summary_job.canceled() => self.status = Some(("Summary canceled.".into(), false)),
                         Ok(summary) => {
+                            if let Some(prev) = self.title_job.insert(file.clone(), self.summary_job.clone()) {
+                                prev.cancel();
+                            }
                             self.titling.push((file.clone(), self.summary_job.clone()));
                             self.warned.remove(&file);
                             if let Some(i) = i {
@@ -1711,10 +1731,15 @@ impl Ui {
                     }
                 }
                 LlmMsg::State(state) => self.llm_state = Some(state),
-                LlmMsg::Title(file, title) => {
-                    if let Some(at) = self.titling.iter().position(|(f, _)| *f == file) {
-                        self.titling.remove(at);
+                LlmMsg::Title(file, job, title) => {
+                    let Some(at) = self.titling.iter().position(|(_, live)| live.same(&job)) else { continue };
+                    self.titling.remove(at);
+                    // Only the title of the latest accepted summary, and only if that job is still wanted.
+                    let latest = self.title_job.get(&file).is_some_and(|live| live.same(&job));
+                    if !latest || job.canceled() || self.summarizing.as_ref() == Some(&file) {
+                        continue;
                     }
+                    self.title_job.remove(&file);
                     if let (Some(i), Some(title)) = (self.index_of(&file), title) {
                         if self.meetings[i].title.starts_with("Meeting on") || self.meetings[i].title.starts_with("Class on") {
                             self.meetings[i].title = title;
@@ -4830,11 +4855,76 @@ mod tests {
         ui.meetings[0].subject = "Biology".into();
         ui.try_relocate(&file);
         assert!(file.exists() && ui.relocate_pending.contains(&file));
-        ui.llm.0.send(LlmMsg::Title(file.clone(), None)).unwrap();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), None)).unwrap();
         ui.drain();
         assert!(ui.titling.is_empty() && ui.update_blocker().is_none());
         ui.retry_relocations();
         assert!(!file.exists() && ui.relocate_pending.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrite after the first summary is on screen, before its title arrives: that title must
+    /// not rename the session, and closing still has every live title job to cancel.
+    #[test]
+    fn a_rewrite_keeps_the_later_title_and_close_cancels_every_title_job() {
+        let (mut ui, dir) = ui_with_session("rewrite-title");
+        let file = ui.meetings[0].file.clone();
+        let default = ui.meetings[0].title.clone();
+        assert!(default.starts_with("Meeting on "), "{default}");
+
+        let first = Job::default();
+        ui.summary_job = first.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("first summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+
+        let second = Job::default();
+        ui.summarizing = Some(file.clone());
+        first.cancel();
+        ui.summary_job = second.clone();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), first.clone(), Some("Old title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].title, default);
+        assert_eq!(ui.meetings[0].file, file);
+        assert!(file.exists());
+
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("second summary".into()), "Test".into())).unwrap();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "second summary");
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&second));
+
+        // The later title can finish first: its completion must not retire the earlier job.
+        let leftover = Job::default();
+        ui.titling.insert(0, (file.clone(), leftover.clone()));
+        ui.llm.0.send(LlmMsg::Title(file.clone(), second.clone(), Some("New title".into()))).unwrap();
+        ui.drain();
+        assert_eq!(ui.titling.len(), 1);
+        assert!(ui.titling[0].1.same(&leftover), "the earlier title job is still tracked");
+        ui.finish(Duration::from_millis(50));
+        assert!(leftover.canceled(), "closing cancels every live title job");
+        assert_eq!(Meeting::load(&ui.meetings[0].file).unwrap().title, "New title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Done and Title both queued, then Cancel: the session keeps its title and its path.
+    #[test]
+    fn cancel_drops_a_queued_title_with_the_summary() {
+        let (mut ui, dir) = ui_with_session("cancel-title");
+        let file = ui.meetings[0].file.clone();
+        let before = std::fs::read(&file).unwrap();
+        let title = ui.meetings[0].title.clone();
+        ui.summarizing = Some(file.clone());
+        ui.llm.0.send(LlmMsg::Done(file.clone(), Ok("too late".into()), "Test".into())).unwrap();
+        ui.llm.0.send(LlmMsg::Title(file.clone(), ui.summary_job.clone(), Some("Should not stick".into()))).unwrap();
+        ui.summary_job.cancel();
+        ui.drain();
+        assert_eq!(ui.meetings[0].summary, "- [ ] old summary");
+        assert_eq!(ui.meetings[0].title, title);
+        assert_eq!(ui.meetings[0].file, file);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(ui.titling.is_empty() && !ui.writing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5124,7 +5214,7 @@ mod tests {
         };
         let work = |ui: &mut Ui| {
             let started = Instant::now();
-            while ui.summarizing.is_some() || ui.asking.is_some() || ui.reviewing.is_some() {
+            while ui.writing() {
                 assert!(started.elapsed() < Duration::from_secs(20));
                 ui.drain();
                 std::thread::sleep(Duration::from_millis(5));

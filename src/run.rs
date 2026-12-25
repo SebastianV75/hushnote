@@ -43,6 +43,11 @@ impl Job {
         self.0.canceled.load(Ordering::SeqCst)
     }
 
+    /// Whether both are the same job, not two that merely look alike.
+    pub fn same(&self, other: &Job) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The agent whose connections [`Job::cancel`] cuts. False if it was canceled already, and
     /// then nothing may be sent.
     pub fn uses(&self, agent: &ureq::Agent) -> bool {
@@ -222,24 +227,34 @@ fn has_ended(pid: i32) -> bool {
 }
 
 /// Ends an unreaped child and everything it started: asks first, and forces what is left after
-/// [`GRACE`].
+/// [`GRACE`]. The child stays unreaped, so its number and its group's stay its own even when
+/// looking the family up fails.
 fn end(pid: i32) {
     let mut family = Vec::new();
     find_family(pid, &mut family);
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        // SAFETY: `pid` is not reaped yet, so the group can't be anybody else's.
-        unsafe { libc::kill(-pid, signal) };
+        // SAFETY: `pid` is not reaped yet, so neither it nor its group can be anybody else's.
+        unsafe {
+            libc::kill(-pid, signal);
+            libc::kill(pid, signal);
+        }
         family.iter().for_each(|p| p.signal(signal));
         let asked = Instant::now();
-        while asked.elapsed() < GRACE && family.iter().any(Process::alive) {
+        while asked.elapsed() < GRACE && still_running(pid, &family) {
             std::thread::sleep(Duration::from_millis(10));
         }
         // They may have started others meanwhile.
         find_family(pid, &mut family);
-        if !family.iter().any(Process::alive) {
+        if !still_running(pid, &family) {
             return;
         }
     }
+}
+
+/// Whether the unreaped child, or anything found with it, is still running. An empty family is
+/// not proof that the child ended: looking it up may have failed.
+fn still_running(pid: i32, family: &[Process]) -> bool {
+    !has_ended(pid) || family.iter().any(Process::alive)
 }
 
 /// A process held by a descriptor. Its number may go to another program as soon as its parent
@@ -275,6 +290,10 @@ impl Process {
 /// Adds to `family` the live processes in the group `pid` and all their descendants. OpenCode's
 /// server, for one, has a group and a session of its own.
 fn find_family(pid: i32, family: &mut Vec<Process>) {
+    #[cfg(test)]
+    if tests::skip_family() {
+        return;
+    }
     let numbers = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
     let all: Vec<(i32, Stat)> = numbers.filter_map(|n| Some((n, stat(n)?))).collect();
     loop {
@@ -470,9 +489,35 @@ mod tests {
     #[test]
     fn a_silent_command_is_stopped_but_a_slow_one_is_not() {
         let limits = Limits { silence: Duration::from_millis(1000), ..NO_LIMITS };
+        let started = Instant::now();
         assert_eq!(go("sleep 60", vec![], limits).unwrap_err(), Stop::Silent);
+        assert!(started.elapsed() < Duration::from_secs(5), "the silent command was not stopped promptly");
         let slow = go("for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 0.2; done", vec![], limits).unwrap();
         assert_eq!(slow.stdout.lines().count(), 8);
+    }
+
+    thread_local! {
+        static SKIP_FAMILY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn skip_family() -> bool {
+        SKIP_FAMILY.with(|skip| skip.get())
+    }
+
+    /// Looking the family up can fail (`pidfd_open`, `/proc`). The child and its group still
+    /// have to get SIGKILL, or `wait` never returns on a command that ignores SIGTERM.
+    #[test]
+    fn a_command_is_killed_even_if_its_family_can_not_be_found() {
+        let started = Instant::now();
+        let stop = std::thread::spawn(|| {
+            SKIP_FAMILY.with(|skip| skip.set(true));
+            let limits = Limits { silence: Duration::from_millis(200), ..NO_LIMITS };
+            go("trap '' TERM; while :; do sleep 0.05; done", vec![], limits)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stop.unwrap_err(), Stop::Silent);
+        assert!(started.elapsed() < GRACE + Duration::from_secs(3), "waited {:?}", started.elapsed());
     }
 
     #[test]
