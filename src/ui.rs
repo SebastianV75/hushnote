@@ -414,6 +414,10 @@ pub struct Ui {
     failure: Option<(PathBuf, View, String)>,
     /// The summary being written; it replaces the stored one only once it is complete.
     summary_draft: String,
+    /// The summary and the review questions there were when the ones being written were asked for.
+    /// A different one by the time they end came from outside, and is kept.
+    summary_before: String,
+    review_before: Vec<Card>,
     closing: Option<Closing>,
     /// To bring the window back while a close waits.
     app: Option<AppHandle<Ui>>,
@@ -519,6 +523,8 @@ impl Ui {
             ask_job: Job::default(),
             failure: None,
             summary_draft: String::new(),
+            summary_before: String::new(),
+            review_before: Vec::new(),
             closing: None,
             app: None,
             reviewing: None,
@@ -1309,10 +1315,12 @@ impl Ui {
         let m = &self.meetings[i];
         self.waiting.remove(&m.file);
         let (file, notes, lines) = (m.file.clone(), self.notes.text.clone(), m.lines.clone());
+        let before = m.canonical().summary;
         let llm = self.llm_for(m.mode);
         let by = llm.by();
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
         self.summary_draft.clear();
+        self.summary_before = before;
         self.summarizing = Some(file.clone());
         // A rewrite: the title of the summary it replaces must not land afterwards.
         for (path, job) in &self.titling {
@@ -1448,8 +1456,10 @@ impl Ui {
         }
         let m = &self.meetings[i];
         let (file, summary, notes, lines) = (m.file.clone(), m.summary.clone(), self.notes.text.clone(), m.lines.clone());
+        let before = m.canonical().review;
         let llm = self.llm_for(m.mode);
         let (tx, wake) = (self.llm.0.clone(), self.wake.clone());
+        self.review_before = before;
         self.reviewing = Some(file.clone());
         self.review_job = llm.job.clone();
         self.failure = None;
@@ -1909,8 +1919,7 @@ impl Ui {
                             self.titling.push((file.clone(), self.summary_job.clone()));
                             self.warned.remove(&file);
                             if let Some(i) = i {
-                                self.meetings[i].summary = summary;
-                                self.meetings[i].summary_by = by;
+                                self.meetings[i].put_summary(&self.summary_before, summary, by);
                                 self.save(i);
                                 if self.selected != Some(i) {
                                     self.unseen.insert(file);
@@ -1933,7 +1942,7 @@ impl Ui {
                         Ok(cards) => {
                             self.warned.remove(&file);
                             if let Some(i) = i {
-                                self.meetings[i].review = cards;
+                                self.meetings[i].put_review(&self.review_before, cards);
                                 self.save(i);
                                 if self.selected == Some(i) {
                                     self.reset_review();
@@ -6636,6 +6645,225 @@ mod tests {
     fn press_on(rt: &mut rune::Runtime<Ui>, key: &str) {
         tab_to(rt, key);
         press(rt, rune::Key::Enter);
+    }
+
+    const OLD: &str = "- the old one";
+    const OUTSIDE: &str = "- written outside";
+
+    /// A class with a summary and review questions, and Claude accepted.
+    fn rewriting(dir: &Path) -> (Ui, PathBuf) {
+        std::fs::write(dir.join("config.json"), claude_and(&["claude"])).unwrap();
+        let (mut ui, notes) = ui_with_session("rewriting");
+        ui.config = Config::load().0;
+        ui.config.notes_dir = notes.clone();
+        let m = &mut ui.meetings[0];
+        (m.mode, m.title, m.summary) = (Mode::Class, "Limits".into(), OLD.into());
+        m.review = vec![Card { question: "old?".into(), answer: "yes".into() }];
+        m.lines = vec![Line { speaker: Speaker::Me, t_ms: 0, text: "said out loud".into() }];
+        ui.save(0);
+        store::list(&notes); // opened by the app: gone, it isn't created again
+        (ui, notes)
+    }
+
+    /// Another program changes the file.
+    fn edit_outside(file: &Path, edit: impl Fn(&mut Meeting)) {
+        let mut m = Meeting::load(file).unwrap();
+        edit(&mut m);
+        m.save().unwrap();
+    }
+
+    fn autosave_now(ui: &mut Ui) {
+        ui.dirty = Some(ui.now - AUTOSAVE_S);
+        ui.autosave(ui.now);
+    }
+
+    /// Takes what was written: until then, for the window it is still being written.
+    fn take_written(ui: &mut Ui) {
+        let started = Instant::now();
+        while Arc::strong_count(&ui.wake) > 1 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ui.drain();
+        assert!(!ui.writing());
+    }
+
+    /// The conflict copies in the folder.
+    fn conflicts(notes: &Path) -> Vec<Meeting> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(notes).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().contains("(conflict)")).collect();
+        files.sort();
+        files.iter().map(|f| Meeting::load(f).unwrap()).collect()
+    }
+
+    fn says_both_kept(ui: &Ui) -> bool {
+        ui.status.as_ref().is_some_and(|s| s.1 && s.0.contains(BOTH_KEPT) && s.0.contains("(conflict).md"))
+    }
+
+    #[test]
+    fn a_summary_written_outside_while_a_new_one_is_written_is_kept() {
+        stopping("a_summary_written_outside_while_a_new_one_is_written_is_kept", |dir| {
+            for (open, taken_in) in [(true, true), (true, false), (false, true), (false, false)] {
+                let name = format!("open: {open}, taken in: {taken_in}");
+                let (mut ui, notes) = rewriting(dir);
+                let file = ui.meetings[0].file.clone();
+                ui.summarize();
+                if !open && !taken_in {
+                    ui.go_home();
+                }
+                edit_outside(&file, |m| m.summary = OUTSIDE.into());
+                if taken_in {
+                    if open {
+                        autosave_now(&mut ui);
+                    } else {
+                        ui.go_home();
+                    }
+                }
+                assert_eq!(ui.meetings[0].summary, if taken_in { OUTSIDE } else { OLD }, "{name}");
+                assert_eq!(ui.selected.is_some(), open, "{name}");
+                let theirs = std::fs::read_to_string(&file).unwrap();
+                take_written(&mut ui);
+                assert_eq!(Meeting::load(&file).unwrap().summary, "- from claude", "{name}");
+                let copies = conflicts(&notes);
+                assert_eq!(copies.len(), 1, "{name}");
+                assert_eq!(copies[0].source, theirs, "{name}: the whole file, as it was");
+                assert!(says_both_kept(&ui), "{name}: {:?}", ui.status);
+                // Once: neither the next save nor the next rewrite leaves another.
+                ui.select(0);
+                autosave_now(&mut ui);
+                write_summary(&mut ui);
+                assert_eq!(conflicts(&notes).len(), 1, "{name}");
+                let _ = std::fs::remove_dir_all(&notes);
+            }
+        });
+    }
+
+    #[test]
+    fn rewriting_a_summary_nobody_changed_leaves_no_copy() {
+        stopping("rewriting_a_summary_nobody_changed_leaves_no_copy", |dir| {
+            type During = fn(&mut Ui, &Path);
+            let cases: [(&str, During); 5] = [
+                ("nothing", |_, _| ()),
+                ("an autosave", |ui, _| autosave_now(ui)),
+                ("only the notes changed outside", |ui, file| {
+                    edit_outside(file, |m| m.notes = "notes from outside".into());
+                    autosave_now(ui);
+                    assert_eq!(ui.meetings[0].notes, "notes from outside");
+                }),
+                ("notes typed here", |ui, _| {
+                    ui.notes = TextEdit::new("typed here");
+                    ui.meetings[0].notes = "typed here".into();
+                    autosave_now(ui);
+                }),
+                ("the same summary as the new one", |ui, file| {
+                    edit_outside(file, |m| m.summary = "- from claude".into());
+                    autosave_now(ui);
+                }),
+            ];
+            // As it is in memory, which reading the file back trims and cleans.
+            for old in ["- [ ] a task\n\n", "a <!-- hushnote:notes --> pasted"] {
+                for (name, during) in cases {
+                    let (mut ui, notes) = rewriting(dir);
+                    let file = ui.meetings[0].file.clone();
+                    ui.meetings[0].summary = old.into();
+                    ui.save(0);
+                    ui.summarize();
+                    ui.toggle_task(0, 0);
+                    during(&mut ui, &file);
+                    take_written(&mut ui);
+                    assert_eq!(Meeting::load(&file).unwrap().summary, "- from claude", "{name}");
+                    assert!(conflicts(&notes).is_empty() && ui.status.is_none(), "{name}: {:?}", ui.status);
+                    let _ = std::fs::remove_dir_all(&notes);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_summary_from_outside_is_kept_when_the_save_of_the_new_one_fails() {
+        stopping("a_summary_from_outside_is_kept_when_the_save_of_the_new_one_fails", |dir| {
+            let (mut ui, notes) = rewriting(dir);
+            let (file, moved) = (ui.meetings[0].file.clone(), notes.with_extension("moved"));
+            ui.summarize();
+            edit_outside(&file, |m| m.summary = OUTSIDE.into());
+            autosave_now(&mut ui);
+            std::fs::rename(&notes, &moved).unwrap();
+            take_written(&mut ui);
+            assert!(ui.unsaved.contains(&file) && !notes.exists());
+            let rescued = ui.meetings[0].rescued.clone().expect("a copy");
+            assert_eq!(Meeting::load(&rescued).unwrap().summary, "- from claude");
+            assert_eq!(Meeting::load(&moved.join(file.file_name().unwrap())).unwrap().summary, OUTSIDE);
+            autosave_now(&mut ui);
+            assert!(ui.unsaved.contains(&file), "it fails again");
+            // The folder is back.
+            std::fs::rename(&moved, &notes).unwrap();
+            autosave_now(&mut ui);
+            assert_eq!(Meeting::load(&file).unwrap().summary, "- from claude");
+            assert_eq!(conflicts(&notes).iter().map(|m| m.summary.as_str()).collect::<Vec<_>>(), [OUTSIDE]);
+            assert!(says_both_kept(&ui) && ui.unsaved.is_empty() && !rescued.exists(), "{:?}", ui.status);
+            let _ = std::fs::remove_dir_all(&notes);
+        });
+    }
+
+    #[test]
+    fn a_summary_from_outside_stays_when_the_new_one_is_canceled_or_fails() {
+        let (mut ui, dir) = ui_with_session("outside-dropped");
+        let file = ui.meetings[0].file.clone();
+        for canceled in [true, false] {
+            (ui.summarizing, ui.summary_job) = (Some(file.clone()), Job::default());
+            ui.summary_before = ui.meetings[0].canonical().summary;
+            edit_outside(&file, |m| m.summary = format!("- outside, {canceled}"));
+            ui.save(0);
+            if canceled {
+                ui.summary_job.cancel();
+            }
+            let result = if canceled { Ok("too late".into()) } else { Err("model gone".into()) };
+            ui.llm.0.send(LlmMsg::Done(file.clone(), result, "Test".into())).unwrap();
+            ui.drain();
+            assert_eq!(Meeting::load(&file).unwrap().summary, format!("- outside, {canceled}"));
+            assert!(conflicts(&dir).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_questions_written_outside_while_new_ones_are_written_are_kept() {
+        let card = |q: &str| vec![Card { question: q.into(), answer: "yes".into() }];
+        stopping("review_questions_written_outside_while_new_ones_are_written_are_kept", |dir| {
+            for outside in [true, false] {
+                let (mut ui, notes) = rewriting(dir);
+                let file = ui.meetings[0].file.clone();
+                ui.generate_review();
+                assert!(ui.reviewing.is_some());
+                take_written(&mut ui); // the command here writes no questions
+                ui.clear_status();
+                ui.reviewing = Some(file.clone());
+                if outside {
+                    edit_outside(&file, |m| m.review = card("outside?"));
+                }
+                autosave_now(&mut ui);
+                ui.llm.0.send(LlmMsg::Review(file.clone(), Ok(card("new?")))).unwrap();
+                ui.drain();
+                assert_eq!(Meeting::load(&file).unwrap().review, card("new?"));
+                let copies: Vec<_> = conflicts(&notes).into_iter().map(|m| m.review).collect();
+                assert_eq!(copies, if outside { vec![card("outside?")] } else { vec![] });
+                assert_eq!(says_both_kept(&ui), outside);
+                let _ = std::fs::remove_dir_all(&notes);
+            }
+        });
+    }
+
+    #[test]
+    fn an_answer_keeps_the_questions_written_outside_meanwhile() {
+        let (mut ui, dir) = ui_with_session("outside-ask");
+        let file = ui.meetings[0].file.clone();
+        let turn = |q: &str| Turn { question: q.into(), answer: "yes".into(), scope: String::new() };
+        ui.asking = Some(Asking { file: file.clone(), question: "here?".into(), scope: String::new(), partial: String::new() });
+        edit_outside(&file, |m| m.questions = vec![turn("outside?")]);
+        ui.save(0);
+        ui.llm.0.send(LlmMsg::Asked(file.clone(), Ok("yes".into()))).unwrap();
+        ui.drain();
+        assert_eq!(Meeting::load(&file).unwrap().questions, [turn("outside?"), turn("here?")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Lets the summary and its title finish.
