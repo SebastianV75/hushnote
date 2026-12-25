@@ -19,6 +19,7 @@ Usage:
 
 Commands:
   doctor                Check required tools and repo files
+  test [FILTER...]      Touch src/main.rs, then run cargo test --locked
   app                   Build, then search, edit and save a session in a throwaway home
   scenes [NAME...]      Build, then take a picture of each scene (all of them by default)
   focus SCENE...        Build, then press Tab through each scene and print what has the focus
@@ -41,6 +42,19 @@ Checks the required tools and repo files. Changes nothing.
 
 Examples:
   scripts/verify.sh doctor
+EOF
+      ;;
+    test)
+      cat <<'EOF'
+Usage: scripts/verify.sh test [FILTER...]
+Touches src/main.rs, then runs cargo test --locked. FILTER... go to cargo as they are.
+The touch makes this checkout's sources newer than a build another copy left in a shared
+CARGO_TARGET_DIR, so cargo rebuilds and runs this copy's tests.
+
+Examples:
+  scripts/verify.sh test
+  scripts/verify.sh test update
+  scripts/verify.sh test -- --ignored
 EOF
       ;;
     app)
@@ -117,6 +131,13 @@ EOF
 die() {
   printf 'status: failed: %s\n' "$1" >&2
   exit 1
+}
+
+cmd_test() {
+  cd "$ROOT"
+  # In a shared target folder, another checkout's newer build would pass for this one's.
+  touch "$ROOT/src/main.rs"
+  cargo test --locked "$@"
 }
 
 cmd_doctor() {
@@ -1071,7 +1092,7 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-  doctor | app | scenes | focus | window | run | clean)
+  doctor | test | app | scenes | focus | window | run | clean)
     case "${1:-}" in
       -h | --help) help_for "$cmd"; exit 0 ;;
     esac
@@ -1093,6 +1114,7 @@ esac
 case "$cmd" in
   -h | --help | help | "") usage ;;
   doctor) cmd_doctor ;;
+  test) cmd_test "$@" ;;
   app) cmd_app ;;
   scenes) cmd_scenes "$@" ;;
   focus) cmd_focus "$@" ;;

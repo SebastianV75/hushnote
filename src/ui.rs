@@ -4705,10 +4705,17 @@ fn scene_setup_language(s: &mut Ui) {
     s.status = None;
 }
 
+/// Newer than any version built, so the update scenes keep offering it.
+const SCENE_NEWER: &str = "99.0.0";
+
+fn scene_newer() -> Version {
+    Version::parse(SCENE_NEWER).expect(SCENE_NEWER)
+}
+
 /// A newer release is known: the notice in the sidebar and the Updates row on Home.
 fn scene_update(s: &mut Ui) {
     scene_home(s);
-    s.updates.state = update::State { checked_at: 1, available: Some("0.2.2".into()), dismissed: None };
+    s.updates.state = update::State { checked_at: 1, available: Some(SCENE_NEWER.into()), dismissed: None };
     s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
 }
 
@@ -4719,24 +4726,22 @@ fn scene_damaged_config(s: &mut Ui) {
 
 fn scene_updating(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Downloading { version: Version(0, 2, 2), have: 9_300_000, total: 17_700_000 };
+    s.updates.phase = Upgrade::Downloading { version: scene_newer(), have: 9_300_000, total: 17_700_000 };
 }
 
 fn scene_updated(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Ready(Version(0, 2, 2));
+    s.updates.phase = Upgrade::Ready(scene_newer());
 }
 
 fn scene_update_failed(s: &mut Ui) {
     scene_update(s);
-    s.updates.phase = Upgrade::Failed(Version(0, 2, 2), "The update didn't match its checksum, so it was not installed.".into());
+    s.updates.phase = Upgrade::Failed(scene_newer(), "The update didn't match its checksum, so it was not installed.".into());
 }
 
 fn scene_update_busy(s: &mut Ui) {
     scene_update(s);
     scene_recording(s);
-    s.updates.state = update::State { checked_at: 1, available: Some("0.2.2".into()), dismissed: None };
-    s.updates.target = Ok(PathBuf::from("/home/me/.local/bin/hushnote"));
 }
 
 fn scene_update_manual(s: &mut Ui) {
@@ -4884,7 +4889,6 @@ fn scene_kept(s: &mut Ui) {
 /// close waits with phrases still to transcribe.
 fn scene_kept_no_folder(s: &mut Ui) {
     scene_update(s);
-    s.updates.state.available = Some("99.0.0".into()); // newer than any version built
     s.kept = vec![store::Kept { file: PathBuf::new(), name: "Budget review".into() }];
     s.status = Some((format!("{CLOSE_KEPT_PART}~/.local/share/hushnote/unsaved"), true));
     s.kept_problem = Some("There is no folder at ~/Documents/Hushnote. Put it back, or change notes_dir in the settings file and open Hushnote again.".into());
@@ -7682,6 +7686,25 @@ mod tests {
         assert_eq!(ui.autosave(AUTOSAVE_S), None);
         assert!(ui.status.is_none(), "saved: it no longer asks to close again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_update_scenes_show_the_notice() {
+        let scenes: [(&str, fn(&mut Ui)); 7] = [
+            ("update", scene_update),
+            ("updating", scene_updating),
+            ("updated", scene_updated),
+            ("update-failed", scene_update_failed),
+            ("update-busy", scene_update_busy),
+            ("update-manual", scene_update_manual),
+            ("kept-no-folder", scene_kept_no_folder),
+        ];
+        for (name, scene) in scenes {
+            assert!(
+                laid_out(scene, (860.0, 560.0)).contains_key("update-notice"),
+                "{name} should show the update notice"
+            );
+        }
     }
 
     #[test]
