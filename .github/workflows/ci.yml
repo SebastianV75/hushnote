@@ -1,0 +1,106 @@
+# Pull requests: the tests, only when the change can affect them. Pushes to main: the tests, whose
+# compiled dependencies the pull requests reuse. It publishes nothing: that is release.yml.
+name: CI
+
+on:
+  # No path filter here: a workflow that is filtered out never reports, and a required check would
+  # wait for it forever. The "plan" job looks at the files instead.
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", ".agents/**", ".claude/**", "**.md", "LICENSE"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A new commit replaces the run of its pull request.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Choose the tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.choose.outputs.needed }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Choose
+        id: choose
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          needed=true
+          if [[ "$EVENT" == pull_request ]]; then
+            # The checkout is the merge of the pull request, so its first parent is the base.
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            # Files that no test reads. Anything else, also a new kind of file, runs them.
+            other='^(docs/|\.agents/|\.claude/|LICENSE$|(AGENTS|DESIGN|README)\.md$)'
+            # grep answers 1 when every file is in the list. An error is not that, so it runs them too.
+            found=0
+            grep -qvE "$other" <<< "$files" || found=$?
+            [[ "$found" != 1 ]] || needed=false
+          fi
+          echo "needed=$needed" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: Test
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libxkbcommon-dev
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      # Only main saves it: the copies of each pull request would push it out of the 10 GB limit.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The speech engine must not be tuned to one runner: the cache goes to others (see scripts/ci.sh).
+      - name: Test
+        env:
+          TRANSCRIBE_CMAKE_ARGS: -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF
+        run: cargo test --locked --no-fail-fast
+
+  # The one to mark as required: it always reports, also when no test was needed.
+  result:
+    name: CI result
+    needs: [plan, test]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the tests that were chosen
+        env:
+          PLAN: ${{ needs.plan.result }}
+          NEEDED: ${{ needs.plan.outputs.needed }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "plan: $PLAN, needed: $NEEDED, tests: $TEST"
+          [[ "$PLAN" == success ]]
+          [[ "$TEST" == success || ( "$NEEDED" == false && "$TEST" == skipped ) ]]
