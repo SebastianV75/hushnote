@@ -239,3 +239,8 @@ fn installs_with_cdpath_set() {
     ok(command.env("CDPATH", &sandbox.0).arg("package/install.sh").output().unwrap());
     assert_eq!(sandbox.installed(), "released");
 }
+
+#[test]
+fn fails_on_purpose() {
+    panic!("checks that CI turns red");
+}
