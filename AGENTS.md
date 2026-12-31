@@ -39,6 +39,6 @@ Run the tests, then follow the `verify-hushnote` guide for what you touched, and
 ## Git and pull requests
 
 - Branch from `main` and open the pull request to `main`.
-- Nothing runs in GitHub Actions on pull requests. Run `scripts/verify.sh test` and `scripts/verify.sh app` yourself and put the results in the description.
+- GitHub runs the tests on every pull request that can affect them, and `CI result` has to pass before merging. It does not open the app: run `scripts/verify.sh app` yourself and put the result in the description.
 - One topic per pull request, with [conventional commits](https://www.conventionalcommits.org) in English. Say what changes, why, how it was tested and what is missing. Visual changes need before and after pictures.
 - Never run the release workflow unless a maintainer asks. It publishes right away, and the app offers that version to everyone who has it installed.
